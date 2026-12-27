@@ -433,17 +433,15 @@ static bool IsHandleInsideVfsRoot(HANDLE FileHandle) {
     if (VfsRoot.empty())
         return false;
     wchar_t FinalBuf[1024] = {};
-    DWORD Len = GetFinalPathNameByHandleW(FileHandle, FinalBuf, 1020, 0);
+    DWORD Len = GetFinalPathNameByHandleW(FileHandle, FinalBuf, 1020, FILE_NAME_NORMALIZED);
     if (Len == 0 || Len >= 1020)
         return false;
     std::wstring FinalStr(FinalBuf, Len);
-    if (FinalStr.rfind(L"\\\\?\\", 0) == 0)
+    if (FinalStr.rfind(L"\\\\?\\UNC\\", 0) == 0)
+        FinalStr = L"\\\\" + FinalStr.substr(8);
+    else if (FinalStr.rfind(L"\\\\?\\", 0) == 0)
         FinalStr = FinalStr.substr(4);
-    wchar_t FullRootBuf[1024] = {};
-    DWORD RootLen = GetFullPathNameW(VfsRoot.c_str(), 1020, FullRootBuf, nullptr);
-    std::wstring NormRoot = (RootLen > 0 && RootLen < 1020) ? std::wstring(FullRootBuf, RootLen) : VfsRoot;
-    if (NormRoot.rfind(L"\\\\?\\", 0) == 0)
-        NormRoot = NormRoot.substr(4);
+    std::wstring NormRoot = VirtualFs::CanonicalizeDirPathW(VfsRoot);
     while (NormRoot.size() > 3 && (NormRoot.back() == L'\\' || NormRoot.back() == L'/'))
         NormRoot.pop_back();
     if (FinalStr.size() < NormRoot.size() || _wcsnicmp(FinalStr.c_str(), NormRoot.c_str(), NormRoot.size()) != 0)

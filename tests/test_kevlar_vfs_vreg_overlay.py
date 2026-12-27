@@ -787,6 +787,113 @@ class TestKevlarVfsVregOverlay(KevlarTestBase):
             _, summary = self.run_kevlar(Path(tmp), sys_bytes)
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
 
+    def test_vfs_write_and_flush_with_short_or_noncanonical_outdir(self) -> None:
+        import ctypes
+        import subprocess
+
+        imports = [
+            "ZwCreateFile",
+            "ZwWriteFile",
+            "ZwFlushBuffersFile",
+            "ZwClose",
+        ]
+        payload = b"KevlarShortPathOk"
+        data_init = bytearray(0x400)
+        len_path, _ = _put_wstr(data_init, 0x100, "\\??\\C:\\short_path_test.bin")
+        data_init[0x200 : 0x200 + len(payload)] = payload
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            a.label("entry")
+            a.sub_rsp(0x68)
+            _emit_init_oa(a, 0x3040, 0x3030, 0x3100, len_path)
+            a.lea_reg_rva(RCX, 0x3000)
+            a.mov_reg_imm64(RDX, 0xC0100000)
+            a.lea_reg_rva(R8, 0x3040)
+            a.lea_reg_rva(R9, 0x3010)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.mov_reg_imm64(RAX, 0x80)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.mov_reg_imm64(RAX, 7)
+            a.mov_rsp_off_reg(0x30, RAX)
+            a.mov_reg_imm64(RAX, 5)  # FILE_OVERWRITE_IF
+            a.mov_rsp_off_reg(0x38, RAX)
+            a.mov_reg_imm64(RAX, 0x20)
+            a.mov_rsp_off_reg(0x40, RAX)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x48, RAX)
+            a.mov_rsp_off_reg(0x50, RAX)
+            a.call_iat(iat["ZwCreateFile"])
+            a.fail_if_nonzero_eax(1, "epilog")
+
+            a.mov_rax_rva64(0x3000)
+            a.mov_reg_reg(RCX, RAX)
+            a.xor_reg_reg(RDX)
+            a.xor_reg_reg(R8)
+            a.xor_reg_reg(R9)
+            a.lea_reg_rva(RAX, 0x3010)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.lea_reg_rva(RAX, 0x3200)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.mov_reg_imm64(RAX, len(payload))
+            a.mov_rsp_off_reg(0x30, RAX)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x38, RAX)
+            a.mov_rsp_off_reg(0x40, RAX)
+            a.call_iat(iat["ZwWriteFile"])
+            a.fail_if_nonzero_eax(2, "epilog")
+
+            a.mov_rax_rva64(0x3000)
+            a.mov_reg_reg(RCX, RAX)
+            a.lea_reg_rva(RDX, 0x3010)
+            a.call_iat(iat["ZwFlushBuffersFile"])
+            a.fail_if_nonzero_eax(3, "epilog")
+
+            a.mov_rax_rva64(0x3000)
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["ZwClose"])
+            a.xor_reg_reg(RAX)
+
+            a.label("epilog")
+            a.add_rsp(0x68)
+            a.ret()
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data_init))
+        with tempfile.TemporaryDirectory() as tmp:
+            tdp = Path(tmp)
+            drv_path = tdp / "short_test.sys"
+            drv_path.write_bytes(sys_bytes)
+            long_out = tdp / "runneradmin_long_outdir"
+            (long_out / "sub").mkdir(parents=True, exist_ok=True)
+            variants: list[str] = [str(long_out / "sub").replace("\\", "/") + "/.."]
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(long_out), buf, 1024)
+            if n > 0 and buf.value:
+                variants.append(buf.value)
+            for idx, out_arg in enumerate(variants):
+                summary_path = tdp / f"summary_{idx}.json"
+                cp = subprocess.run(
+                    [
+                        str(self.kevlar_exe),
+                        str(drv_path),
+                        "--offline",
+                        "--out-dir",
+                        out_arg,
+                        "--summary-json",
+                        str(summary_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stdout[-2000:] + cp.stderr[-1000:])
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                self.assertEqual(int(summary["driver_entry_status"], 16), 0, f"out_arg={out_arg}\n{summary}")
+                vfs_file = long_out / "short_test" / "vfs" / "C" / "short_path_test.bin"
+                self.assertTrue(vfs_file.exists(), f"missing {vfs_file} for out_arg={out_arg}")
+                self.assertEqual(vfs_file.read_bytes(), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

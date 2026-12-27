@@ -16,6 +16,7 @@ bool LocalExists(const std::wstring& LocalPath);
 HANDLE CreateLocalFile(const std::wstring& LocalPath, ACCESS_MASK DesiredAccess,
     ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions);
 
+std::wstring CanonicalizeDirPathW(const std::wstring& DirPath);
 std::wstring GetVfsRoot();
 std::wstring GetVregRoot();
 

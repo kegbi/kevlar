@@ -115,8 +115,72 @@ void VirtualFs::Initialize(const std::string& ExeDir, const std::string& DriverN
     fs::create_directories(fs::path(VregRootW) / L"HKEY_LOCAL_MACHINE" / L"SOFTWARE" / L"Microsoft" / L"Windows NT" / L"CurrentVersion", Ec);
     fs::create_directories(fs::path(VregRootW) / L"HKEY_LOCAL_MACHINE" / L"HARDWARE" / L"DESCRIPTION" / L"System", Ec);
 
+    VfsRootW = VirtualFs::CanonicalizeDirPathW(VfsRootW);
+    VregRootW = VirtualFs::CanonicalizeDirPathW(VregRootW);
+
     Logger::Log("{GRN}VirtualFs initialized: {WHT}%ls{RESET}\n", VfsRootW.c_str());
     Logger::Log("{GRN}VirtualReg initialized: {WHT}%ls{RESET}\n", VregRootW.c_str());
+}
+
+static std::wstring StripWin32ExtendedPrefix(const std::wstring& Path) {
+    if (Path.rfind(L"\\\\?\\UNC\\", 0) == 0)
+        return L"\\\\" + Path.substr(8);
+    if (Path.rfind(L"\\\\?\\", 0) == 0)
+        return Path.substr(4);
+    return Path;
+}
+
+static std::wstring EnsureTrailingBackslash(std::wstring Path) {
+    if (!Path.empty() && Path.back() != L'\\' && Path.back() != L'/')
+        Path.push_back(L'\\');
+    return Path;
+}
+
+std::wstring VirtualFs::CanonicalizeDirPathW(const std::wstring& DirPath) {
+    if (DirPath.empty())
+        return L"";
+
+    HANDLE H = CreateFileW(
+        DirPath.c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (H != INVALID_HANDLE_VALUE) {
+        wchar_t StackBuf[1024] = {};
+        DWORD Len = GetFinalPathNameByHandleW(H, StackBuf, 1020, FILE_NAME_NORMALIZED);
+        std::wstring Resolved;
+        if (Len > 0 && Len < 1020) {
+            Resolved.assign(StackBuf, Len);
+        } else if (Len >= 1020) {
+            std::wstring DynBuf(Len + 4, L'\0');
+            DWORD Len2 = GetFinalPathNameByHandleW(H, DynBuf.data(), Len + 2, FILE_NAME_NORMALIZED);
+            if (Len2 > 0 && Len2 < Len + 2)
+                Resolved.assign(DynBuf.data(), Len2);
+        }
+        CloseHandle(H);
+        if (!Resolved.empty())
+            return EnsureTrailingBackslash(StripWin32ExtendedPrefix(Resolved));
+    }
+
+    std::wstring Fallback = DirPath;
+    DWORD FullLen = GetFullPathNameW(DirPath.c_str(), 0, nullptr, nullptr);
+    if (FullLen > 0) {
+        std::wstring FullBuf(FullLen + 2, L'\0');
+        DWORD Written = GetFullPathNameW(DirPath.c_str(), FullLen + 1, FullBuf.data(), nullptr);
+        if (Written > 0 && Written < FullLen + 1)
+            Fallback.assign(FullBuf.data(), Written);
+    }
+    DWORD LongLen = GetLongPathNameW(Fallback.c_str(), nullptr, 0);
+    if (LongLen > 0) {
+        std::wstring LongBuf(LongLen + 2, L'\0');
+        DWORD Written = GetLongPathNameW(Fallback.c_str(), LongBuf.data(), LongLen + 1);
+        if (Written > 0 && Written < LongLen + 1)
+            Fallback.assign(LongBuf.data(), Written);
+    }
+    return EnsureTrailingBackslash(StripWin32ExtendedPrefix(Fallback));
 }
 
 std::wstring VirtualFs::GetVfsRoot() { return VfsRootW; }
