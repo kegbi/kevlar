@@ -158,6 +158,8 @@
     <ClCompile Include="core\memory\guest_page_tables_huge.cpp" />
     <ClCompile Include="core\object\handle_manager.cpp" />
     <ClCompile Include="core\process\unicorn_threading.cpp" />
+    <ClCompile Include="core\coverage\edge_coverage.cpp" />
+    <ClCompile Include="core\diagnostics\exec_trace.cpp" />
     <ClCompile Include="core\registry\virtual_fs.cpp" />
     <ClCompile Include="core\debug\dbg_print.cpp" />
     <ClCompile Include="core\debug\dbg_misc.cpp" />
@@ -252,6 +254,8 @@
     <ClInclude Include="core\exception\seh_dispatch.h" />
     <ClInclude Include="core\exception\seh_unwind_helpers.h" />
     <ClInclude Include="core\diagnostics\diag_center.h" />
+    <ClInclude Include="core\diagnostics\exec_trace.h" />
+    <ClInclude Include="core\coverage\edge_coverage.h" />
     <ClInclude Include="core\io\io_manager.h" />
     <ClInclude Include="core\io\ioctl_framing_xxtea.h" />
     <ClInclude Include="core\io\irp_dispatch.h" />

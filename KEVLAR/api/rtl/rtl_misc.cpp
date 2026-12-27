@@ -1,6 +1,7 @@
 #include "include/common.h"
 #include "rtl_misc.h"
 #include "core/exception/seh_dispatch.h"
+#include "core/loader/environment.h"
 #include "host/config/kevlar_telemetry.h"
 #include <cstdio>
 #include <vector>
@@ -709,4 +710,59 @@ NTSTATUS h_RtlConvertSidToUnicodeString(PUNICODE_STRING UnicodeString, PSID Sid,
     memcpy(DstHost, Tmp, ReqMax);
     HostUs->Length = ByteLen;
     return STATUS_SUCCESS;
+}
+
+PVOID h_RtlPcToFileHeader(PVOID PcValue, PVOID* BaseOfImage) {
+    uc_engine* Uc = GetActiveEngineForMisc();
+    const uint64_t Pc = (uint64_t)PcValue;
+    uint64_t FoundBase = 0;
+
+    if (Pc != 0) {
+        uint64_t DrvSize = (uint64_t)drvObj.DriverSize;
+        if (DrvSize == 0) {
+            if (auto* DrvHost = (_DRIVER_OBJECT*)UnicornMem::UcToHost(DRIVER_OBJ_BASE_UC)) {
+                DrvSize = (uint64_t)DrvHost->DriverSize;
+            }
+        }
+        if (DrvSize != 0 && Pc >= DRIVER_BASE_UC && Pc < DRIVER_BASE_UC + DrvSize) {
+            FoundBase = DRIVER_BASE_UC;
+        }
+        if (!FoundBase) {
+            for (const auto& Mod : UnicornEmu::MappedSysMods) {
+                if (Mod.UcBase != 0 && Mod.Size != 0 && Pc >= Mod.UcBase && Pc < Mod.UcBase + Mod.Size) {
+                    FoundBase = Mod.UcBase;
+                    break;
+                }
+            }
+        }
+        if (!FoundBase) {
+            const uint64_t Head = (uint64_t)Environment::PsLoadedModuleList;
+            if (Head != 0) {
+                uint64_t Cur = 0;
+                if (UnicornMem::ReadGuestBytes(Uc, Head, &Cur, sizeof(Cur))) {
+                    for (int Steps = 0; Steps < 512 && Cur != 0 && Cur != Head; ++Steps) {
+                        uint64_t DllBase = 0;
+                        uint32_t SizeOfImage = 0;
+                        uint64_t Next = 0;
+                        if (!UnicornMem::ReadGuestBytes(Uc, Cur + offsetof(_KLDR_DATA_TABLE_ENTRY, DllBase), &DllBase, sizeof(DllBase)) ||
+                            !UnicornMem::ReadGuestBytes(Uc, Cur + offsetof(_KLDR_DATA_TABLE_ENTRY, SizeOfImage), &SizeOfImage, sizeof(SizeOfImage)) ||
+                            !UnicornMem::ReadGuestBytes(Uc, Cur, &Next, sizeof(Next))) {
+                            break;
+                        }
+                        if (DllBase != 0 && SizeOfImage != 0 && Pc >= DllBase && Pc < DllBase + (uint64_t)SizeOfImage) {
+                            FoundBase = DllBase;
+                            break;
+                        }
+                        if (Next == Cur) break;
+                        Cur = Next;
+                    }
+                }
+            }
+        }
+    }
+
+    if (BaseOfImage) {
+        UnicornMem::WriteGuestBytes(Uc, (uint64_t)BaseOfImage, &FoundBase, sizeof(FoundBase));
+    }
+    return (PVOID)FoundBase;
 }

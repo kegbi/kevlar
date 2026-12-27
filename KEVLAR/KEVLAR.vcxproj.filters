@@ -13,6 +13,9 @@
     <Filter Include="core\diagnostics">
       <UniqueIdentifier>{a0000001-0000-0000-0000-00000000000e}</UniqueIdentifier>
     </Filter>
+    <Filter Include="core\coverage">
+      <UniqueIdentifier>{a0000001-0000-0000-0000-00000000000f}</UniqueIdentifier>
+    </Filter>
     <Filter Include="core\io">
       <UniqueIdentifier>{a0000001-0000-0000-0000-000000000004}</UniqueIdentifier>
     </Filter>
@@ -218,6 +221,12 @@
     </ClCompile>
     <ClCompile Include="core\process\unicorn_threading.cpp">
       <Filter>core\process</Filter>
+    </ClCompile>
+    <ClCompile Include="core\coverage\edge_coverage.cpp">
+      <Filter>core\coverage</Filter>
+    </ClCompile>
+    <ClCompile Include="core\diagnostics\exec_trace.cpp">
+      <Filter>core\diagnostics</Filter>
     </ClCompile>
     <ClCompile Include="core\registry\virtual_fs.cpp">
       <Filter>core\registry</Filter>
@@ -496,6 +505,12 @@
     </ClInclude>
     <ClInclude Include="core\diagnostics\diag_center.h">
       <Filter>core\diagnostics</Filter>
+    </ClInclude>
+    <ClInclude Include="core\diagnostics\exec_trace.h">
+      <Filter>core\diagnostics</Filter>
+    </ClInclude>
+    <ClInclude Include="core\coverage\edge_coverage.h">
+      <Filter>core\coverage</Filter>
     </ClInclude>
     <ClInclude Include="core\io\io_manager.h">
       <Filter>core\io</Filter>

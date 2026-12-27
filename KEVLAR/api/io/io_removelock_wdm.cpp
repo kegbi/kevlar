@@ -726,6 +726,190 @@ NTSTATUS h_HidNotifyPresence(PVOID DeviceObject, BOOLEAN IsPresent) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS h_IoQueryFileInformation(
+    PVOID FileObjectPtr,
+    ULONG FileInformationClass,
+    ULONG Length,
+    PVOID FileInformation,
+    PULONG ReturnedLength)
+{
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+
+    auto SetRetLen = [&](ULONG Val) {
+        if (ReturnedLength) {
+            UnicornMem::WriteGuestBytes(Uc, (uint64_t)ReturnedLength, &Val, sizeof(Val));
+        }
+    };
+    SetRetLen(0);
+
+    if (!FileObjectPtr || !ReturnedLength) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Length > 0 && !FileInformation) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    _FILE_OBJECT Fo{};
+    if (!UnicornMem::ReadGuestBytes(Uc, (uint64_t)FileObjectPtr, &Fo, sizeof(Fo))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Extract optional FileName UTF-16LE bytes from guest memory (bounded).
+    std::vector<uint8_t> NameBytes;
+    if (Fo.FileName.Length > 0 && Fo.FileName.Buffer) {
+        const size_t ReadLen = (Fo.FileName.Length <= 4096u) ? (size_t)Fo.FileName.Length : 4096u;
+        NameBytes.resize(ReadLen);
+        if (!UnicornMem::ReadGuestBytes(Uc, (uint64_t)Fo.FileName.Buffer, NameBytes.data(), ReadLen)) {
+            NameBytes.clear();
+        }
+    }
+
+    // Query backing VirtualFs file attributes/size if a matching local path exists.
+    bool IsDirectory = false;
+    uint64_t FileSizeBytes = 0;
+    uint32_t FileAttrs = FILE_ATTRIBUTE_NORMAL;
+    uint64_t Timestamp100Ns = 0x01DB000000000000ULL;
+    if (!NameBytes.empty() && NameBytes.size() >= sizeof(wchar_t)) {
+        std::wstring NtName((const wchar_t*)NameBytes.data(), NameBytes.size() / sizeof(wchar_t));
+        std::wstring LocalPath = VirtualFs::NtPathToLocalW(NtName.c_str(), nullptr);
+        if (!LocalPath.empty()) {
+            WIN32_FILE_ATTRIBUTE_DATA Fad{};
+            if (GetFileAttributesExW(LocalPath.c_str(), GetFileExInfoStandard, &Fad)) {
+                FileAttrs = Fad.dwFileAttributes;
+                IsDirectory = (Fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                FileSizeBytes = ((uint64_t)Fad.nFileSizeHigh << 32) | (uint64_t)Fad.nFileSizeLow;
+                Timestamp100Ns = ((uint64_t)Fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)Fad.ftLastWriteTime.dwLowDateTime;
+            }
+        }
+    }
+    const uint64_t AllocSizeBytes = (FileSizeBytes + 0xFFFULL) & ~0xFFFULL;
+    const uint64_t IndexNumber = 0x100000ULL | (((uint64_t)FileObjectPtr >> 4) & 0x000FFFFFULL);
+
+    constexpr NTSTATUS kStatusInvalidInfoClass = (NTSTATUS)0xC0000003L;
+    constexpr NTSTATUS kStatusInfoLengthMismatch = (NTSTATUS)0xC0000004L;
+    constexpr NTSTATUS kStatusBufferOverflow = (NTSTATUS)0x80000005L;
+
+    auto FillBasic = [&](uint8_t* Buf) {
+        memcpy(Buf + 0x00, &Timestamp100Ns, 8); // CreationTime
+        memcpy(Buf + 0x08, &Timestamp100Ns, 8); // LastAccessTime
+        memcpy(Buf + 0x10, &Timestamp100Ns, 8); // LastWriteTime
+        memcpy(Buf + 0x18, &Timestamp100Ns, 8); // ChangeTime
+        memcpy(Buf + 0x20, &FileAttrs, 4);      // FileAttributes
+    };
+    auto FillStandard = [&](uint8_t* Buf) {
+        memcpy(Buf + 0x00, &AllocSizeBytes, 8); // AllocationSize
+        memcpy(Buf + 0x08, &FileSizeBytes, 8);  // EndOfFile
+        uint32_t Links = 1u;
+        memcpy(Buf + 0x10, &Links, 4);          // NumberOfLinks
+        Buf[0x14] = Fo.DeletePending ? 1u : 0u; // DeletePending
+        Buf[0x15] = IsDirectory ? 1u : 0u;      // Directory
+    };
+    auto FillInternal = [&](uint8_t* Buf) {
+        memcpy(Buf + 0x00, &IndexNumber, 8);
+    };
+    auto FillEa = [&](uint8_t* Buf) {
+        uint32_t EaSize = 0;
+        memcpy(Buf + 0x00, &EaSize, 4);
+    };
+    auto FillPosition = [&](uint8_t* Buf) {
+        uint64_t Pos = (uint64_t)Fo.CurrentByteOffset.QuadPart;
+        memcpy(Buf + 0x00, &Pos, 8);
+    };
+    auto WriteOut = [&](const void* Data, ULONG Size) -> NTSTATUS {
+        if (!UnicornMem::WriteGuestBytes(Uc, (uint64_t)FileInformation, Data, Size)) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        SetRetLen(Size);
+        return STATUS_SUCCESS;
+    };
+
+    switch (FileInformationClass) {
+    case 4: { // FileBasicInformation (40B)
+        if (Length < 40u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[40] = {};
+        FillBasic(Buf);
+        return WriteOut(Buf, 40u);
+    }
+    case 5: { // FileStandardInformation (24B)
+        if (Length < 24u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[24] = {};
+        FillStandard(Buf);
+        return WriteOut(Buf, 24u);
+    }
+    case 6: { // FileInternalInformation (8B)
+        if (Length < 8u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[8] = {};
+        FillInternal(Buf);
+        return WriteOut(Buf, 8u);
+    }
+    case 7: { // FileEaInformation (4B)
+        if (Length < 4u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[4] = {};
+        FillEa(Buf);
+        return WriteOut(Buf, 4u);
+    }
+    case 9: { // FileNameInformation (4 + FileNameLength)
+        if (Length < 4u) return kStatusInfoLengthMismatch;
+        const ULONG FullNameLen = (ULONG)NameBytes.size();
+        const ULONG FullSize = 4u + FullNameLen;
+        const bool Overflow = (Length < FullSize);
+        const ULONG CopyNameLen = Overflow ? (Length - 4u) : FullNameLen;
+        std::vector<uint8_t> Buf(4u + CopyNameLen, 0);
+        memcpy(Buf.data(), &FullNameLen, 4);
+        if (CopyNameLen > 0) memcpy(Buf.data() + 4, NameBytes.data(), CopyNameLen);
+        if (!UnicornMem::WriteGuestBytes(Uc, (uint64_t)FileInformation, Buf.data(), Buf.size())) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        SetRetLen((ULONG)Buf.size());
+        return Overflow ? kStatusBufferOverflow : STATUS_SUCCESS;
+    }
+    case 14: { // FilePositionInformation (8B)
+        if (Length < 8u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[8] = {};
+        FillPosition(Buf);
+        return WriteOut(Buf, 8u);
+    }
+    case 18: { // FileAllInformation (100B header + 4 + FileNameLength)
+        constexpr ULONG kBaseSize = 100u; // Basic(40)+Std(24)+Int(8)+Ea(4)+Access(4)+Pos(8)+Mode(4)+Align(4)+NameLen(4)
+        if (Length < kBaseSize) return kStatusInfoLengthMismatch;
+        const ULONG FullNameLen = (ULONG)NameBytes.size();
+        const ULONG FullSize = kBaseSize + FullNameLen;
+        const bool Overflow = (Length < FullSize);
+        const ULONG CopyNameLen = Overflow ? (Length - kBaseSize) : FullNameLen;
+        std::vector<uint8_t> Buf(kBaseSize + CopyNameLen, 0);
+        FillBasic(Buf.data() + 0x00);
+        FillStandard(Buf.data() + 0x28);
+        FillInternal(Buf.data() + 0x40);
+        FillEa(Buf.data() + 0x48);
+        uint32_t AccessFlags = 0x0012019Fu; // GENERIC_READ | GENERIC_WRITE style access
+        memcpy(Buf.data() + 0x4C, &AccessFlags, 4);
+        FillPosition(Buf.data() + 0x50);
+        memcpy(Buf.data() + 0x60, &FullNameLen, 4);
+        if (CopyNameLen > 0) memcpy(Buf.data() + kBaseSize, NameBytes.data(), CopyNameLen);
+        if (!UnicornMem::WriteGuestBytes(Uc, (uint64_t)FileInformation, Buf.data(), Buf.size())) {
+            return STATUS_ACCESS_VIOLATION;
+        }
+        SetRetLen((ULONG)Buf.size());
+        return Overflow ? kStatusBufferOverflow : STATUS_SUCCESS;
+    }
+    case 34: { // FileNetworkOpenInformation (56B)
+        if (Length < 56u) return kStatusInfoLengthMismatch;
+        uint8_t Buf[56] = {};
+        memcpy(Buf + 0x00, &Timestamp100Ns, 8);
+        memcpy(Buf + 0x08, &Timestamp100Ns, 8);
+        memcpy(Buf + 0x10, &Timestamp100Ns, 8);
+        memcpy(Buf + 0x18, &Timestamp100Ns, 8);
+        memcpy(Buf + 0x20, &AllocSizeBytes, 8);
+        memcpy(Buf + 0x28, &FileSizeBytes, 8);
+        memcpy(Buf + 0x30, &FileAttrs, 4);
+        return WriteOut(Buf, 56u);
+    }
+    default:
+        return kStatusInvalidInfoClass;
+    }
+}
+
 } // namespace
 
 void IoRemoveLockWdm::RegisterIoRemoveLockWdmExports() {
@@ -744,6 +928,7 @@ void IoRemoveLockWdm::RegisterIoRemoveLockWdmExports() {
     Provider::AddFuncImpl("IoIs32bitProcess", h_IoIs32bitProcess);
     Provider::AddFuncImpl("IoIsWdmVersionAvailable", h_IoIsWdmVersionAvailable);
     Provider::AddFuncImpl("IoGetFileObjectGenericMapping", h_IoGetFileObjectGenericMapping);
+    Provider::AddFuncImpl("IoQueryFileInformation", h_IoQueryFileInformation);
     Provider::AddFuncImpl("PoRequestPowerIrp", h_PoRequestPowerIrp);
     Provider::AddFuncImpl("ZwPowerInformation", h_ZwPowerInformation);
     Provider::AddFuncImpl("NtPowerInformation", h_ZwPowerInformation);

@@ -125,6 +125,13 @@ KEVLAR.exe <driver.sys> [options]
 | `--replay-ioctl <json>` | Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context ops |
 | `--watch-drv-writes <lo>:<hi>` | Watch driver state writes within explicit hex/dec RVA range (`hi > lo`) |
 | `--test-unload` | Invoke `DriverObject->DriverUnload` after `DriverEntry` / replay |
+| `--afl-bitmap <file>` | Write 65,536-byte AFL++ edge coverage bitmap |
+| `--coverage-out <file>` | Write sorted edge coverage TSV (`from`, `to`, `hits`) |
+| `--coverage-base <file>` | Load baseline coverage TSV and report `new_edges` |
+| `--trace <file>` | Record deterministic block execution trace TSV |
+| `--check <file>` | Verify execution against baseline trace TSV (exits `1` on divergence) |
+| `--poke <rva>=<val>[:<1\|2\|4\|8>]` | Patch driver image bytes before execution (repeatable) |
+| `--watch-rva <rva>` | Log hits and GPRs at driver RVA (repeatable) |
 | `--gdb <port>` | Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`1..65535`) |
 | `--host-proc-name <name>` | Override synthetic host process `ImageFileName` used by `fire_process_notify` (default: `client_app.exe`) |
 | `--host-proc-path <nt_path>` | Override synthetic host process NT image path (default: `\??\C:\Program Files\App\client_app.exe`) |
@@ -178,6 +185,12 @@ Pass a strict RFC-8259 JSON file containing an `"ops"` array (or a top-level arr
 - Filter Manager: `fire_flt_op`, `flt_connect_port`, `flt_send_message`, `flt_disconnect_port`.
 - Networking (WFP): `fire_wfp_classify`.
 - Context, memory & diagnostics: `seed_process_context`, `patch_ctx`, `patch_drv`, `watch_drv_writes`, `snapshot_drv_data`, `diff_drv_data`, `trace_mem`, `alloc_usermode`, `dump_mem`, `set_debug_port`, `sleep_ms`.
+
+## Companion Tools: MCP Server, `pdb_layout` & CI
+
+- **Local Python stdio MCP Server (`mcp/`)**: Zero-dependency Python 3.10+ JSON-RPC 2.0 server (`python -m kevlar_mcp` with `PYTHONPATH=mcp`; sample config in [`.mcp.json`](.mcp.json)). Exposes `inspect_driver`, `run_driver`, `wait_run`, `cancel_run`, `get_run`, `list_runs`, `read_run_log`, `search_run_log`, `diff_runs`, `get_coverage_summary`, and `prune_runs`. Set `KEVLAR_MCP_ALLOWLIST` to restrict accessible paths.
+- **DIA `pdb_layout` Generator (`tools/pdb_layout/`)**: Uses the Visual Studio DIA SDK to emit `#define GEN_<STRUCT>_SIZE` / `GEN_<STRUCT>_<FIELD>_OFFSET` headers from a local `ntoskrnl.pdb` (built automatically by CMake when DIA SDK is present, or via `tools\pdb_layout\build_pdb_layout.bat`).
+- **GitHub Actions CI (`.github/workflows/build.yml`)**: Builds Release x64 on `windows-2022` with cached vcpkg dependencies, runs `ctest --preset vs2022-release --output-on-failure`, and uploads Release artifacts.
 
 ## Adding NT Kernel Stubs
 

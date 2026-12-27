@@ -35,6 +35,8 @@ void PopulateKernelStructs() {
     memset(&FakeSystemProcess, 0, sizeof(FakeSystemProcess));
     memset(&FakeKPCR, 0, sizeof(FakeKPCR));
     memset(&FakeCPU, 0, sizeof(FakeCPU));
+    static_assert(offsetof(_KPCR, LockArray) == 0x28, "_KPCR.LockArray offset must be 0x28");
+    FakeKPCR.LockArray = (_KSPIN_LOCK_QUEUE*)KPCR_LOCK_ARRAY_UC;
 
     uint64_t ThreadWlhUcAddr = ETHREAD_BASE_UC + offsetof(_ETHREAD, Tcb.Header.WaitListHead);
     FakeKernelThread.Tcb.Header.WaitListHead.Flink = (PLIST_ENTRY)ThreadWlhUcAddr;

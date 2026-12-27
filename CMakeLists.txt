@@ -85,6 +85,8 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exception/seh_unwind_helpers.cpp
     KEVLAR/core/diagnostics/diag_center.cpp
     KEVLAR/core/diagnostics/diag_center_resolver.cpp
+    KEVLAR/core/diagnostics/exec_trace.cpp
+    KEVLAR/core/coverage/edge_coverage.cpp
     KEVLAR/core/io/io_manager.cpp
     KEVLAR/core/io/ioctl_framing_xxtea.cpp
     KEVLAR/core/io/irp_ioctl.cpp
@@ -269,4 +271,39 @@ if(Python3_FOUND)
     set_tests_properties(kevlar_python_tests PROPERTIES
         ENVIRONMENT "KEVLAR_EXE=$<TARGET_FILE:KEVLAR>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests"
     )
+endif()
+
+option(KEVLAR_BUILD_PDB_LAYOUT "Build optional DIA-based pdb_layout struct offset generator" ON)
+if(KEVLAR_BUILD_PDB_LAYOUT AND WIN32)
+    set(_KEVLAR_DIA_ROOT "")
+    if(DEFINED ENV{VSINSTALLDIR} AND EXISTS "$ENV{VSINSTALLDIR}/DIA SDK/include/dia2.h")
+        set(_KEVLAR_DIA_ROOT "$ENV{VSINSTALLDIR}/DIA SDK")
+    else()
+        find_program(_VSWHERE_EXE vswhere PATHS "$ENV{ProgramFiles\(x86\)}/Microsoft Visual Studio/Installer")
+        if(_VSWHERE_EXE)
+            execute_process(
+                COMMAND "${_VSWHERE_EXE}" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+                OUTPUT_VARIABLE _VS_INSTALL_PATH
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+            if(_VS_INSTALL_PATH AND EXISTS "${_VS_INSTALL_PATH}/DIA SDK/include/dia2.h")
+                set(_KEVLAR_DIA_ROOT "${_VS_INSTALL_PATH}/DIA SDK")
+            endif()
+        endif()
+    endif()
+    if(_KEVLAR_DIA_ROOT AND EXISTS "${_KEVLAR_DIA_ROOT}/lib/amd64/diaguids.lib")
+        add_executable(pdb_layout tools/pdb_layout/pdb_layout.cpp)
+        target_include_directories(pdb_layout PRIVATE "${_KEVLAR_DIA_ROOT}/include")
+        target_link_libraries(pdb_layout PRIVATE "${_KEVLAR_DIA_ROOT}/lib/amd64/diaguids.lib" ole32 oleaut32)
+        if(EXISTS "${_KEVLAR_DIA_ROOT}/bin/amd64/msdia140.dll")
+            add_custom_command(TARGET pdb_layout POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_KEVLAR_DIA_ROOT}/bin/amd64/msdia140.dll"
+                    "$<TARGET_FILE_DIR:pdb_layout>/msdia140.dll"
+            )
+        endif()
+    else()
+        message(STATUS "DIA SDK not found; skipping optional pdb_layout target")
+    endif()
 endif()

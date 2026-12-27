@@ -337,6 +337,7 @@ static ThreadContext* CreateThreadInternal(
     *(uint64_t*)(PerThreadKpcr + 0x10) = Ctx->StackBase;                 // NtTib.StackLimit
     *(uint64_t*)(PerThreadKpcr + 0x18) = ThreadKpcrAddr;                 // Self
     *(uint64_t*)(PerThreadKpcr + 0x20) = KprcbAddr;                      // CurrentPrcb
+    *(uint64_t*)(PerThreadKpcr + 0x28) = KPCR_LOCK_ARRAY_UC;             // LockArray
     *(uint64_t*)(PerThreadKpcr + 0x38) = IdtAddr;                        // IdtBase
     PerThreadKpcr[0x52] = (uint8_t)WorkerCpuNum;                         // ObsoleteNumber
     PerThreadKpcr[0x184] = (uint8_t)WorkerCpuNum;                        // Prcb.LegacyNumber

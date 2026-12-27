@@ -10,6 +10,8 @@
 #include "api/ke/ke_apc.h"
 #include "core/debug/gdb_stub.h"
 #include "core/diagnostics/diag_center.h"
+#include "core/coverage/edge_coverage.h"
+#include "core/diagnostics/exec_trace.h"
 #include "host/providers/provider.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exec/insn_emulator_internal.h"
@@ -450,6 +452,7 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
     }
     InstallBatchExecutionHooks(Uc);
     UnicornEmu::InstallDiagTraceAndWatchHooks(Uc);
+    ExecTrace::InstallWatchRvaHooks(Uc, KevlarGlobal::WatchRvas);
 }
 
 void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
@@ -669,6 +672,15 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             }
             UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
             KevlarTelemetry::Get().TotalBlocks.fetch_add(1, std::memory_order_relaxed);
+            if (ExecTrace::IsTraceOrCheckEnabled()) {
+                ExecTrace::OnBlock(Uc, Addr, Size);
+                if (KevlarGlobal::StopRequested) {
+                    return;
+                }
+            }
+            if (EdgeCoverage::IsEnabled()) {
+                EdgeCoverage::RecordBlock(Addr);
+            }
 
             uint32_t ClampedSize = (Size > 0 && Size <= 4096) ? Size : 16;
             const uint8_t* HostCode = (const uint8_t*)UnicornMem::UcToHost(Addr);

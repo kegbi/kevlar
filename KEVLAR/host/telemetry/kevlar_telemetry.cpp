@@ -1,5 +1,7 @@
 #include "host/config/kevlar_telemetry.h"
 #include "host/config/mini_json.h"
+#include "core/coverage/edge_coverage.h"
+#include "core/diagnostics/exec_trace.h"
 
 #include <windows.h>
 #include <cctype>
@@ -669,11 +671,44 @@ bool WriteSummaryJson(const std::string& Path) {
         };
         Out << "{";
         for (size_t I = 0; I < 18; I++) Out << (I ? ", " : "") << "\"" << RegNames[I] << "\": \"" << HexStr(S.FinalRegs[I]) << "\"";
-        Out << "}\n";
+        Out << "}";
     } else {
-        Out << "null\n";
+        Out << "null";
     }
-    Out << "}\n";
+    const auto Cov = EdgeCoverage::GetStats();
+    if (Cov.Enabled) {
+        Out << ",\n  \"coverage\": {\n";
+        Out << "    \"unique_edges\": " << Cov.UniqueEdges << ",\n";
+        Out << "    \"total_hits\": " << Cov.TotalHits << ",\n";
+        Out << "    \"new_edges\": " << Cov.NewEdges << ",\n";
+        Out << "    \"baseline_edges\": " << Cov.BaselineEdges << ",\n";
+        Out << "    \"afl_bitmap_nonzero\": " << Cov.AflBitmapNonZero << ",\n";
+        Out << "    \"afl_bitmap_path\": \"" << detail::JsonEscape(Cov.AflBitmapPath) << "\",\n";
+        Out << "    \"coverage_out_path\": \"" << detail::JsonEscape(Cov.CoverageOutPath) << "\",\n";
+        Out << "    \"coverage_base_path\": \"" << detail::JsonEscape(Cov.CoverageBasePath) << "\"\n";
+        Out << "  }";
+    }
+    const auto Div = ExecTrace::GetDivergenceInfo();
+    if (Div.Diverged) {
+        Out << ",\n  \"trace_divergence\": {\n";
+        Out << "    \"step\": " << Div.Step << ",\n";
+        Out << "    \"reason\": \"" << detail::JsonEscape(Div.Reason) << "\",\n";
+        Out << "    \"expected_rip\": \"" << HexStr(Div.ExpectedRip) << "\",\n";
+        Out << "    \"expected_size\": " << Div.ExpectedSize << ",\n";
+        Out << "    \"actual_rip\": \"" << HexStr(Div.ActualRip) << "\",\n";
+        Out << "    \"actual_size\": " << Div.ActualSize << "\n";
+        Out << "  }";
+    }
+    const auto WatchHits = ExecTrace::GetWatchRvaHits();
+    if (!WatchHits.empty()) {
+        Out << ",\n  \"watch_rva_hits\": [\n";
+        for (size_t I = 0; I < WatchHits.size(); ++I) {
+            Out << "    {\"rva\": \"" << HexStr(WatchHits[I].Rva) << "\", \"hits\": " << WatchHits[I].Hits << "}"
+                << (I + 1 < WatchHits.size() ? "," : "") << "\n";
+        }
+        Out << "  ]";
+    }
+    Out << "\n}\n";
     Out.flush();
     return true;
 }

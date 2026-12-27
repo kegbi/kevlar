@@ -11,7 +11,7 @@ Use KEVLAR alongside static reverse-engineering tools (IDA, Ghidra) and live deb
 
 - **Static RE tools (IDA / Ghidra)**: Best for `.text` structure, cross-references, and decompilation of unpacked code.
 - **Live debuggers (x64dbg / WinDbg)**: Best when you need real host/VM kernel or user-mode runtime behavior.
-- **KEVLAR (`KEVLAR.exe`)**: Best for safe user-mode tracing of `DriverEntry`, worker threads, dynamically resolved imports, IRP/IOCTL handling, KMDF/WDF queues, FltMgr callbacks and communication ports, `Cm*` registry callbacks, NDIS/WFP/WSK, CPUID/RDMSR/RDTSC/firmware probes, and multi-frame x64 SEH dispatch. It operates directly via CLI, JSON summaries, and GDB RSP — no separate MCP server is required.
+- **KEVLAR (`KEVLAR.exe`)**: Best for safe user-mode tracing of `DriverEntry`, worker threads, dynamically resolved imports, IRP/IOCTL handling, KMDF/WDF queues, FltMgr callbacks and communication ports, `Cm*` registry callbacks, NDIS/WFP/WSK, CPUID/RDMSR/RDTSC/firmware probes, and multi-frame x64 SEH dispatch. It operates directly via CLI, JSON summaries, GDB RSP, or the bundled zero-dependency stdio MCP server (`mcp/kevlar_mcp`).
 
 ## Build & Test
 
@@ -66,10 +66,13 @@ KEVLAR.exe <path-to-driver.sys> [options]
   - Context & memory: `seed_process_context`, `patch_ctx`, `patch_drv`, `watch_drv_writes`, `snapshot_drv_data`, `diff_drv_data`, `trace_mem`, `alloc_usermode`, `dump_mem`, `set_debug_port`, `sleep_ms`
 - `--test-unload` — Run shutdown notifications, filter unload, and `DriverObject->DriverUnload`.
 
-**Diagnostics:**
+**Diagnostics & Coverage:**
 - `--diag` — Enable deep diagnostic memory/read/probe tracing and emit `[DIAG SUMMARY]` on shutdown.
 - `--modreads` — Log driver reads into mapped system modules (`<out-dir>\modreads.tsv`).
 - `--bb-ring <N>` — Capture trailing `N` basic blocks in `--summary-json`.
+- `--afl-bitmap <file>` / `--coverage-out <file>` / `--coverage-base <file>` — Export 65,536-byte AFL++ edge bitmap, sorted edge TSV, and baseline diffing (`new_edges`).
+- `--trace <file>` / `--check <file>` — Record deterministic block trace TSV and detect execution divergence (exits `1` with `stop_reason="trace_divergence"`).
+- `--poke <rva>=<val>[:<1|2|4|8>]` / `--watch-rva <rva>` — Patch driver image bytes before execution and log GPR snapshots at targeted RVAs.
 - `--profile-kstruct <path>` / `--dump-sysinfo <path>` / `--no-seh` / `--intel`.
 
 ## Safe Execution Workflow

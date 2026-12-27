@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 #ifndef PAGE_SHIFT
@@ -62,6 +63,19 @@ namespace KevlarGlobal {
     inline uint16_t GdbPort = 0;
     inline bool TestDriverUnload = false;
     inline uint32_t OverrideCpuCount = 0;
+
+    struct PokeSpec {
+        uint64_t Rva = 0;
+        uint64_t Value = 0;
+        uint8_t Width = 8; // 1, 2, 4, or 8 bytes little-endian
+    };
+    inline std::string AflBitmapPath;
+    inline std::string CoverageOutPath;
+    inline std::string CoverageBasePath;
+    inline std::string TraceOutPath;
+    inline std::string CheckTracePath;
+    inline std::vector<PokeSpec> PokeList;
+    inline std::vector<uint64_t> WatchRvas;
 
     inline uint32_t GetVirtualProcessorCount() {
         if (OverrideCpuCount >= 1u && OverrideCpuCount <= 64u)

@@ -120,6 +120,34 @@ uint64_t UnicornEmu::MapKernelStructs() {
     uint64_t EthreadAddr = ETHREAD_BASE_UC;
     uc_mem_write(PrimaryEngine, KPCR_BASE_UC + 0x188, &EthreadAddr, 8);
 
+    // Map dedicated KPCR.LockArray (gs:[0x28]) and KPRCB.LockQueue backing pages.
+    constexpr uint64_t kLockPageSize = 0x1000;
+    void* LockArrayPage = _aligned_malloc((size_t)kLockPageSize, 0x1000);
+    void* LockQueuePage = _aligned_malloc((size_t)kLockPageSize, 0x1000);
+    if (!LockArrayPage || !LockQueuePage) {
+        if (LockArrayPage) _aligned_free(LockArrayPage);
+        if (LockQueuePage) _aligned_free(LockQueuePage);
+        Logger::Log("{RED}Failed to allocate KPCR LockArray/LockQueue pages{RESET}\n");
+        return 1;
+    }
+    memset(LockArrayPage, 0, (size_t)kLockPageSize);
+    memset(LockQueuePage, 0, (size_t)kLockPageSize);
+    struct GuestSpinLockQueue {
+        uint64_t Next;
+        uint64_t Lock;
+    };
+    auto* LockSlots = (GuestSpinLockQueue*)LockArrayPage;
+    for (uint64_t I = 0; I < kLockPageSize / sizeof(GuestSpinLockQueue); ++I) {
+        LockSlots[I].Next = 0;
+        LockSlots[I].Lock = KPCR_LOCK_QUEUE_UC + I * sizeof(uint64_t);
+    }
+    MapRegionPtr(PrimaryEngine, KPCR_LOCK_ARRAY_UC, kLockPageSize, UC_PROT_ALL, LockArrayPage, "KPCR.LockArray");
+    MapRegionPtr(PrimaryEngine, KPCR_LOCK_QUEUE_UC, kLockPageSize, UC_PROT_ALL, LockQueuePage, "KPRCB.LockQueue");
+    uint64_t LockArrayAddr = KPCR_LOCK_ARRAY_UC;
+    uc_mem_write(PrimaryEngine, KPCR_BASE_UC + 0x28, &LockArrayAddr, 8);
+    UnicornMem::TrackExistingOwned(KPCR_LOCK_ARRAY_UC, LockArrayPage, kLockPageSize, "KPCR.LockArray");
+    UnicornMem::TrackExistingOwned(KPCR_LOCK_QUEUE_UC, LockQueuePage, kLockPageSize, "KPRCB.LockQueue");
+
     uint64_t EthreadSize = 0x10000;
     EthreadBlock = _aligned_malloc((size_t)EthreadSize, 0x1000);
     if (!EthreadBlock) {

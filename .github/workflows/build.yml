@@ -1,0 +1,71 @@
+name: Build & Test (Windows x64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache vcpkg installed dependencies
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg_installed
+            ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-x64-windows-${{ hashFiles('vcpkg.json') }}
+
+      - name: Install vcpkg dependencies
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-archives,readwrite"
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\vcpkg-archives" | Out-Null
+          if (-not (Test-Path "vcpkg_installed\x64-windows\lib\unicorn.lib")) {
+            & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows --x-install-root vcpkg_installed
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake --preset vs2022-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          cmake --build --preset vs2022-release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run CTest / Python unit tests
+        shell: pwsh
+        run: |
+          ctest --preset vs2022-release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kevlar-windows-x64-release
+          path: |
+            build/Release/KEVLAR.exe
+            build/Release/zydis_vm_classifier.exe
+            build/Release/pdb_layout.exe
+            build/Release/*.dll
+          if-no-files-found: warn

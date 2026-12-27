@@ -80,6 +80,36 @@ bool ParseWatchRange(const char* Raw, uint64_t& OutLo, uint64_t& OutHi) {
     return true;
 }
 
+bool ParsePokeSpec(const char* Raw, KevlarGlobal::PokeSpec& Out) {
+    if (!Raw || Raw[0] == '\0') return false;
+    std::string S(Raw);
+    size_t Eq = S.find('=');
+    if (Eq == std::string::npos || Eq == 0 || S.find('=', Eq + 1) != std::string::npos) return false;
+    std::string RvaStr = S.substr(0, Eq);
+    std::string ValPart = S.substr(Eq + 1);
+    if (ValPart.empty()) return false;
+
+    uint8_t Width = 8;
+    size_t Colon = ValPart.find(':');
+    if (Colon != std::string::npos) {
+        if (ValPart.find(':', Colon + 1) != std::string::npos) return false;
+        std::string WidthStr = ValPart.substr(Colon + 1);
+        ValPart = ValPart.substr(0, Colon);
+        uint64_t W = 0;
+        if (!ParseStrictU64(WidthStr.c_str(), W, false) || (W != 1 && W != 2 && W != 4 && W != 8)) return false;
+        Width = (uint8_t)W;
+    }
+    uint64_t Rva = 0, Val = 0;
+    if (!ParseStrictU64(RvaStr.c_str(), Rva, true) || !ParseStrictU64(ValPart.c_str(), Val, true)) return false;
+    if (Width == 1 && Val > 0xFFULL) return false;
+    if (Width == 2 && Val > 0xFFFFULL) return false;
+    if (Width == 4 && Val > 0xFFFFFFFFULL) return false;
+    Out.Rva = Rva;
+    Out.Value = Val;
+    Out.Width = Width;
+    return true;
+}
+
 } // namespace
 
 void PrintVersion() {
@@ -120,6 +150,13 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --bb-ring <N>                     Record trailing N basic blocks in summary JSON (0..1000000)\n");
     fprintf(stdout, "  --replay-ioctl <json>             Dispatch scripted CREATE/IOCTL/CLOSE IRPs\n");
     fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
+    fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
+    fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
+    fprintf(stdout, "  --coverage-base <file>            Load baseline coverage TSV and report new edges\n");
+    fprintf(stdout, "  --trace <file>                    Record deterministic block execution trace TSV\n");
+    fprintf(stdout, "  --check <file>                    Verify execution against baseline trace TSV\n");
+    fprintf(stdout, "  --poke <rva>=<val>[:<1|2|4|8>]    Patch driver image bytes before execution (repeatable)\n");
+    fprintf(stdout, "  --watch-rva <rva>                 Log hits and GPRs at driver RVA (repeatable)\n");
     fprintf(stdout, "  --gdb <port>                      Start x86-64 GDB RSP server on 127.0.0.1:<port> (1..65535)\n");
     fprintf(stdout, "  --pause                           Pause before starting emulation\n");
 }
@@ -288,6 +325,46 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             } else if (Arg == "--test-unload") {
                 KevlarGlobal::TestDriverUnload = true;
                 KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--afl-bitmap") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::AflBitmapPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--coverage-out") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::CoverageOutPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--coverage-base") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::CoverageBasePath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--trace") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::TraceOutPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--check") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::CheckTracePath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--poke") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::PokeSpec Spec{};
+                if (!ParsePokeSpec(Val, Spec)) {
+                    fprintf(stderr, "Invalid --poke value: '%s' (expected <rva>=<val>[:1|2|4|8])\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::PokeList.push_back(Spec);
+            } else if (Arg == "--watch-rva") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Rva = 0;
+                if (!ParseStrictU64(Val, Rva, true)) {
+                    fprintf(stderr, "Invalid --watch-rva value: '%s' (expected hex or decimal RVA)\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::WatchRvas.push_back(Rva);
             } else if (Arg == "--gdb") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 uint64_t Port = 0;

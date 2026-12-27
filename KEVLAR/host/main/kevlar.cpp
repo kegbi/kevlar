@@ -29,6 +29,8 @@
 #include "host/providers/provider.h"
 #include "core/registry/virtual_fs.h"
 #include "core/debug/gdb_stub.h"
+#include "core/coverage/edge_coverage.h"
+#include "core/diagnostics/exec_trace.h"
 #include "core/exec/timing_spoof.h"
 #include "api/io/io_device.h"
 #include "api/io/flt_filter.h"
@@ -112,6 +114,22 @@ int main(int Argc, char* Argv[]) {
         std::error_code ReplayEc;
         if (!std::filesystem::is_regular_file(KevlarGlobal::ReplayIoctlJsonPath, ReplayEc)) {
             fprintf(stderr, "Replay IOCTL script not found: %s\n", KevlarGlobal::ReplayIoctlJsonPath.c_str());
+            fflush(nullptr);
+            return 1;
+        }
+    }
+    if (!KevlarGlobal::CoverageBasePath.empty()) {
+        std::error_code CovEc;
+        if (!std::filesystem::is_regular_file(KevlarGlobal::CoverageBasePath, CovEc)) {
+            fprintf(stderr, "Coverage baseline not found: %s\n", KevlarGlobal::CoverageBasePath.c_str());
+            fflush(nullptr);
+            return 1;
+        }
+    }
+    if (!KevlarGlobal::CheckTracePath.empty()) {
+        std::error_code TrEc;
+        if (!std::filesystem::is_regular_file(KevlarGlobal::CheckTracePath, TrEc)) {
+            fprintf(stderr, "Trace baseline not found: %s\n", KevlarGlobal::CheckTracePath.c_str());
             fflush(nullptr);
             return 1;
         }
@@ -220,6 +238,20 @@ int main(int Argc, char* Argv[]) {
     if (uint8_t* DrvHostBase = (uint8_t*)UnicornMem::UcToHost(DRIVER_BASE_UC)) {
         const uint64_t AlignedDrvSize = (MainModule->GetVirtualSize() + 0xFFFULL) & ~0xFFFULL;
         UnicornEmu::InitImageLoadConfig(DrvHostBase, DRIVER_BASE_UC, AlignedDrvSize, false);
+        for (const auto& Poke : KevlarGlobal::PokeList) {
+            if (Poke.Rva > AlignedDrvSize || Poke.Width > AlignedDrvSize - Poke.Rva) {
+                Logger::Log("{RED}[POKE] Out-of-bounds RVA 0x%llx (width=%u, image_size=0x%llx){RESET}\n",
+                    (unsigned long long)Poke.Rva, (unsigned)Poke.Width, (unsigned long long)AlignedDrvSize);
+                fprintf(stderr, "Out-of-bounds --poke RVA 0x%llx (width=%u, image_size=0x%llx)\n",
+                    (unsigned long long)Poke.Rva, (unsigned)Poke.Width, (unsigned long long)AlignedDrvSize);
+                UnicornEmu::Shutdown();
+                Logger::CloseFile();
+                return 1;
+            }
+            memcpy(DrvHostBase + Poke.Rva, &Poke.Value, Poke.Width);
+            Logger::Log("{CYN}[POKE] drv+0x%llx = 0x%llx (%u bytes){RESET}\n",
+                (unsigned long long)Poke.Rva, (unsigned long long)Poke.Value, (unsigned)Poke.Width);
+        }
         UnicornEmu::ApplyPeSectionProtections(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC, AlignedDrvSize, DrvHostBase);
     }
 
@@ -280,6 +312,18 @@ int main(int Argc, char* Argv[]) {
     UnicornEmu::MapKuserSharedData();
 
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);
+    if (!EdgeCoverage::Initialize(KevlarGlobal::AflBitmapPath, KevlarGlobal::CoverageOutPath, KevlarGlobal::CoverageBasePath)) {
+        Logger::Log("{RED}[COV] Failed to initialize edge coverage{RESET}\n");
+        UnicornEmu::Shutdown();
+        Logger::CloseFile();
+        return 1;
+    }
+    if (!ExecTrace::Initialize(KevlarGlobal::TraceOutPath, KevlarGlobal::CheckTracePath)) {
+        Logger::Log("{RED}[TRACE] Failed to initialize execution trace{RESET}\n");
+        UnicornEmu::Shutdown();
+        Logger::CloseFile();
+        return 1;
+    }
     if (KevlarGlobal::WatchDrvWrites) {
         KevlarSnapshot::EnableDrvWriteWatch(KevlarGlobal::WatchDrvLoRva, KevlarGlobal::WatchDrvHiRva);
     }
@@ -551,6 +595,23 @@ int main(int Argc, char* Argv[]) {
     if (WatchdogThread) {
         WaitForSingleObject(WatchdogThread, 1000);
         CloseHandle(WatchdogThread);
+    }
+
+    {
+        bool TraceDiverged = false;
+        if (!ExecTrace::Finalize(TraceDiverged)) {
+            Logger::Log("{RED}[TRACE] Failed to finalize execution trace{RESET}\n");
+            HardError = true;
+        }
+        if (TraceDiverged) {
+            KevlarGlobal::SetStopReason("trace_divergence");
+            HardError = true;
+        }
+        EdgeCoverage::Stats CovStats{};
+        if (!EdgeCoverage::Finalize(CovStats)) {
+            Logger::Log("{RED}[COV] Failed to finalize edge coverage{RESET}\n");
+            HardError = true;
+        }
     }
 
     const std::string FinalStopReason = KevlarGlobal::GetStopReason();

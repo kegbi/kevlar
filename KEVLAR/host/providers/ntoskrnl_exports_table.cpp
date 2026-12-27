@@ -847,4 +847,5 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("MmIsDriverVerifyingByAddress", h_MmIsDriverVerifyingByAddress);
     Provider::AddFuncImpl("MmIsVerifierEnabled", h_MmIsVerifierEnabled);
     Provider::AddFuncImpl("VfIsVerificationEnabled", h_VfIsVerificationEnabled);
+    Provider::AddFuncImpl("RtlPcToFileHeader", h_RtlPcToFileHeader);
 }

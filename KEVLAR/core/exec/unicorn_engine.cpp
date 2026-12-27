@@ -7,6 +7,8 @@
 #include "core/memory/guest_page_tables.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/diagnostics/diag_center.h"
+#include "core/coverage/edge_coverage.h"
+#include "core/diagnostics/exec_trace.h"
 #include "core/debug/gdb_stub.h"
 #include "core/process/unicorn_threading.h"
 #include "api/ke/ke_timer.h"
@@ -283,6 +285,8 @@ void UnicornEmu::Shutdown() {
     if (DiagCenter::Instance().IsEnabled()) {
         DiagCenter::Instance().Shutdown();
     }
+    EdgeCoverage::Reset();
+    ExecTrace::Reset();
 
     SentinelMap.clear();
     MappedRegions.clear();
