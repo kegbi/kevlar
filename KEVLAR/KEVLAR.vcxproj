@@ -264,6 +264,7 @@
     <ClCompile Include="host\snapshot\kevlar_ioctl_replay.cpp" />
     <ClCompile Include="host\snapshot\kevlar_replay_flt.cpp" />
     <ClCompile Include="host\snapshot\kevlar_replay_net.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_replay_ob.cpp" />
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp" />
     <ClCompile Include="host\providers\provider.cpp" />
     <ClCompile Include="host\providers\ntoskrnl_provider.cpp" />

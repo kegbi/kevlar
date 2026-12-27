@@ -218,6 +218,7 @@ set(KEVLAR_SOURCES
     KEVLAR/host/snapshot/kevlar_ioctl_replay.cpp
     KEVLAR/host/snapshot/kevlar_replay_flt.cpp
     KEVLAR/host/snapshot/kevlar_replay_net.cpp
+    KEVLAR/host/snapshot/kevlar_replay_ob.cpp
     KEVLAR/host/telemetry/kevlar_telemetry.cpp
     KEVLAR/host/providers/provider.cpp
     KEVLAR/host/providers/ntoskrnl_provider.cpp

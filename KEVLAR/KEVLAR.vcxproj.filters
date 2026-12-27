@@ -534,6 +534,9 @@
     <ClCompile Include="host\snapshot\kevlar_replay_net.cpp">
       <Filter>host\snapshot</Filter>
     </ClCompile>
+    <ClCompile Include="host\snapshot\kevlar_replay_ob.cpp">
+      <Filter>host\snapshot</Filter>
+    </ClCompile>
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp">
       <Filter>host\telemetry</Filter>
     </ClCompile>

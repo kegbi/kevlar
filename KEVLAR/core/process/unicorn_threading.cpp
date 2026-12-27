@@ -472,7 +472,12 @@ ThreadContext* UnicornThread::Create(uint64_t StartRoutine, uint64_t StartContex
 }
 
 ThreadContext* UnicornThread::CreateEx(uint64_t StartRoutine, uint64_t Arg1, uint64_t Arg2, uint64_t Arg3, uint64_t Arg4, PHANDLE OutHandle, bool StartSuspended) {
-    return CreateThreadInternal(StartRoutine, Arg1, Arg2, Arg3, Arg4, 4, OutHandle, StartSuspended);
+    uint64_t OwnerPid = 4ULL;
+    if (const auto* BaseThr = (const _ETHREAD*)UnicornMem::UcToHost(ETHREAD_BASE_UC)) {
+        uint64_t CidPid = (uint64_t)(uintptr_t)OsLayout::GetThreadCidProcess(BaseThr);
+        if (CidPid != 0) OwnerPid = CidPid;
+    }
+    return CreateThreadInternal(StartRoutine, Arg1, Arg2, Arg3, Arg4, 4, OutHandle, StartSuspended, OwnerPid);
 }
 
 void UnicornThread::Resume(ThreadContext* Ctx) {

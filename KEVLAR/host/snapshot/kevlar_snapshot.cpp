@@ -7,6 +7,7 @@
 #include "core/loader/kernel_structs.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/memory/guest_page_tables.h"
+#include "core/process/unicorn_threading.h"
 #include "core/registry/virtual_fs.h"
 #include "core/debug/dbg_bugcheck.h"
 #include "core/debug/dbg_print.h"
@@ -548,6 +549,22 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
         } else {
             UnicornMem::SetPageProtection(Uc, RE.Begin, RE.Size, EffPerms);
             Restored++;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> ThrGuard(UnicornThread::ThreadLock);
+        for (const auto& RE : RegionEntries) {
+            const uint64_t EndAligned = PAGE_ALIGN_UP(RE.Begin + RE.Size);
+            if (RE.Begin >= 0xFFFFF71000000000ULL && RE.Begin < 0xFFFFF72000000000ULL) {
+                const uint64_t NextStack = EndAligned + 0x1000ULL;
+                if (NextStack > UnicornThread::NextStackAddr) UnicornThread::NextStackAddr = NextStack;
+            }
+            if (RE.Begin >= 0xFFFFF80600000000ULL && RE.Begin < 0xFFFFF80700000000ULL) {
+                if (EndAligned > UnicornThread::NextEthreadAddr) UnicornThread::NextEthreadAddr = EndAligned;
+            }
+            if (RE.Begin >= POOL_BASE_UC && RE.Begin < POOL_BASE_UC + 0x100000000ULL) {
+                if (EndAligned > UnicornMem::NextPoolAddr) UnicornMem::NextPoolAddr = EndAligned;
+            }
         }
     }
 

@@ -49,6 +49,7 @@ void RemoveReplayTraceHooks(void* UcEnginePtr);
 void CtxMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, int64_t Value, void* UserData);
 bool TryHandleFltReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq);
 bool TryHandleNetReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq);
+bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq);
 
 #pragma pack(push, 1)
 struct SnapshotExtV4 {
