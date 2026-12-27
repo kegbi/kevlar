@@ -3,6 +3,13 @@
 #include "core/debug/gdb_stub.h"
 #include "host/config/config.h"
 #include "core/exec/unicorn_engine.h"
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+std::mutex gDbgFilterMu;
+std::unordered_map<uint64_t, bool> gDbgFilterStates;
+} // namespace
 
 ULONG h_DbgPrompt(PCCH Prompt, PCH Response, ULONG Length) {
     auto HostPrompt = UcPtr(Prompt);
@@ -74,4 +81,16 @@ void h_DbgBreakPointWithStatus(ULONG Status) {
 
 void h_DbgBreakPoint() {
     h_DbgBreakPointWithStatus(0);
+}
+
+NTSTATUS h_DbgSetDebugFilterState(uint32_t ComponentId, uint32_t Level, uint8_t State) {
+    const uint64_t Key = ((uint64_t)ComponentId << 32) | (uint64_t)Level;
+    std::lock_guard<std::mutex> G(gDbgFilterMu);
+    gDbgFilterStates[Key] = (State != 0);
+    return STATUS_SUCCESS;
+}
+
+void DbgMiscResetAll() {
+    std::lock_guard<std::mutex> G(gDbgFilterMu);
+    gDbgFilterStates.clear();
 }

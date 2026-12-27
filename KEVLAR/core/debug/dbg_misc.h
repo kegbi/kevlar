@@ -10,3 +10,5 @@ NTSTATUS h_KdDisableDebugger();
 NTSTATUS h_KdEnableDebugger();
 void h_DbgBreakPoint();
 void h_DbgBreakPointWithStatus(ULONG Status);
+NTSTATUS h_DbgSetDebugFilterState(uint32_t ComponentId, uint32_t Level, uint8_t State);
+void DbgMiscResetAll();

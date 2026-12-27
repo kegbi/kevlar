@@ -132,108 +132,6 @@ class TestKevlarSeExportsDriverPathCr8(KevlarTestBase):
         ]
         data_init = bytearray(0x400)
 
-        def build_code(a: Asm64, iat: dict[str, int]) -> int:
-            a.push_reg(RBX)
-            a.push_reg(R12)
-            a.push_reg(R13)
-            a.push_reg(R14)
-            a.sub_rsp(0x30)
-
-            # RBX = *SeExports
-            a.mov_rax_rva64(iat["SeExports"])
-            _emit_mov_reg_mem_base_disp(a, RBX, RAX, 0)
-            a.mov_reg_reg(RAX, RBX)
-            a.fail_if_zero(1, "epilog")
-
-            # Verify LUID blocks preserved:
-            # 0x168..0x178 = 0x19, 0x1a, 0x1b
-            expected_luids = [
-                (0x168, 0x19), (0x170, 0x1A), (0x178, 0x1B),
-                (0x190, 0x1C), (0x198, 0x1D), (0x1A0, 0x1E), (0x1A8, 0x1F),
-                (0x1B0, 0x20), (0x1B8, 0x21), (0x1C0, 0x22), (0x1C8, 0x23),
-                (0x228, 0x24),
-            ]
-            for step, (off, val) in enumerate(expected_luids, start=10):
-                _emit_mov_reg_mem_base_disp(a, RAX, RBX, off)
-                a.cmp_eax_imm32(val)
-                ok = f"_luid_ok_{step}"
-                a.jz(ok)
-                a.mov_reg_imm64(RAX, 0xC0000100 + step)
-                a.jmp_label("epilog")
-                a.label(ok)
-
-            # Check all PSID slots in [0x258, 0x3F8]:
-            # non-null, inside [RBX + 0x400, RBX + 0x2000), and RtlValidSid == TRUE
-            a.mov_reg_imm64(R12, 0x258)
-            a.label("sid_loop")
-            # cmp r12, 0x3F8; ja sid_loop_done
-            a.emit(b"\x49\x81\xFC" + struct.pack("<I", 0x3F8))
-            a.ja("sid_loop_done")
-
-            # r13 = qword ptr [rbx + r12]
-            a.emit(b"\x4E\x8B\x2C\x23")
-            a.mov_reg_reg(RAX, R13)
-            a.fail_if_zero(30, "epilog")
-
-            # r14 = r13 - rbx
-            a.mov_reg_reg(R14, R13)
-            a.emit(b"\x49\x29\xDE")  # sub r14, rbx
-            # check r14 >= 0x400 and r14 < 0x2000
-            a.emit(b"\x49\x81\xFE" + struct.pack("<I", 0x400))
-            a.jae("range_lo_ok_" + str(len(a.buf)))
-            a.mov_reg_imm64(RAX, 0xC0000201)
-            a.jmp_label("epilog")
-            a.label("range_lo_ok_" + str(len(a.buf) - 10))
-            # simpler clean jump labels
-            a.emit(b"\x90")
-
-            a.emit(b"\x49\x81\xFE" + struct.pack("<I", 0x2000))
-            a.jb("range_hi_ok")
-            a.mov_reg_imm64(RAX, 0xC0000202)
-            a.jmp_label("epilog")
-            a.label("range_hi_ok")
-
-            # RtlValidSid(r13)
-            a.mov_reg_reg(RCX, R13)
-            a.call_iat(iat["RtlValidSid"])
-            a.test_al_al()
-            a.jnz("sid_valid_ok")
-            a.mov_reg_imm64(RAX, 0xC0000203)
-            a.jmp_label("epilog")
-            a.label("sid_valid_ok")
-
-            # r12 += 8
-            a.emit(b"\x49\x83\xC4\x08")
-            a.jmp_label("sid_loop")
-
-            a.label("sid_loop_done")
-
-            # RtlCreateAcl(acl_buf, 0x200, 2)
-            a.lea_reg_rva(RCX, 0x3100)
-            a.mov_reg_imm64(RDX, 0x200)
-            a.mov_reg_imm64(R8, 2)
-            a.call_iat(iat["RtlCreateAcl"])
-            a.fail_if_nonzero_eax(40, "epilog")
-
-            # RtlAddAccessAllowedAce(acl_buf, 2, 0x10000000, *(RBX + 0x3F8))
-            a.lea_reg_rva(RCX, 0x3100)
-            a.mov_reg_imm64(RDX, 2)
-            a.mov_reg_imm64(R8, 0x10000000)
-            _emit_mov_reg_mem_base_disp(a, R9, RBX, 0x3F8)
-            a.call_iat(iat["RtlAddAccessAllowedAce"])
-            a.fail_if_nonzero_eax(41, "epilog")
-
-            a.xor_reg_reg(RAX)
-            a.label("epilog")
-            a.add_rsp(0x30)
-            a.pop_reg(R14)
-            a.pop_reg(R13)
-            a.pop_reg(R12)
-            a.pop_reg(RBX)
-            a.ret()
-            return 0x1000
-
-        # Fix the label typo risk by building cleanly below
         def build_code_clean(a: Asm64, iat: dict[str, int]) -> int:
             a.push_reg(RBX)
             a.push_reg(R12)
@@ -634,23 +532,6 @@ class TestKevlarSeExportsDriverPathCr8(KevlarTestBase):
             a.mov_reg_imm64(RAX, 1)
             a.ret()
             return 0x1000
-
-        def build_unwind(a: Asm64, iat: dict[str, int], unw_rva: int):
-            prolog_size = a.labels["prolog_end"] - a.labels["fn_begin"]
-            # UNWIND_INFO: version=1, flags=UNW_FLAG_EHANDLER(1), 3 codes:
-            # sub rsp, 0x28 (op=2, info=4), push r12 (op=0, info=12), push rbx (op=0, info=3)
-            hdr = bytes([0x09, prolog_size, 3, 0])
-            codes = bytes([
-                prolog_size, 0x42,  # UWOP_ALLOC_SMALL (0x28 = (4+1)*8)
-                2, 0xC0,            # UWOP_PUSH_NONVOL R12
-                1, 0x30,            # UWOP_PUSH_NONVOL RBX
-            ])
-            pad = b"\x00\x00"
-            handler_rva = struct.pack("<I", iat["__C_specific_handler"])
-            # Actually handler RVA needs to be code RVA; emit a tiny thunk or use jump?
-            # Wait: KEVLAR reads UNWIND_INFO handler RVA and compares to SentinelMap/IAT?
-            # Check standard _synth_pe64 pattern: use direct jmp [iat] thunk!
-            raise RuntimeError("unreachable")
 
         # Include a tiny jmp [iat["__C_specific_handler"]] thunk at the end of .text
         def build_code_with_thunk(a: Asm64, iat: dict[str, int]) -> int:

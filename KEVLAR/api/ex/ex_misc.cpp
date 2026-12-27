@@ -9,6 +9,7 @@
 #include <objbase.h>
 #include <ostream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static uc_engine* GetActiveEngineForExMisc() {
@@ -27,6 +28,11 @@ struct KevlarCallbackRegistration {
 std::mutex gCallbackLock;
 std::unordered_map<std::wstring, uint64_t> gNamedCallbacks;
 std::unordered_map<uint64_t, std::vector<uint64_t>> gObjectRegistrations;
+
+// Leaf mutex: never held across pool allocation/free or guest memory I/O.
+std::mutex gExtShimMu;
+std::unordered_set<uint64_t> gRegisteredExtensions;
+std::unordered_set<uint64_t> gRegisteredShims;
 
 std::wstring NormalizeCallbackName(const wchar_t* Raw, size_t CharLen) {
     std::wstring Out;
@@ -366,9 +372,59 @@ void ExCallbackImportRegistrationRow(uint64_t CallbackObjectUc, uint64_t Registr
 }
 
 void ExCallbackResetSnapshotState() {
-    std::lock_guard<std::mutex> G(gCallbackLock);
-    gNamedCallbacks.clear();
-    gObjectRegistrations.clear();
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        gNamedCallbacks.clear();
+        gObjectRegistrations.clear();
+    }
+    std::lock_guard<std::mutex> E(gExtShimMu);
+    gRegisteredExtensions.clear();
+    gRegisteredShims.clear();
+}
+
+NTSTATUS h_ExRegisterExtension(uint64_t OutExtensionPtrUc, uint32_t RegistrationVersion, uint64_t RegistrationInfoUc) {
+    if (!OutExtensionPtrUc || !RegistrationInfoUc)
+        return STATUS_INVALID_PARAMETER;
+    if (RegistrationVersion == 0 || (RegistrationVersion & 0xFFFFu) < 1u)
+        return (NTSTATUS)0xC0000059L; // STATUS_REVISION_MISMATCH
+    uc_engine* Uc = GetActiveEngineForExMisc();
+    if (!Uc)
+        return (NTSTATUS)0xC0000001L;
+    uint64_t ExtUc = UnicornMem::AllocatePoolWithTag(Uc, 0x40u, 'txeE');
+    if (!ExtUc)
+        return (NTSTATUS)0xC000009AL; // STATUS_INSUFFICIENT_RESOURCES
+    if (void* HostExt = UnicornMem::UcToHost(ExtUc))
+        memset(HostExt, 0, 0x40u);
+    if (!UnicornMem::WriteGuestBytes(Uc, OutExtensionPtrUc, &ExtUc, sizeof(ExtUc))) {
+        UnicornMem::FreePool(Uc, ExtUc);
+        return STATUS_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> G(gExtShimMu);
+    gRegisteredExtensions.insert(ExtUc);
+    return STATUS_SUCCESS;
+}
+
+void h_ExUnregisterExtension(uint64_t ExtensionUc) {
+    if (!ExtensionUc) return;
+    bool Removed = false;
+    {
+        std::lock_guard<std::mutex> G(gExtShimMu);
+        Removed = (gRegisteredExtensions.erase(ExtensionUc) > 0);
+    }
+    if (Removed) {
+        uc_engine* Uc = GetActiveEngineForExMisc();
+        if (Uc) UnicornMem::FreePool(Uc, ExtensionUc);
+    }
+}
+
+NTSTATUS h_KseRegisterShim(uint64_t ShimUc, uint64_t DriverObjectUc, uint64_t ContextUc) {
+    (void)DriverObjectUc;
+    (void)ContextUc;
+    if (!ShimUc)
+        return STATUS_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> G(gExtShimMu);
+    gRegisteredShims.insert(ShimUc);
+    return STATUS_SUCCESS;
 }
 
 uint32_t ExFireNamedSystemCallback(const std::wstring& Name, PVOID Argument1, PVOID Argument2) {

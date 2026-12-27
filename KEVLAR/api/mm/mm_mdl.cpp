@@ -465,6 +465,11 @@ PMDL h_MmAllocatePagesForMdl(uint64_t LowAddress, uint64_t HighAddress, uint64_t
     return h_MmAllocatePagesForMdlEx(LowAddress, HighAddress, SkipBytes, TotalBytes, 0, 0);
 }
 
+PMDL h_MmAllocateNodePagesForMdlEx(uint64_t LowAddress, uint64_t HighAddress, uint64_t SkipBytes, SIZE_T TotalBytes, uint32_t CacheType, uint32_t IdealNode, ULONG Flags) {
+    (void)IdealNode;
+    return h_MmAllocatePagesForMdlEx(LowAddress, HighAddress, SkipBytes, TotalBytes, CacheType, Flags);
+}
+
 PMDL h_MmAllocatePagesForMdlEx(uint64_t LowAddress, uint64_t HighAddress, uint64_t SkipBytes, SIZE_T TotalBytes, uint32_t CacheType, ULONG Flags) {
     Logger::Log("{BLU}MmAllocatePagesForMdlEx: Low=0x%llx High=0x%llx Skip=0x%llx Size=0x%llx Cache=%u Flags=0x%x{RESET}\n",
         LowAddress, HighAddress, SkipBytes, TotalBytes, CacheType, Flags);

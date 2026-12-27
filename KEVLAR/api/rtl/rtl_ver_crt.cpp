@@ -421,7 +421,37 @@ WCHAR h_RtlAnsiCharToUnicodeChar(PUCHAR* SourceCharPtrUc) {
     return OutCh;
 }
 
-NTSTATUS h_RtlInvokeStartRoutines(uint64_t RoutinesArrayUc, uint32_t Count, uint64_t ContextUc) {
+#pragma pack(push, 8)
+struct RtlStartStopEntry {
+    uint64_t FlagMask;      // +0x00: bit mask tested in *StateFlagsPtr
+    uint64_t StartRoutine;  // +0x08: NTSTATUS (*)(void)
+    uint64_t StopRoutine;   // +0x10: void (*)(void)
+};
+#pragma pack(pop)
+static_assert(sizeof(RtlStartStopEntry) == 24, "RtlStartStopEntry must be 24 bytes");
+
+void h_RtlInvokeStopRoutines(uint64_t TableUc, uint32_t Count, uint64_t StateFlagsPtrUc) {
+    if (!TableUc || !StateFlagsPtrUc || Count == 0 || Count > kMaxStartRoutines) return;
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return;
+
+    RtlStartStopEntry Entries[kMaxStartRoutines] = {};
+    if (!UnicornMem::ReadGuestBytes(Uc, TableUc, Entries, (size_t)Count * sizeof(RtlStartStopEntry)))
+        return;
+
+    for (uint32_t I = Count; I > 0; --I) {
+        if (KevlarGlobal::StopRequested) break;
+        const RtlStartStopEntry& E = Entries[I - 1u];
+        uint64_t CurFlags = 0;
+        if (!UnicornMem::ReadGuestBytes(Uc, StateFlagsPtrUc, &CurFlags, sizeof(CurFlags)))
+            break;
+        if ((CurFlags & E.FlagMask) != 0 && E.StopRoutine != 0) {
+            UnicornEmu::InvokeGuestFunction(E.StopRoutine, 0, 0, 0, 0, 0, nullptr, 0);
+        }
+    }
+}
+
+NTSTATUS h_RtlInvokeStartRoutines(uint64_t TableUc, uint32_t Count, uint64_t StateFlagsPtrUc) {
     bool LogOnce = false;
     {
         std::lock_guard<std::mutex> Guard(gLogMu);
@@ -431,27 +461,79 @@ NTSTATUS h_RtlInvokeStartRoutines(uint64_t RoutinesArrayUc, uint32_t Count, uint
         }
     }
     if (LogOnce) {
-        Logger::Log("{GRY}\tRtlInvokeStartRoutines: array=0x%llx count=%u ctx=0x%llx{RESET}\n",
-            RoutinesArrayUc, Count, ContextUc);
+        Logger::Log("{GRY}\tRtlInvokeStartRoutines: table=0x%llx count=%u state=0x%llx{RESET}\n",
+            TableUc, Count, StateFlagsPtrUc);
     }
 
     if (Count == 0) return STATUS_SUCCESS;
-    if (!RoutinesArrayUc || Count > kMaxStartRoutines) return STATUS_INVALID_PARAMETER;
+    if (!TableUc || !StateFlagsPtrUc || Count > kMaxStartRoutines) return STATUS_INVALID_PARAMETER;
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return STATUS_UNSUCCESSFUL;
 
-    uint64_t Routines[kMaxStartRoutines] = {};
-    if (!UnicornMem::ReadGuestBytes(CurrentUc(), RoutinesArrayUc, Routines, (size_t)Count * sizeof(uint64_t)))
+    RtlStartStopEntry Entries[kMaxStartRoutines] = {};
+    if (!UnicornMem::ReadGuestBytes(Uc, TableUc, Entries, (size_t)Count * sizeof(RtlStartStopEntry)))
         return STATUS_INVALID_PARAMETER;
 
     for (uint32_t I = 0; I < Count; ++I) {
         if (KevlarGlobal::StopRequested) return STATUS_UNSUCCESSFUL;
-        if (Routines[I] == 0) continue;
+        const RtlStartStopEntry& E = Entries[I];
+        uint64_t CurFlags = 0;
+        if (!UnicornMem::ReadGuestBytes(Uc, StateFlagsPtrUc, &CurFlags, sizeof(CurFlags)))
+            return STATUS_INVALID_PARAMETER;
+        if ((CurFlags & E.FlagMask) != 0) continue;
+        if (E.StartRoutine == 0) continue;
+
         uint64_t Ret = 0;
-        if (!UnicornEmu::InvokeGuestFunction(Routines[I], ContextUc, 0, 0, 0, 1, &Ret, 0))
+        if (!UnicornEmu::InvokeGuestFunction(E.StartRoutine, 0, 0, 0, 0, 0, &Ret, 0)) {
+            h_RtlInvokeStopRoutines(TableUc, Count, StateFlagsPtrUc);
             return STATUS_UNSUCCESSFUL;
+        }
         NTSTATUS St = (NTSTATUS)(uint32_t)Ret;
-        if (St < 0) return St;
+        if (St < 0) {
+            h_RtlInvokeStopRoutines(TableUc, Count, StateFlagsPtrUc);
+            return St;
+        }
     }
     return STATUS_SUCCESS;
+}
+
+NTSTATUS h_RtlInitializeTimerWheel(
+    uint64_t WheelUc,
+    uint16_t NumSlots,
+    uint16_t SlotShift,
+    uint32_t Param4,
+    uint32_t Param5) {
+    (void)Param4;
+    (void)Param5;
+    if (!WheelUc || SlotShift < 1u || SlotShift > 0x4000u || NumSlots < 4u || NumSlots > 0x8000u)
+        return STATUS_INVALID_PARAMETER;
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return STATUS_UNSUCCESSFUL;
+
+    const size_t TotalBytes = 0x38u + (size_t)NumSlots * 0x18u;
+    std::vector<uint8_t> Buf(TotalBytes, 0u);
+    const uint32_t TickVal = Param5 ? Param5 : 1u;
+    const uint16_t MaxSlot = (uint16_t)(NumSlots - 1u);
+    const uint16_t One = 1u;
+    memcpy(Buf.data() + 0x00u, &TickVal, sizeof(TickVal));
+    memcpy(Buf.data() + 0x04u, &TickVal, sizeof(TickVal));
+    memcpy(Buf.data() + 0x18u, &MaxSlot, sizeof(MaxSlot));
+    memcpy(Buf.data() + 0x1Au, &SlotShift, sizeof(SlotShift));
+    memcpy(Buf.data() + 0x1Cu, &One, sizeof(One));
+    memcpy(Buf.data() + 0x1Eu, &One, sizeof(One));
+    for (uint32_t B = 0; B < (uint32_t)NumSlots; ++B) {
+        const size_t Off = 0x38u + (size_t)B * 0x18u;
+        const uint64_t SelfVa = WheelUc + (uint64_t)Off;
+        memcpy(Buf.data() + Off, &SelfVa, sizeof(SelfVa));
+        memcpy(Buf.data() + Off + 8u, &SelfVa, sizeof(SelfVa));
+    }
+    if (!UnicornMem::WriteGuestBytes(Uc, WheelUc, Buf.data(), Buf.size()))
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+void h_RtlCleanupTimerWheel(uint64_t WheelUc) {
+    (void)WheelUc;
 }
 
 bool ReadGuestWstrBounded(uc_engine* Uc, uint64_t Va, std::wstring& Out, size_t MaxChars = kMaxStateStrChars) {
@@ -574,6 +656,13 @@ void RegisterExports() {
     Provider::AddFuncImpl("strnlen", h_strnlen);
     Provider::AddFuncImpl("RtlAnsiCharToUnicodeChar", h_RtlAnsiCharToUnicodeChar);
     Provider::AddFuncImpl("RtlInvokeStartRoutines", h_RtlInvokeStartRoutines);
+    Provider::AddFuncImpl("NETIO.SYS!RtlInvokeStartRoutines", h_RtlInvokeStartRoutines);
+    Provider::AddFuncImpl("RtlInvokeStopRoutines", h_RtlInvokeStopRoutines);
+    Provider::AddFuncImpl("NETIO.SYS!RtlInvokeStopRoutines", h_RtlInvokeStopRoutines);
+    Provider::AddFuncImpl("RtlInitializeTimerWheel", h_RtlInitializeTimerWheel);
+    Provider::AddFuncImpl("NETIO.SYS!RtlInitializeTimerWheel", h_RtlInitializeTimerWheel);
+    Provider::AddFuncImpl("RtlCleanupTimerWheel", h_RtlCleanupTimerWheel);
+    Provider::AddFuncImpl("NETIO.SYS!RtlCleanupTimerWheel", h_RtlCleanupTimerWheel);
     Provider::AddFuncImpl("RtlGetPersistedStateLocation", h_RtlGetPersistedStateLocation);
     Provider::AddFuncImpl("RtlLogUnexpectedCodepath", h_RtlLogUnexpectedCodepath);
 }

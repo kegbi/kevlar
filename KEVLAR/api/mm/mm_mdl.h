@@ -11,6 +11,7 @@ void h_MmUnmapLockedPages(PVOID BaseAddress, PMDL Mdl);
 PVOID h_MmGetSystemAddressForMdlSafe(PMDL Mdl, ULONG Priority);
 PMDL h_MmAllocatePagesForMdl(uint64_t LowAddress, uint64_t HighAddress, uint64_t SkipBytes, SIZE_T TotalBytes);
 PMDL h_MmAllocatePagesForMdlEx(uint64_t LowAddress, uint64_t HighAddress, uint64_t SkipBytes, SIZE_T TotalBytes, uint32_t CacheType, ULONG Flags);
+PMDL h_MmAllocateNodePagesForMdlEx(uint64_t LowAddress, uint64_t HighAddress, uint64_t SkipBytes, SIZE_T TotalBytes, uint32_t CacheType, uint32_t IdealNode, ULONG Flags);
 void h_MmFreePagesFromMdl(PMDL Mdl);
 SIZE_T h_MmSizeOfMdl(PVOID Base, SIZE_T Length);
 NTSTATUS h_MmProtectMdlSystemAddress(PMDL MemoryDescriptorList, ULONG NewProtect);

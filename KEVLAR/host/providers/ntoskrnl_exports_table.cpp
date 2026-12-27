@@ -183,7 +183,6 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("ObfDereferenceObject", h_ObfDereferenceObject);
     Provider::AddFuncImpl("ObDereferenceObject", h_ObfDereferenceObject);
     Provider::AddFuncImpl("PsLookupThreadByThreadId", h_PsLookupThreadByThreadId);
-    Provider::AddFuncImpl("RtlDuplicateUnicodeString", h_RtlDuplicateUnicodeString);
     Provider::AddFuncImpl("ExSystemTimeToLocalTime", h_ExSystemTimeToLocalTime);
     Provider::AddFuncImpl("ProbeForRead", h_ProbeForRead);
     Provider::AddFuncImpl("ProbeForWrite", h_ProbeForWrite);
@@ -438,7 +437,12 @@ void ntoskrnl_provider::Initialize() {
 
     Provider::AddFuncImpl("MmAllocatePagesForMdl", h_MmAllocatePagesForMdl);
     Provider::AddFuncImpl("MmAllocatePagesForMdlEx", h_MmAllocatePagesForMdlEx);
+    Provider::AddFuncImpl("MmAllocateNodePagesForMdlEx", h_MmAllocateNodePagesForMdlEx);
     Provider::AddFuncImpl("MmFreePagesFromMdl", h_MmFreePagesFromMdl);
+    Provider::AddFuncImpl("ExRegisterExtension", h_ExRegisterExtension);
+    Provider::AddFuncImpl("ExUnregisterExtension", h_ExUnregisterExtension);
+    Provider::AddFuncImpl("KseRegisterShim", h_KseRegisterShim);
+    Provider::AddFuncImpl("DbgSetDebugFilterState", h_DbgSetDebugFilterState);
     Provider::AddFuncImpl("IoAllocateWorkItem", h_IoAllocateWorkItem);
     Provider::AddFuncImpl("IoFreeWorkItem", h_IoFreeWorkItem);
     Provider::AddFuncImpl("IoQueueWorkItem", h_IoQueueWorkItem);

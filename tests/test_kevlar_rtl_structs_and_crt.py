@@ -625,18 +625,21 @@ class TestKevlarRtlStructsAndCrt(KevlarTestBase):
             a.emit(b"\x44\x29\xD0")  # sub eax, r10d
             a.ret()
 
-            # Start routine ok: increments counter at DATA+0x180, returns 0
-            a.label("sr_ok")
-            a.mov_rax_rva64(DATA_RVA + 0x180)
-            _emit_add_reg_imm(a, RAX, 1)
-            a.mov_rva64_rax(DATA_RVA + 0x180)
+            # Start routine 0 (mask 0x1): sets bit 0x1 in DATA+0x190, appends '1' (0x11) to log at DATA+0x188
+            a.label("sr_0")
+            a.mov_rax_rva64(DATA_RVA + 0x190); a.emit(b"\x48\x83\xC8\x01"); a.mov_rva64_rax(DATA_RVA + 0x190)
+            a.mov_rax_rva64(DATA_RVA + 0x180); _emit_add_reg_imm(a, RAX, 1); a.mov_rva64_rax(DATA_RVA + 0x180)
             a.xor_reg_reg(RAX); a.ret()
 
-            # Start routine fail: increments counter at DATA+0x180, returns 0xC0000001
+            # Stop routine 0: clears bit 0x1, records rollback marker 0xAA in DATA+0x198
+            a.label("stop_0")
+            a.mov_rax_rva64(DATA_RVA + 0x190); a.emit(b"\x48\x83\xE0\xFE"); a.mov_rva64_rax(DATA_RVA + 0x190)
+            a.mov_reg_imm64(RAX, 0xAA); a.mov_rva64_rax(DATA_RVA + 0x198)
+            a.ret()
+
+            # Start routine fail (mask 0x4): returns 0xC0000001 without setting bit 0x4
             a.label("sr_fail")
-            a.mov_rax_rva64(DATA_RVA + 0x180)
-            _emit_add_reg_imm(a, RAX, 1)
-            a.mov_rva64_rax(DATA_RVA + 0x180)
+            a.mov_rax_rva64(DATA_RVA + 0x180); _emit_add_reg_imm(a, RAX, 1); a.mov_rva64_rax(DATA_RVA + 0x180)
             a.mov_reg_imm64(RAX, 0xC0000001); a.ret()
 
             entry = a.label("entry")
@@ -692,15 +695,27 @@ class TestKevlarRtlStructsAndCrt(KevlarTestBase):
             a.lea_reg_rva(RCX, DATA_RVA + 0x0E0); a.call_iat(iat["RtlAnsiCharToUnicodeChar"])
             _expect_eax(a, 0, 0xC0000D42, "epilog")
 
-            # RtlInvokeStartRoutines: [sr_ok, 0, sr_fail, sr_ok] -> stops at index 2, count==2
-            a.lea_reg_label(RAX, "sr_ok"); a.mov_rva64_rax(DATA_RVA + 0x100)
-            a.xor_reg_reg(RAX); a.mov_rva64_rax(DATA_RVA + 0x108)
-            a.lea_reg_label(RAX, "sr_fail"); a.mov_rva64_rax(DATA_RVA + 0x110)
-            a.lea_reg_label(RAX, "sr_ok"); a.mov_rva64_rax(DATA_RVA + 0x118)
-            a.lea_reg_rva(RCX, DATA_RVA + 0x100); a.mov_reg_imm64(RDX, 4); a.xor_reg_reg(R8)
+            # RtlInvokeStartRoutines (24-byte {FlagMask, StartRoutine, StopRoutine} ABI):
+            # Initial flags = 0x2 (bit 1 pre-set -> entry 1 skipped!)
+            # entry 0: mask=0x1, start=sr_0,    stop=stop_0   -> runs, sets 0x1, count=1
+            # entry 1: mask=0x2, start=sr_fail, stop=0        -> skipped (bit 0x2 already set)
+            # entry 2: mask=0x4, start=sr_fail, stop=0        -> runs, count=2, fails 0xC0000001 -> rolls back entry 0 (stop_0 sets DATA+0x198=0xAA)
+            a.mov_reg_imm64(RAX, 0x2); a.mov_rva64_rax(DATA_RVA + 0x190)
+            a.mov_reg_imm64(RAX, 0x1); a.mov_rva64_rax(DATA_RVA + 0x100)
+            a.lea_reg_label(RAX, "sr_0"); a.mov_rva64_rax(DATA_RVA + 0x108)
+            a.lea_reg_label(RAX, "stop_0"); a.mov_rva64_rax(DATA_RVA + 0x110)
+            a.mov_reg_imm64(RAX, 0x2); a.mov_rva64_rax(DATA_RVA + 0x118)
+            a.lea_reg_label(RAX, "sr_fail"); a.mov_rva64_rax(DATA_RVA + 0x120)
+            a.xor_reg_reg(RAX); a.mov_rva64_rax(DATA_RVA + 0x128)
+            a.mov_reg_imm64(RAX, 0x4); a.mov_rva64_rax(DATA_RVA + 0x130)
+            a.lea_reg_label(RAX, "sr_fail"); a.mov_rva64_rax(DATA_RVA + 0x138)
+            a.xor_reg_reg(RAX); a.mov_rva64_rax(DATA_RVA + 0x140)
+            a.lea_reg_rva(RCX, DATA_RVA + 0x100); a.mov_reg_imm64(RDX, 3); a.lea_reg_rva(R8, DATA_RVA + 0x190)
             a.call_iat(iat["RtlInvokeStartRoutines"])
             _expect_eax(a, 0xC0000001, 0xC0000D50, "epilog")
             a.mov_rax_rva64(DATA_RVA + 0x180); _expect_rax(a, 2, 0xC0000D51, "epilog")
+            a.mov_rax_rva64(DATA_RVA + 0x198); _expect_rax(a, 0xAA, 0xC0000D52, "epilog")
+            a.mov_rax_rva64(DATA_RVA + 0x190); _expect_rax(a, 0x2, 0xC0000D53, "epilog")
 
             # RtlGetPersistedStateLocation: no DefaultPath -> 0xC0000034
             a.lea_reg_rva(RCX, DATA_RVA + 0x200); a.xor_reg_reg(RDX); a.xor_reg_reg(R8); a.xor_reg_reg(R9)

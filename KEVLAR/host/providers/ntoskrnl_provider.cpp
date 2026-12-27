@@ -690,6 +690,8 @@ void ntoskrnl_provider::ResetProviderSubsystems() {
     ExRundownQueue::ResetAll();
     ExRunOnceLists::ResetAll();
     ExSyncResetAll();
+    ExCallbackResetSnapshotState();
+    DbgMiscResetAll();
     WdfLoader::ResetAll();
     FltMgr::ResetAll();
     FltEcpInfo::ResetAll();

@@ -388,6 +388,16 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
             QueryPerformanceCounter(&Wt0);
             NTSTATUS WdfSt = WdfLoader::FireWdfDeviceAdd(DrvObjUc, PdoObjUc);
             QueryPerformanceCounter(&Wt1);
+            if (WdfSt >= 0 && SyntheticDev) {
+                uint64_t NewDev = DeviceTracker::GetFirst();
+                if (NewDev && NewDev != DevUcAddr) {
+                    DevUcAddr = NewDev;
+                    SyntheticDev = false;
+                    if (auto* HostFo = (_FILE_OBJECT*)UnicornMem::UcToHost(FileObjUcAddr)) {
+                        HostFo->DeviceObject = (_DEVICE_OBJECT*)DevUcAddr;
+                    }
+                }
+            }
             KevlarTelemetry::IoctlReplayRecord Rec;
             Rec.Op = "fire_wdf_device_add";
             Rec.Status = (uint32_t)WdfSt;

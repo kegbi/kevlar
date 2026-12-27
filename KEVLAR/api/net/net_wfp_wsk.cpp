@@ -125,6 +125,9 @@ std::unordered_set<uint64_t> gEngineHandles;
 std::unordered_set<uint64_t> gInjectedNbls;
 std::unordered_map<FlowCtxKey, uint64_t, FlowCtxKeyHash> gFlowContexts;
 std::unordered_map<uint64_t, WfpNblTrack> gWfpNbls;
+uint8_t gFwppDpTable[0x28] = {};
+uint8_t gFwppEdpTable[0x20] = {};
+uint8_t gFwpsL2Table[0x60] = {};
 
 std::mutex gWskMu;
 uint64_t gNextWskClient = 0x57534B0000000001ULL;
@@ -664,8 +667,43 @@ ClassifyDispatchResult DispatchClassify(
     return Res;
 }
 
+void h_FwppDPDispatchTableAndGlobalsSet0(uint64_t TableUc) {
+    if (!TableUc) return;
+    auto* U = CurUc();
+    if (!U) return;
+    uint8_t Local[0x28] = {};
+    if (!UnicornMem::ReadGuestBytes(U, TableUc, Local, sizeof(Local))) return;
+    std::lock_guard<std::mutex> G(gWfpMu);
+    memcpy(gFwppDpTable, Local, sizeof(Local));
+}
+
+void h_FwppEdpDispatchTableAndGlobalsSet0(uint64_t TableUc) {
+    if (!TableUc) return;
+    auto* U = CurUc();
+    if (!U) return;
+    uint8_t Local[0x20] = {};
+    if (!UnicornMem::ReadGuestBytes(U, TableUc, Local, sizeof(Local))) return;
+    std::lock_guard<std::mutex> G(gWfpMu);
+    memcpy(gFwppEdpTable, Local, sizeof(Local));
+}
+
+void h_FwpsL2DispatchTableAndGlobalsSet0(uint64_t TableUc) {
+    if (!TableUc) return;
+    auto* U = CurUc();
+    if (!U) return;
+    uint8_t Local[0x60] = {};
+    if (!UnicornMem::ReadGuestBytes(U, TableUc, Local, sizeof(Local))) return;
+    std::lock_guard<std::mutex> G(gWfpMu);
+    memcpy(gFwpsL2Table, Local, sizeof(Local));
+}
+
+void h_FwpsL2DispatchTableClear0() {
+    std::lock_guard<std::mutex> G(gWfpMu);
+    memset(gFwpsL2Table, 0, sizeof(gFwpsL2Table));
+}
+
 void RegisterExports() {
-    // 30 WFP exports
+    // 34 WFP exports
     AddWfpExport("FwpsCalloutRegister0", h_FwpsCalloutRegister0);
     AddWfpExport("FwpsCalloutRegister1", h_FwpsCalloutRegister1);
     AddWfpExport("FwpsCalloutRegister2", h_FwpsCalloutRegister2);
@@ -696,6 +734,10 @@ void RegisterExports() {
     AddWfpExport("FwpmEngineClose0", h_FwpmEngineClose0);
     AddWfpExport("FwpmFilterAdd0", h_FwpmFilterAdd0);
     AddWfpExport("FwpmCalloutAdd0", h_FwpmCalloutAdd0);
+    AddWfpExport("FwppDPDispatchTableAndGlobalsSet0", h_FwppDPDispatchTableAndGlobalsSet0);
+    AddWfpExport("FwppEdpDispatchTableAndGlobalsSet0", h_FwppEdpDispatchTableAndGlobalsSet0);
+    AddWfpExport("FwpsL2DispatchTableAndGlobalsSet0", h_FwpsL2DispatchTableAndGlobalsSet0);
+    AddWfpExport("FwpsL2DispatchTableClear0", h_FwpsL2DispatchTableClear0);
 
     // 4 WSK NPI exports
     AddWskExport("WskRegister", h_WskRegister);
@@ -715,6 +757,9 @@ void ResetAll() {
         gInjectedNbls.clear();
         gFlowContexts.clear();
         gWfpNbls.clear();
+        memset(gFwppDpTable, 0, sizeof(gFwppDpTable));
+        memset(gFwppEdpTable, 0, sizeof(gFwppEdpTable));
+        memset(gFwpsL2Table, 0, sizeof(gFwpsL2Table));
         gNextCalloutId = 1u;
         gNextWfpHandle = 0x5746500000000001ULL;
     }

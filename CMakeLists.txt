@@ -231,7 +231,7 @@ target_compile_definitions(KEVLAR PRIVATE
     _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS
 )
 if(MSVC)
-    target_compile_options(KEVLAR PRIVATE /EHa)
+    target_compile_options(KEVLAR PRIVATE /EHa /wd4005)
 endif()
 
 add_executable(zydis_classifier
