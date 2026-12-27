@@ -5,6 +5,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
+#include "core/loader/os_layout.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include <atomic>
@@ -517,7 +518,7 @@ NTSTATUS h_PsRemoveLoadImageNotifyRoutine(void* NotifyRoutine) {
 HANDLE h_PsGetThreadProcessId(_ETHREAD* Thread) {
     if (Thread) {
         auto HostThread = UcPtr(Thread);
-        return HostThread ? HostThread->Cid.UniqueProcess : nullptr;
+        return HostThread ? OsLayout::GetThreadCidProcess(HostThread) : nullptr;
     }
     return 0;
 }
@@ -533,11 +534,12 @@ HANDLE h_PsGetThreadProcess(_ETHREAD* Thread) {
 char* h_PsGetProcessImageFileName(_EPROCESS* Process) {
     auto HostProc = Process ? UcPtr(Process) : nullptr;
     if (HostProc) {
-        if (HostProc->ImageFileName[0] == '\0') {
-            if (HostProc->UniqueProcessId == (HANDLE)4) memcpy(HostProc->ImageFileName, "System", 7);
-            else memcpy(HostProc->ImageFileName, "svchost.exe", 12);
+        char* Img = OsLayout::GetProcessImageFileName(HostProc);
+        if (Img[0] == '\0') {
+            if (OsLayout::GetProcessId(HostProc) == (HANDLE)4) OsLayout::SetProcessImageFileName(HostProc, "System");
+            else OsLayout::SetProcessImageFileName(HostProc, "svchost.exe");
         }
-        return (char*)((uint64_t)Process + offsetof(_EPROCESS, ImageFileName));
+        return (char*)((uint64_t)Process + OsLayout::GetProcessImageFileNameOffset());
     }
     static uint64_t FallbackImageUc = 0;
     if (!FallbackImageUc) {
@@ -620,9 +622,10 @@ void* h_PsGetProcessSectionBaseAddress(void* Process) {
         return (void*)SYSMOD_BASE_UC;
     }
     if (auto* HostProc = UcPtr((_EPROCESS*)Process)) {
-        if (HostProc->SectionBaseAddress) return HostProc->SectionBaseAddress;
-        if (HostProc->Peb) {
-            if (auto* HostPeb = (uint8_t*)UnicornMem::UcToHost((uint64_t)HostProc->Peb))
+        PVOID SecBase = OsLayout::GetProcessSectionBase(HostProc);
+        if (SecBase) return SecBase;
+        if (auto* Peb = OsLayout::GetProcessPeb(HostProc)) {
+            if (auto* HostPeb = (uint8_t*)UnicornMem::UcToHost((uint64_t)Peb))
                 return *(void**)(HostPeb + 0x10);
         }
     }

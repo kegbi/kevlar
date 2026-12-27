@@ -5,6 +5,7 @@
 #include <Logger/Logger.h>
 
 #include "core/loader/kernel_structs.h"
+#include "core/loader/os_layout.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/loader/environment.h"
@@ -54,8 +55,7 @@ void PopulateKernelStructs() {
     FakeKernelThread.Tcb.Process = (_KPROCESS*)EPROCESS_BASE_UC;
     FakeKernelThread.Tcb.ApcState.Process = (_KPROCESS*)EPROCESS_BASE_UC;
 
-    FakeKernelThread.Cid.UniqueProcess = (void*)4;
-    FakeKernelThread.Cid.UniqueThread = (void*)0x8;
+    OsLayout::SetThreadCid(&FakeKernelThread, 4, 8);
 
     FakeKernelThread.Tcb.PreviousMode = 0;
     FakeKernelThread.Tcb.State = 1;
@@ -66,11 +66,12 @@ void PopulateKernelStructs() {
     FakeKernelThread.Tcb.LockEntries = (_KLOCK_ENTRY*)22;
     FakeKernelThread.Tcb.MiscFlags |= 0x4400; // SystemThread (0x400) | ApcQueueable (0x4000)
 
-    FakeSystemProcess.UniqueProcessId = (void*)4;
+    OsLayout::SetProcessId(&FakeSystemProcess, 4);
     FakeSystemProcess.Pcb.DirectoryTableBase = 0x1AD002ULL;
-    FakeSystemProcess.Protection.Level = 7;
-    FakeSystemProcess.WoW64Process = nullptr;
-    FakeSystemProcess.CreateTime.QuadPart = GetBootSystemTime100Ns();
+    OsLayout::SetProcessProtectionLevel(&FakeSystemProcess, 7);
+    OsLayout::SetProcessWoW64(&FakeSystemProcess, 0);
+    OsLayout::SetProcessCreateTime(&FakeSystemProcess, GetBootSystemTime100Ns());
+    OsLayout::SetProcessImageFileName(&FakeSystemProcess, "System");
 
     uint64_t TscHz = GetVirtualTscHz();
     ULONG BaseMhz = (TscHz >= 100000000ULL) ? (ULONG)(TscHz / 1000000ULL) : 3000u;

@@ -94,6 +94,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/io/irp_async_pending.cpp
     KEVLAR/core/loader/environment.cpp
     KEVLAR/core/loader/kernel_structs.cpp
+    KEVLAR/core/loader/os_layout.cpp
     KEVLAR/core/memory/unicorn_memory.cpp
     KEVLAR/core/memory/guest_page_tables.cpp
     KEVLAR/core/memory/guest_page_tables_huge.cpp

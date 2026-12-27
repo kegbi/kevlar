@@ -14,6 +14,7 @@
 #include "host/providers/ntoskrnl_provider.h"
 #include "include/ntoskrnl_struct.h"
 #include "core/loader/environment.h"
+#include "core/loader/os_layout.h"
 #include "core/exec/timing_spoof.h"
 #include "core/debug/gdb_stub.h"
 #include <Logger/Logger.h>
@@ -299,8 +300,8 @@ static ThreadContext* CreateThreadInternal(
     EthreadHost->Tcb.Header.Type = 6; // ThreadObject
     EthreadHost->Tcb.Process = (_KPROCESS*)OwnerEprocUc;
     EthreadHost->Tcb.ApcState.Process = (_KPROCESS*)OwnerEprocUc;
-    EthreadHost->Cid.UniqueProcess = (void*)(uintptr_t)Ctx->OwnerPid;
-    EthreadHost->Cid.UniqueThread = (void*)(uintptr_t)Ctx->ThreadId;
+    OsLayout::SetThreadCid(EthreadHost, Ctx->OwnerPid, Ctx->ThreadId);
+    OsLayout::SetThreadStartAddress(EthreadHost, StartRoutine);
     EthreadHost->Tcb.PreviousMode = 0;
     EthreadHost->Tcb.State = 1;
     EthreadHost->Tcb.MiscFlags |= 0x4400; // SystemThread (0x400) | ApcQueueable (0x4000)
@@ -348,6 +349,7 @@ static ThreadContext* CreateThreadInternal(
     *(uint64_t*)(PerThreadKpcr + 0x248) = (1ULL << (WorkerCpuNum & 63u));// Prcb.GroupSetMember
     PerThreadKpcr[0x251] = (uint8_t)WorkerCpuNum;                        // Prcb.GroupIndex
     *(uint32_t*)(PerThreadKpcr + 0x254) = WorkerCpuNum;                  // Prcb.InitialApicId
+    OsLayout::InitKprcbLockQueue(PerThreadKpcr, KPCR_LOCK_QUEUE_UC);
 
     UnicornMem::TrackExisting(Ctx->StackBase, StackHost, THREAD_STACK_SIZE_UC, "ThreadStack");
     UnicornMem::TrackExisting(ThreadKpcrAddr, PerThreadKpcr, 0x10000, "ThreadKPCR");

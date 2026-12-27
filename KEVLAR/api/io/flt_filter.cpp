@@ -1,4 +1,5 @@
 #include "flt_internal.h"
+#include "core/loader/os_layout.h"
 #include "api/ke/ke_event.h"
 #include "api/ob/ob_directory.h"
 #include "host/config/kevlar_telemetry.h"
@@ -499,7 +500,7 @@ PVOID h_FltGetRequestorProcess(PVOID Data) {
 ULONG h_FltGetRequestorProcessId(PVOID Data) {
     (void)Data;
     if (const auto* Proc = (const _EPROCESS*)UnicornMem::UcToHost(EPROCESS_BASE_UC)) {
-        return (ULONG)(uintptr_t)Proc->UniqueProcessId;
+        return (ULONG)(uintptr_t)OsLayout::GetProcessId(Proc);
     }
     return 4u;
 }

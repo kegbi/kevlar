@@ -5,6 +5,7 @@
 #include "core/exec/timing_spoof.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/loader/os_layout.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include <cstring>
@@ -566,14 +567,16 @@ NTSTATUS h_NtQueryInformationProcess(
     }
 
     auto* HostProc = (_EPROCESS*)UnicornMem::UcToHost(ProcUc);
-    uint64_t Pid = (HostProc && HostProc->UniqueProcessId) ? (uint64_t)(uintptr_t)HostProc->UniqueProcessId : 4ULL;
-    uint64_t ParentPid = (HostProc && HostProc->InheritedFromUniqueProcessId)
-        ? (uint64_t)(uintptr_t)HostProc->InheritedFromUniqueProcessId
+    HANDLE PidH = HostProc ? OsLayout::GetProcessId(HostProc) : nullptr;
+    HANDLE PPidH = HostProc ? OsLayout::GetParentProcessId(HostProc) : nullptr;
+    _PEB* PebPtr = HostProc ? OsLayout::GetProcessPeb(HostProc) : nullptr;
+    int64_t RawCt = HostProc ? OsLayout::GetProcessCreateTime(HostProc) : 0;
+    uint64_t Pid = PidH ? (uint64_t)(uintptr_t)PidH : 4ULL;
+    uint64_t ParentPid = PPidH
+        ? (uint64_t)(uintptr_t)PPidH
         : ((Pid == 4ULL) ? 0ULL : 4ULL);
-    uint64_t PebUc = (HostProc && HostProc->Peb) ? (uint64_t)HostProc->Peb : 0ULL;
-    int64_t CreateTime = (HostProc && HostProc->CreateTime.QuadPart > 0)
-        ? HostProc->CreateTime.QuadPart
-        : GetBootSystemTime100Ns();
+    uint64_t PebUc = PebPtr ? (uint64_t)PebPtr : 0ULL;
+    int64_t CreateTime = (RawCt > 0) ? RawCt : GetBootSystemTime100Ns();
     uint32_t CpuCnt = KevlarGlobal::GetVirtualProcessorCount();
     uint64_t Affinity = (CpuCnt >= 64) ? ~0ULL : ((1ULL << CpuCnt) - 1ULL);
 
@@ -581,11 +584,12 @@ NTSTATUS h_NtQueryInformationProcess(
 
     if (InfoCls == 0x1B || InfoCls == 0x2B) { // ProcessImageFileName / ProcessImageFileNameWin32
         std::wstring WideName = L"ntoskrnl.exe";
-        if (HostProc && HostProc->ImageFileName[0] != '\0' &&
-            _stricmp((const char*)HostProc->ImageFileName, "System") != 0) {
+        const char* ImgName = HostProc ? OsLayout::GetProcessImageFileName(HostProc) : nullptr;
+        if (ImgName && ImgName[0] != '\0' &&
+            _stricmp(ImgName, "System") != 0) {
             WideName.clear();
-            for (int I = 0; I < 15 && HostProc->ImageFileName[I] != '\0'; ++I) {
-                WideName.push_back((wchar_t)(unsigned char)HostProc->ImageFileName[I]);
+            for (int I = 0; I < 15 && ImgName[I] != '\0'; ++I) {
+                WideName.push_back((wchar_t)(unsigned char)ImgName[I]);
             }
         }
         std::wstring ImgPath = (InfoCls == 0x2B)
@@ -696,7 +700,7 @@ NTSTATUS h_NtQueryInformationProcess(
         WriteRetLen(kReq);
         if (ProcessInformationLength != kReq) return (NTSTATUS)0xC0000004L;
         uint64_t WowPeb32 = 0ULL;
-        if (HostProc && HostProc->WoW64Process) {
+        if (HostProc && OsLayout::GetProcessWoW64(HostProc)) {
             WowPeb32 = (uint64_t)h_PsGetProcessWow64Process((_EPROCESS*)ProcUc);
         }
         return WriteOut(&WowPeb32, kReq) ? 0 : (NTSTATUS)0xC0000005L;
@@ -736,14 +740,14 @@ NTSTATUS h_NtQueryInformationProcess(
         *(uint64_t*)(Sii + 0x18) = 0x10000ULL;       // CommittedStackSize
         *(uint32_t*)(Sii + 0x20) = (Pid <= 4ULL) ? 1u : 2u; // SubsystemType
         *(uint16_t*)(Sii + 0x26) = 10u;              // MajorSubsystemVersion
-        *(uint16_t*)(Sii + 0x30) = (HostProc && HostProc->WoW64Process) ? 0x014Cu : 0x8664u;
+        *(uint16_t*)(Sii + 0x30) = (HostProc && OsLayout::GetProcessWoW64(HostProc)) ? 0x014Cu : 0x8664u;
         return WriteOut(Sii, kReq) ? 0 : (NTSTATUS)0xC0000005L;
     }
     case 0x3D: { // ProcessProtectionInformation (PS_PROTECTION: 1 byte)
         constexpr ULONG kReq = 1u;
         WriteRetLen(kReq);
         if (ProcessInformationLength != kReq) return (NTSTATUS)0xC0000004L;
-        uint8_t Prot = HostProc ? HostProc->Protection.Level : 0u;
+        uint8_t Prot = HostProc ? OsLayout::GetProcessProtectionLevel(HostProc) : 0u;
         return WriteOut(&Prot, kReq) ? 0 : (NTSTATUS)0xC0000005L;
     }
     default:
@@ -807,7 +811,8 @@ NTSTATUS h_NtQueryInformationThread(
     }
 
     const auto* HostEth = EthUc ? (const _ETHREAD*)UnicornMem::UcToHost(EthUc) : nullptr;
-    uint64_t Pid = (HostEth && HostEth->Cid.UniqueProcess) ? (uint64_t)(uintptr_t)HostEth->Cid.UniqueProcess : 4ULL;
+    HANDLE EthPid = HostEth ? OsLayout::GetThreadCidProcess(HostEth) : nullptr;
+    uint64_t Pid = EthPid ? (uint64_t)(uintptr_t)EthPid : 4ULL;
     uint32_t CpuCnt = KevlarGlobal::GetVirtualProcessorCount();
     uint64_t Affinity = (CpuCnt >= 64) ? ~0ULL : ((1ULL << CpuCnt) - 1ULL);
 

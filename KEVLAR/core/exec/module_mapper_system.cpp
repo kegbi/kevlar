@@ -9,6 +9,7 @@
 #include "host/providers/static_export_provider.h"
 #include "api/ex/ex_sync.h"
 #include "core/loader/environment.h"
+#include "core/loader/os_layout.h"
 #include "core/memory/guest_page_tables.h"
 #include "core/memory/unicorn_memory.h"
 #include "host/config/config.h"
@@ -147,6 +148,7 @@ uint64_t UnicornEmu::MapKernelStructs() {
     uc_mem_write(PrimaryEngine, KPCR_BASE_UC + 0x28, &LockArrayAddr, 8);
     UnicornMem::TrackExistingOwned(KPCR_LOCK_ARRAY_UC, LockArrayPage, kLockPageSize, "KPCR.LockArray");
     UnicornMem::TrackExistingOwned(KPCR_LOCK_QUEUE_UC, LockQueuePage, kLockPageSize, "KPRCB.LockQueue");
+    OsLayout::InitKprcbLockQueue(KpcrBlock, KPCR_LOCK_QUEUE_UC);
 
     uint64_t EthreadSize = 0x10000;
     EthreadBlock = _aligned_malloc((size_t)EthreadSize, 0x1000);

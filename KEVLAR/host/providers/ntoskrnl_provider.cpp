@@ -3,6 +3,7 @@
 #include "host/providers/provider.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
+#include "core/loader/os_layout.h"
 
 #include "api/ps/ps_process.h"
 #include "api/ps/ps_silo_prefix.h"
@@ -430,9 +431,9 @@ static uint64_t h_PsReferenceProcessFilePointer(uint64_t Process, uint64_t OutFi
         return 0xC000000DULL;
     }
 
-    uint64_t Pid = (uint64_t)(uintptr_t)HostProc->UniqueProcessId;
+    uint64_t Pid = (uint64_t)(uintptr_t)OsLayout::GetProcessId(HostProc);
     char NarrowImg[16] = {};
-    memcpy(NarrowImg, HostProc->ImageFileName, 15);
+    memcpy(NarrowImg, OsLayout::GetProcessImageFileName(HostProc), 15);
     NarrowImg[15] = '\0';
 
     std::wstring DosPath, NtPath, RelPath;

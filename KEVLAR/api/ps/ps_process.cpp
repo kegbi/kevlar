@@ -3,6 +3,7 @@
 #include "api/nt/nt_memory.h"
 #include "api/ob/ob_object.h"
 #include "core/exec/timing_spoof.h"
+#include "core/loader/os_layout.h"
 #include "core/memory/guest_page_tables.h"
 #include "host/config/kevlar_telemetry.h"
 #include <algorithm>
@@ -21,11 +22,12 @@ PVOID h_PsGetProcessWow64Process(_EPROCESS* Process) {
     auto HostProc = UcPtr(Process);
     if (!HostProc)
         return nullptr;
-    Logger::Log("{CYN}\tRequesting WoW64 for process : %llx (id : %llx){RESET}\n", (const PVOID)Process, HostProc->UniqueProcessId);
-    if (!HostProc->WoW64Process)
+    Logger::Log("{CYN}\tRequesting WoW64 for process : %llx (id : %llx){RESET}\n", (const PVOID)Process, OsLayout::GetProcessId(HostProc));
+    auto* Wow64 = OsLayout::GetProcessWoW64(HostProc);
+    if (!Wow64)
         return nullptr;
-    auto HostWow = (uint64_t*)UcPtr(HostProc->WoW64Process);
-    return HostWow ? (PVOID)(*HostWow) : (PVOID)HostProc->WoW64Process;
+    auto HostWow = (uint64_t*)UcPtr(Wow64);
+    return HostWow ? (PVOID)(*HostWow) : (PVOID)Wow64;
 }
 
 static std::unordered_map<uint64_t, uint64_t> FakeThreadMap;
@@ -79,8 +81,7 @@ NTSTATUS LookupThreadByThreadIdInternal(HANDLE ThreadId, PVOID* HostThread) {
     auto HostEthread = (_ETHREAD*)UnicornMem::UcToHost(UcAddr);
     memset(HostEthread, 0, sizeof(_ETHREAD));
     HostEthread->Tcb.Header.Type = 6;
-    HostEthread->Cid.UniqueProcess = (HANDLE)4;
-    HostEthread->Cid.UniqueThread = (HANDLE)(uintptr_t)Tid;
+    OsLayout::SetThreadCid(HostEthread, 4, Tid);
     HostEthread->Tcb.Process = (_KPROCESS*)EPROCESS_BASE_UC;
     HostEthread->Tcb.ApcState.Process = (_KPROCESS*)EPROCESS_BASE_UC;
     HostEthread->Tcb.State = 1;
@@ -116,7 +117,7 @@ NTSTATUS h_PsLookupThreadByThreadId(HANDLE ThreadId, PVOID* Thread) {
 HANDLE h_PsGetThreadId(_ETHREAD* Thread) {
     if (Thread) {
         auto HostThread = UcPtr(Thread);
-        return HostThread ? HostThread->Cid.UniqueThread : nullptr;
+        return HostThread ? OsLayout::GetThreadCidThread(HostThread) : nullptr;
     }
     return 0;
 }
@@ -124,20 +125,20 @@ HANDLE h_PsGetThreadId(_ETHREAD* Thread) {
 _PEB* h_PsGetProcessPeb(_EPROCESS* process) {
     if (!process) return nullptr;
     auto HostProc = UcPtr(process);
-    return HostProc ? HostProc->Peb : nullptr;
+    return HostProc ? OsLayout::GetProcessPeb(HostProc) : nullptr;
 }
 
 HANDLE h_PsGetProcessInheritedFromUniqueProcessId(_EPROCESS* Process) {
     if (!Process) return nullptr;
     auto HostProc = UcPtr(Process);
-    return HostProc ? HostProc->InheritedFromUniqueProcessId : nullptr;
+    return HostProc ? OsLayout::GetParentProcessId(HostProc) : nullptr;
 }
 
 LONGLONG h_PsGetProcessCreateTimeQuadPart(_EPROCESS* process) {
     if (!process) return GetBootSystemTime100Ns();
     auto HostProc = UcPtr(process);
     Logger::Log("{GRY}\t\tTrying to get creation time for %llx{RESET}\n", (const void*)process);
-    return HostProc ? HostProc->CreateTime.QuadPart : GetBootSystemTime100Ns();
+    return HostProc ? OsLayout::GetProcessCreateTime(HostProc) : GetBootSystemTime100Ns();
 }
 
 NTSTATUS LookupProcessByProcessIdInternal(HANDLE ProcessId, _EPROCESS** HostProcess) {
@@ -174,7 +175,7 @@ HANDLE h_PsGetProcessId(_EPROCESS* Process) {
     if (!Process)
         return 0;
     auto HostProc = UcPtr(Process);
-    return HostProc ? HostProc->UniqueProcessId : nullptr;
+    return HostProc ? OsLayout::GetProcessId(HostProc) : nullptr;
 }
 
 _EPROCESS* h_PsGetCurrentProcess() {
@@ -193,22 +194,22 @@ _EPROCESS* h_PsGetCurrentThreadProcess() {
 
 HANDLE h_PsGetCurrentThreadId() {
     auto Thread = UnicornThread::GetCurrentEthread();
-    return Thread ? Thread->Cid.UniqueThread : (HANDLE)8;
+    return Thread ? OsLayout::GetThreadCidThread(Thread) : (HANDLE)8;
 }
 
 HANDLE h_PsGetCurrentThreadProcessId() {
     auto Thread = UnicornThread::GetCurrentEthread();
-    return Thread ? Thread->Cid.UniqueProcess : (HANDLE)4;
+    return Thread ? OsLayout::GetThreadCidProcess(Thread) : (HANDLE)4;
 }
 
 bool h_PsIsProtectedProcess(_EPROCESS* process) {
     if (!process) return false;
     auto HostProc = UcPtr(process);
     if (!HostProc) return false;
-    if (HostProc->UniqueProcessId == (PVOID)4) {
+    if (OsLayout::GetProcessId(HostProc) == (PVOID)4) {
         return true;
     }
-    return (HostProc->Protection.Level & 7) != 0;
+    return (OsLayout::GetProcessProtectionLevel(HostProc) & 7) != 0;
 }
 
 PACCESS_TOKEN h_PsReferencePrimaryToken(_EPROCESS* Process) {
@@ -217,7 +218,7 @@ PACCESS_TOKEN h_PsReferencePrimaryToken(_EPROCESS* Process) {
     auto HostProc = UcPtr(Process);
     if (!HostProc)
         return nullptr;
-    _EX_FAST_REF* a1 = &HostProc->Token;
+    _EX_FAST_REF* a1 = OsLayout::GetProcessTokenRef(HostProc);
     auto Value = a1->Value;
     signed __int64 v3;
     signed __int64 v4; // rdi
@@ -241,7 +242,7 @@ PACCESS_TOKEN h_PsReferencePrimaryToken(_EPROCESS* Process) {
         if (!Uc) Uc = UnicornEmu::PrimaryEngine;
         uint64_t FakeTokenUc = UnicornMem::AllocateVariable(Uc, 64, "FakeToken");
         if (FakeTokenUc) {
-            HostProc->Token.Value = FakeTokenUc | 7ULL;
+            a1->Value = FakeTokenUc | 7ULL;
             TokenUc = FakeTokenUc;
         }
     }
@@ -258,7 +259,8 @@ NTSTATUS h_PsCreateSystemThread(PHANDLE ThreadHandle, ULONG DesiredAccess, OBJEC
         uint64_t ProcUc = ProcessVmManager::ResolveProcessHandleToUc(ProcessHandle);
         if (ProcUc) {
             if (const auto* HostP = (const _EPROCESS*)UnicornMem::UcToHost(ProcUc)) {
-                if (HostP->UniqueProcessId) TargetPid = (uint64_t)(uintptr_t)HostP->UniqueProcessId;
+                HANDLE ProcPid = OsLayout::GetProcessId(HostP);
+                if (ProcPid) TargetPid = (uint64_t)(uintptr_t)ProcPid;
             }
         }
     }
@@ -321,26 +323,26 @@ static void EnsureSyntheticProcessList() {
             return 0;
         auto HostEproc = (_EPROCESS*)UnicornMem::UcToHost(UcAddr);
         memset(HostEproc, 0, sizeof(_EPROCESS));
-        HostEproc->UniqueProcessId = (PVOID)Pid;
+        OsLayout::SetProcessId(HostEproc, Pid);
         HostEproc->Pcb.DirectoryTableBase = GuestPageTables::AllocateDirectoryTableBaseForPid(Pid);
-        HostEproc->InheritedFromUniqueProcessId = (PVOID)4;
-        HostEproc->OwnerProcessId = Pid;
-        HostEproc->CreateTime.QuadPart = GetBootSystemTime100Ns() + 50000000LL;
-        HostEproc->AddressSpaceInitialized = 2;
-        HostEproc->HasAddressSpace = 1;
-        HostEproc->ProcessInserted = 1;
-        HostEproc->ActiveThreads = 1;
-        size_t NameLen = strlen(Name);
-        if (NameLen > sizeof(HostEproc->ImageFileName))
-            NameLen = sizeof(HostEproc->ImageFileName);
-        memcpy(HostEproc->ImageFileName, Name, NameLen);
+        OsLayout::SetParentProcessId(HostEproc, 4);
+        OsLayout::SetOwnerProcessId(HostEproc, Pid);
+        OsLayout::SetProcessCreateTime(HostEproc, GetBootSystemTime100Ns() + 50000000LL);
+        if (OsLayout::IsWin10EprocessLayout()) {
+            HostEproc->AddressSpaceInitialized = 2;
+            HostEproc->HasAddressSpace = 1;
+            HostEproc->ProcessInserted = 1;
+        }
+        OsLayout::SetProcessActiveThreads(HostEproc, 1);
+        OsLayout::SetProcessImageFileName(HostEproc, Name);
 
         uint64_t ProcWlhUc = UcAddr + offsetof(_EPROCESS, Pcb.Header.WaitListHead);
         HostEproc->Pcb.Header.WaitListHead.Flink = (PLIST_ENTRY)ProcWlhUc;
         HostEproc->Pcb.Header.WaitListHead.Blink = (PLIST_ENTRY)ProcWlhUc;
-        uint64_t ThListUc = UcAddr + offsetof(_EPROCESS, ThreadListHead);
-        HostEproc->ThreadListHead.Flink = (PLIST_ENTRY)ThListUc;
-        HostEproc->ThreadListHead.Blink = (PLIST_ENTRY)ThListUc;
+        uint64_t ThListUc = UcAddr + OsLayout::GetProcessThreadListHeadOffset();
+        auto* ThList = OsLayout::GetProcessThreadListHead(HostEproc);
+        ThList->Flink = (PLIST_ENTRY)ThListUc;
+        ThList->Blink = (PLIST_ENTRY)ThListUc;
 
         auto AllocUserPage = [&](const char* TagName) -> uint64_t {
             void* Buf = _aligned_malloc(0x1000, 0x1000);
@@ -360,8 +362,8 @@ static void EnsureSyntheticProcessList() {
         if (Peb64Uc) {
             auto HostPeb64 = (uint8_t*)UnicornMem::UcToHost(Peb64Uc);
             *(uint64_t*)(HostPeb64 + 0x10) = 0x00007FF600000000ULL; // ImageBaseAddress
-            HostEproc->Peb = (_PEB*)Peb64Uc;
-            HostEproc->SectionBaseAddress = (PVOID)0x00007FF600000000ULL;
+            OsLayout::SetProcessPeb(HostEproc, Peb64Uc);
+            OsLayout::SetProcessSectionBase(HostEproc, 0x00007FF600000000ULL);
         }
 
         if (IsWow64) {
@@ -374,7 +376,7 @@ static void EnsureSyntheticProcessList() {
                 *(uint32_t*)(HostPeb32 + 0x08) = 0x00400000U; // PEB32 ImageBaseAddress
                 HostEw64[0] = Peb32Uc;                        // _EWOW64PROCESS::Peb (< 0x7FFF0000)
                 HostEw64[1] = 0x014CULL;                      // Machine = IMAGE_FILE_MACHINE_I386
-                HostEproc->WoW64Process = (_EWOW64PROCESS*)Ew64Uc;
+                OsLayout::SetProcessWoW64(HostEproc, Ew64Uc);
             }
         }
 
@@ -387,8 +389,7 @@ static void EnsureSyntheticProcessList() {
                 memset(HostEth, 0, sizeof(_ETHREAD));
                 HostEth->Tcb.Header.Type = 6;
                 HostEth->Tcb.MiscFlags |= 0x4000; // ApcQueueable
-                HostEth->Cid.UniqueProcess = (HANDLE)(uintptr_t)Pid;
-                HostEth->Cid.UniqueThread = (HANDLE)(uintptr_t)InitTid;
+                OsLayout::SetThreadCid(HostEth, Pid, InitTid);
                 HostEth->Tcb.Process = (_KPROCESS*)UcAddr;
                 HostEth->Tcb.ApcState.Process = (_KPROCESS*)UcAddr;
                 uint64_t Wlh = EthUc + offsetof(_ETHREAD, Tcb.Header.WaitListHead);
@@ -414,15 +415,19 @@ static void EnsureSyntheticProcessList() {
         auto P1Host = (_EPROCESS*)UnicornMem::UcToHost(SyntheticProc1Uc);
         auto P2Host = (_EPROCESS*)UnicornMem::UcToHost(SyntheticProc2Uc);
         if (SysHost && P1Host && P2Host) {
-            uint64_t SysLink = EPROCESS_BASE_UC + offsetof(_EPROCESS, ActiveProcessLinks);
-            uint64_t P1Link = SyntheticProc1Uc + offsetof(_EPROCESS, ActiveProcessLinks);
-            uint64_t P2Link = SyntheticProc2Uc + offsetof(_EPROCESS, ActiveProcessLinks);
-            SysHost->ActiveProcessLinks.Flink = (PLIST_ENTRY)P1Link;
-            SysHost->ActiveProcessLinks.Blink = (PLIST_ENTRY)P2Link;
-            P1Host->ActiveProcessLinks.Flink = (PLIST_ENTRY)P2Link;
-            P1Host->ActiveProcessLinks.Blink = (PLIST_ENTRY)SysLink;
-            P2Host->ActiveProcessLinks.Flink = (PLIST_ENTRY)SysLink;
-            P2Host->ActiveProcessLinks.Blink = (PLIST_ENTRY)P1Link;
+            uint64_t LinkOff = OsLayout::GetProcessActiveLinksOffset();
+            uint64_t SysLink = EPROCESS_BASE_UC + LinkOff;
+            uint64_t P1Link = SyntheticProc1Uc + LinkOff;
+            uint64_t P2Link = SyntheticProc2Uc + LinkOff;
+            auto* SysL = OsLayout::GetProcessActiveLinks(SysHost);
+            auto* P1L = OsLayout::GetProcessActiveLinks(P1Host);
+            auto* P2L = OsLayout::GetProcessActiveLinks(P2Host);
+            SysL->Flink = (PLIST_ENTRY)P1Link;
+            SysL->Blink = (PLIST_ENTRY)P2Link;
+            P1L->Flink = (PLIST_ENTRY)P2Link;
+            P1L->Blink = (PLIST_ENTRY)SysLink;
+            P2L->Flink = (PLIST_ENTRY)SysLink;
+            P2L->Blink = (PLIST_ENTRY)P1Link;
         }
     }
 }
@@ -516,7 +521,8 @@ bool LookupSyntheticThreadByHandle(HANDLE Handle, uint64_t& OutEthreadUc, uint64
         }
     }
     if (const auto* HostEth = (const _ETHREAD*)UnicornMem::UcToHost(MappedObj)) {
-        if (HostEth->Cid.UniqueThread) OutTid = (uint64_t)(uintptr_t)HostEth->Cid.UniqueThread;
+        HANDLE TidH = OsLayout::GetThreadCidThread(HostEth);
+        if (TidH) OutTid = (uint64_t)(uintptr_t)TidH;
     }
     if (!OutTid) OutTid = 8ULL;
     return true;
@@ -572,13 +578,17 @@ void CollectSyntheticProcessSnapshots(std::vector<SyntheticProcessSnapshotEntry>
         E.ImageName = DefaultName;
         if (ProcUc) {
             if (auto* HostP = (_EPROCESS*)UnicornMem::UcToHost(ProcUc)) {
-                if (HostP->UniqueProcessId) E.Pid = (uint64_t)(uintptr_t)HostP->UniqueProcessId;
-                if (HostP->InheritedFromUniqueProcessId) E.ParentPid = (uint64_t)(uintptr_t)HostP->InheritedFromUniqueProcessId;
-                if (HostP->CreateTime.QuadPart > 0) E.CreateTime100Ns = HostP->CreateTime.QuadPart;
-                if (HostP->ImageFileName[0] != '\0') {
+                HANDLE PidH = OsLayout::GetProcessId(HostP);
+                HANDLE PPidH = OsLayout::GetParentProcessId(HostP);
+                int64_t Ct = OsLayout::GetProcessCreateTime(HostP);
+                const char* Img = OsLayout::GetProcessImageFileName(HostP);
+                if (PidH) E.Pid = (uint64_t)(uintptr_t)PidH;
+                if (PPidH) E.ParentPid = (uint64_t)(uintptr_t)PPidH;
+                if (Ct > 0) E.CreateTime100Ns = Ct;
+                if (Img && Img[0] != '\0') {
                     E.ImageName.clear();
-                    for (size_t I = 0; I < sizeof(HostP->ImageFileName) && HostP->ImageFileName[I] != '\0'; ++I) {
-                        E.ImageName.push_back((wchar_t)(unsigned char)HostP->ImageFileName[I]);
+                    for (size_t I = 0; I < 15 && Img[I] != '\0'; ++I) {
+                        E.ImageName.push_back((wchar_t)(unsigned char)Img[I]);
                     }
                 }
             }
@@ -679,8 +689,7 @@ void RegisterExternalSyntheticProcess(uint64_t Pid, uint64_t EprocessUc) {
             auto* HostEth = (_ETHREAD*)UnicornMem::UcToHost(EthUc);
             memset(HostEth, 0, sizeof(_ETHREAD));
             HostEth->Tcb.Header.Type = 6;
-            HostEth->Cid.UniqueProcess = (HANDLE)(uintptr_t)Pid;
-            HostEth->Cid.UniqueThread = (HANDLE)(uintptr_t)InitTid;
+            OsLayout::SetThreadCid(HostEth, Pid, InitTid);
             HostEth->Tcb.Process = (_KPROCESS*)EprocessUc;
             HostEth->Tcb.ApcState.Process = (_KPROCESS*)EprocessUc;
             HostEth->Tcb.State = 1;
@@ -699,16 +708,19 @@ void RegisterExternalSyntheticProcess(uint64_t Pid, uint64_t EprocessUc) {
     }
 
     auto* SysHost = (_EPROCESS*)UnicornMem::UcToHost(EPROCESS_BASE_UC);
-    if (HostEproc && SysHost && SysHost->ActiveProcessLinks.Blink) {
-        uint64_t SysLink = EPROCESS_BASE_UC + offsetof(_EPROCESS, ActiveProcessLinks);
-        uint64_t NewLink = EprocessUc + offsetof(_EPROCESS, ActiveProcessLinks);
-        if (HostEproc->ActiveProcessLinks.Flink == nullptr) {
-            uint64_t TailLink = (uint64_t)SysHost->ActiveProcessLinks.Blink;
+    auto* SysLinks = SysHost ? OsLayout::GetProcessActiveLinks(SysHost) : nullptr;
+    auto* NewLinks = HostEproc ? OsLayout::GetProcessActiveLinks(HostEproc) : nullptr;
+    if (NewLinks && SysLinks && SysLinks->Blink) {
+        uint64_t LinkOff = OsLayout::GetProcessActiveLinksOffset();
+        uint64_t SysLink = EPROCESS_BASE_UC + LinkOff;
+        uint64_t NewLink = EprocessUc + LinkOff;
+        if (NewLinks->Flink == nullptr) {
+            uint64_t TailLink = (uint64_t)SysLinks->Blink;
             if (auto* TailEntry = (LIST_ENTRY*)UnicornMem::UcToHost(TailLink)) {
-                HostEproc->ActiveProcessLinks.Flink = (PLIST_ENTRY)SysLink;
-                HostEproc->ActiveProcessLinks.Blink = (PLIST_ENTRY)TailLink;
+                NewLinks->Flink = (PLIST_ENTRY)SysLink;
+                NewLinks->Blink = (PLIST_ENTRY)TailLink;
                 TailEntry->Flink = (PLIST_ENTRY)NewLink;
-                SysHost->ActiveProcessLinks.Blink = (PLIST_ENTRY)NewLink;
+                SysLinks->Blink = (PLIST_ENTRY)NewLink;
             }
         }
     }
@@ -804,7 +816,8 @@ NTSTATUS h_NtGetNextThread(HANDLE ProcessHandle, HANDLE ThreadHandle, ACCESS_MAS
     uint64_t TargetPid = 4ULL;
     if (TargetProcUc != EPROCESS_BASE_UC) {
         if (const auto* HostP = (const _EPROCESS*)UnicornMem::UcToHost(TargetProcUc)) {
-            if (HostP->UniqueProcessId) TargetPid = (uint64_t)(uintptr_t)HostP->UniqueProcessId;
+            HANDLE PidH = OsLayout::GetProcessId(HostP);
+            if (PidH) TargetPid = (uint64_t)(uintptr_t)PidH;
         }
     }
 
@@ -827,7 +840,7 @@ NTSTATUS h_NtGetNextThread(HANDLE ProcessHandle, HANDLE ThreadHandle, ACCESS_MAS
             if (EthUc == 0 || EthUc == THREAD_MAP_MISS || EthUc == ETHREAD_BASE_UC) continue;
             if (const auto* HostEth = (const _ETHREAD*)UnicornMem::UcToHost(EthUc)) {
                 if ((uint64_t)HostEth->Tcb.Process == TargetProcUc ||
-                    (uint64_t)(uintptr_t)HostEth->Cid.UniqueProcess == TargetPid) {
+                    (uint64_t)(uintptr_t)OsLayout::GetThreadCidProcess(HostEth) == TargetPid) {
                     bool Dup = false;
                     for (const auto& Existing : ProcThreads) {
                         if (Existing.second == EthUc) { Dup = true; break; }

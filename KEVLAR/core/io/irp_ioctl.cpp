@@ -5,6 +5,7 @@
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
 #include "include/ntoskrnl_struct.h"
+#include "core/loader/os_layout.h"
 #include "host/config/config.h"
 #include "api/mm/mm_mdl.h"
 #include <Logger/Logger.h>
@@ -12,8 +13,8 @@
 
 static uint32_t ResolveReplayCallerPid() {
     auto Ethread = (_ETHREAD*)UnicornMem::UcToHost(ETHREAD_BASE_UC);
-    if (Ethread && Ethread->Cid.UniqueProcess) {
-        uint32_t Pid = (uint32_t)(uintptr_t)Ethread->Cid.UniqueProcess;
+    if (Ethread) {
+        uint32_t Pid = (uint32_t)(uintptr_t)OsLayout::GetThreadCidProcess(Ethread);
         if (Pid != 0) return Pid;
     }
     return 4u;

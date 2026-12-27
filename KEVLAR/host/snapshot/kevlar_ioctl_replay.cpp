@@ -18,6 +18,7 @@
 #include "api/ps/ps_process.h"
 #include "api/wdf/wdf_loader.h"
 #include "include/ntoskrnl_struct.h"
+#include "core/loader/os_layout.h"
 #include <Logger/Logger.h>
 #include <malloc.h>
 #include <cctype>
@@ -273,10 +274,10 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 continue;
             }
             auto* HostProc = (_EPROCESS*)UnicornMem::UcToHost(ProcUc);
-            if (HostProc->UniqueProcessId == nullptr) {
+            if (OsLayout::GetProcessId(HostProc) == nullptr) {
                 memset(HostProc, 0, sizeof(_EPROCESS));
-                HostProc->UniqueProcessId = (void*)(uintptr_t)Pid;
-                HostProc->CreateTime.QuadPart = GetVirtualSystemTime100Ns();
+                OsLayout::SetProcessId(HostProc, Pid);
+                OsLayout::SetProcessCreateTime(HostProc, GetVirtualSystemTime100Ns());
                 HostProc->Pcb.DirectoryTableBase = GuestPageTables::AllocateDirectoryTableBaseForPid(Pid);
                 uint64_t ProcWlhUc = ProcUc + offsetof(_EPROCESS, Pcb.Header.WaitListHead);
                 HostProc->Pcb.Header.WaitListHead.Flink = (PLIST_ENTRY)ProcWlhUc;
@@ -284,12 +285,9 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 RegisterExternalSyntheticProcess(Pid, ProcUc);
             }
             if (IsCreate && Pid != 4ULL && Pid != 0x400ULL && Pid != 0x800ULL) {
-                HostProc->InheritedFromUniqueProcessId = (void*)(uintptr_t)ParentPid;
+                OsLayout::SetParentProcessId(HostProc, ParentPid);
                 std::string ProcName = KevlarGlobal::HostProcName.empty() ? "client_app.exe" : KevlarGlobal::HostProcName;
-                size_t NameCopyLen = ProcName.size();
-                if (NameCopyLen >= sizeof(HostProc->ImageFileName)) NameCopyLen = sizeof(HostProc->ImageFileName) - 1;
-                memcpy(HostProc->ImageFileName, ProcName.c_str(), NameCopyLen);
-                HostProc->ImageFileName[NameCopyLen] = '\0';
+                OsLayout::SetProcessImageFileName(HostProc, ProcName.c_str());
             }
 
             if (IsCreate && NotifyUc) {

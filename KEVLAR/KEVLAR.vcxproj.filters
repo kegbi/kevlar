@@ -207,6 +207,9 @@
     <ClCompile Include="core\loader\kernel_structs.cpp">
       <Filter>core\loader</Filter>
     </ClCompile>
+    <ClCompile Include="core\loader\os_layout.cpp">
+      <Filter>core\loader</Filter>
+    </ClCompile>
     <ClCompile Include="core\memory\unicorn_memory.cpp">
       <Filter>core\memory</Filter>
     </ClCompile>
@@ -525,6 +528,9 @@
       <Filter>core\loader</Filter>
     </ClInclude>
     <ClInclude Include="core\loader\kernel_structs.h">
+      <Filter>core\loader</Filter>
+    </ClInclude>
+    <ClInclude Include="core\loader\os_layout.h">
       <Filter>core\loader</Filter>
     </ClInclude>
     <ClInclude Include="core\memory\unicorn_memory.h">
