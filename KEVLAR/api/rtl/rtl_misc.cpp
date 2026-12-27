@@ -1,6 +1,7 @@
 #include "include/common.h"
 #include "rtl_misc.h"
 #include "core/exception/seh_dispatch.h"
+#include "core/exception/seh_unwind_helpers.h"
 #include "core/loader/environment.h"
 #include "host/config/kevlar_telemetry.h"
 #include <cstdio>
@@ -144,11 +145,7 @@ PRUNTIME_FUNCTION h_RtlLookupFunctionEntry(uint64_t ControlPc, uint64_t* ImageBa
 
 static bool ReadGuestQwordForUnwind(uc_engine* Uc, uint64_t Va, uint64_t& Out) {
     if (!Va) return false;
-    if (auto* H = (const uint64_t*)UnicornMem::UcToHost(Va)) {
-        Out = *H;
-        return true;
-    }
-    return Uc && uc_mem_read(Uc, Va, &Out, sizeof(Out)) == UC_ERR_OK;
+    return UnicornMem::ReadGuestBytes(Uc, Va, &Out, sizeof(Out));
 }
 
 struct KevlarNonvolatileContextPointers {
@@ -166,22 +163,44 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
     if (!HostCtx) return nullptr;
 
     uc_engine* Uc = GetActiveEngineForMisc();
-    uint8_t* HostImageBase = (uint8_t*)UnicornMem::UcToHost(ImageBase);
-    if (!HostImageBase) {
+    uint64_t FoundUcBase = 0;
+    uint64_t ModSize = 0;
+    uint8_t* HostImageBase = nullptr;
+    if (SehDetail::FindModuleForAddress(ImageBase, FoundUcBase, ModSize, &HostImageBase) && HostImageBase) {
+        if (FoundUcBase < ImageBase && ImageBase - FoundUcBase < ModSize) {
+            const uint64_t Delta = ImageBase - FoundUcBase;
+            HostImageBase += Delta;
+            ModSize -= Delta;
+        }
+    } else {
+        HostImageBase = (uint8_t*)UnicornMem::UcToHost(ImageBase);
+        ModSize = 0;
         for (const auto& Mod : UnicornEmu::MappedSysMods) {
-            if (Mod.UcBase == ImageBase && Mod.Pe) {
-                HostImageBase = (uint8_t*)Mod.Pe->GetMappedImageBase();
+            if (Mod.UcBase == ImageBase) {
+                if (!HostImageBase && Mod.Pe) {
+                    HostImageBase = (uint8_t*)Mod.Pe->GetMappedImageBase();
+                }
+                ModSize = Mod.Size;
                 break;
             }
         }
     }
 
-    auto HostRf = FunctionEntry ? (const RUNTIME_FUNCTION_ENTRY*)UnicornMem::UcToHost((uint64_t)FunctionEntry) : nullptr;
-    if (!HostRf && HostImageBase && FunctionEntry && (uint64_t)FunctionEntry >= ImageBase) {
-        HostRf = (const RUNTIME_FUNCTION_ENTRY*)(HostImageBase + ((uint64_t)FunctionEntry - ImageBase));
+    RUNTIME_FUNCTION_ENTRY LocalRf{};
+    bool HaveRf = false;
+    if (FunctionEntry) {
+        if (UnicornMem::ReadGuestBytes(Uc, (uint64_t)FunctionEntry, &LocalRf, sizeof(LocalRf))) {
+            HaveRf = true;
+        } else if (HostImageBase && ModSize > 0 && (uint64_t)FunctionEntry >= ImageBase) {
+            const uint64_t Off = (uint64_t)FunctionEntry - ImageBase;
+            if (Off <= ModSize && ModSize - Off >= sizeof(LocalRf)) {
+                memcpy(&LocalRf, HostImageBase + Off, sizeof(LocalRf));
+                HaveRf = true;
+            }
+        }
     }
 
-    if (!HostImageBase || !HostRf) {
+    if (!HostImageBase || ModSize == 0 || !HaveRf) {
         if (HostEstFrame) *HostEstFrame = HostCtx->Rsp;
         uint64_t RetRip = 0;
         ReadGuestQwordForUnwind(Uc, HostCtx->Rsp, RetRip);
@@ -203,19 +222,69 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
         &HostCtx->Xmm12, &HostCtx->Xmm13, &HostCtx->Xmm14, &HostCtx->Xmm15
     };
 
-    const RUNTIME_FUNCTION_ENTRY* PrimaryRf = HostRf;
-    const RUNTIME_FUNCTION_ENTRY* CurRf = HostRf;
+    const RUNTIME_FUNCTION_ENTRY* CurRf = &LocalRf;
     const UNWIND_INFO_HEADER* RootUnw = nullptr;
+    uint32_t RootAlignedCodes = 0;
     bool InPrimaryProlog = false;
     uint32_t RvaInFunc = (ControlPc >= ImageBase) ? (uint32_t)(ControlPc - ImageBase) : 0;
     uint64_t EstFrame = HostCtx->Rsp;
+    uint32_t SeenUnwind[16] = {};
+    int SeenUnwindCount = 0;
 
     for (int ChainDepth = 0; ChainDepth < 8 && CurRf; ++ChainDepth) {
-        auto* Unw = (const UNWIND_INFO_HEADER*)(HostImageBase + CurRf->UnwindInfoAddress);
+        bool Cycle = false;
+        for (int S = 0; S < SeenUnwindCount; ++S) {
+            if (SeenUnwind[S] == CurRf->UnwindInfoAddress) {
+                Cycle = true;
+                break;
+            }
+        }
+        if (Cycle) {
+            break;
+        }
+        if (SeenUnwindCount < 16) {
+            SeenUnwind[SeenUnwindCount++] = CurRf->UnwindInfoAddress;
+        }
+
+        UNWIND_INFO_HEADER* UnwMut = nullptr;
+        uint8_t Version = 0;
+        uint8_t Flags = 0;
+        uint32_t AlignedCodes = 0;
+        if (!SehDetail::ValidateUnwindInfoHeader(HostImageBase, ModSize, CurRf->UnwindInfoAddress,
+                &UnwMut, &Version, &Flags, &AlignedCodes)) {
+            break;
+        }
+        const UNWIND_INFO_HEADER* Unw = UnwMut;
         RootUnw = Unw;
-        auto* Codes = (const UNWIND_CODE*)((const uint8_t*)Unw + sizeof(UNWIND_INFO_HEADER));
+        RootAlignedCodes = AlignedCodes;
+        const auto* Codes = (const UNWIND_CODE*)((const uint8_t*)Unw + sizeof(UNWIND_INFO_HEADER));
         uint8_t FrameReg = Unw->FrameRegisterOffset & 0x0F;
         uint64_t FrameOffset = (uint64_t)((Unw->FrameRegisterOffset >> 4) & 0x0F) * 16ULL;
+
+        if (ChainDepth == 0 && Version == 2u && ControlPc >= ImageBase &&
+            SehDetail::IsInEpilogV2(HostImageBase, ModSize, CurRf, Unw, RvaInFunc)) {
+            uint64_t SavedEstFrame = (FrameReg != 0)
+                ? (*Gprs[FrameReg] - FrameOffset)
+                : HostCtx->Rsp;
+            uint64_t LocalGprs[16] = {};
+            for (int R = 0; R < 16; ++R) {
+                LocalGprs[R] = *Gprs[R];
+            }
+            uint64_t EpRsp = HostCtx->Rsp;
+            uint64_t RetRip = 0;
+            uint64_t CallerRsp = 0;
+            if (SehDetail::TryUnwindEpilogV2(Uc, HostImageBase, ModSize, CurRf, Unw,
+                    RvaInFunc, EpRsp, LocalGprs, &RetRip, &CallerRsp)) {
+                for (int R = 0; R < 16; ++R) {
+                    *Gprs[R] = LocalGprs[R];
+                }
+                HostCtx->Rip = RetRip;
+                HostCtx->Rsp = CallerRsp;
+                if (HostEstFrame) *HostEstFrame = SavedEstFrame;
+                return nullptr;
+            }
+        }
+
         uint32_t PrologOff = (ChainDepth > 0)
             ? (uint32_t)Unw->SizeOfProlog
             : ((RvaInFunc >= CurRf->BeginAddress) ? (RvaInFunc - CurRf->BeginAddress) : (uint32_t)Unw->SizeOfProlog);
@@ -228,17 +297,21 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
             if (PrologOff >= Unw->SizeOfProlog) {
                 HasExecutedSetFpReg = true;
             } else {
-                uint8_t ScanIdx = 0;
+                uint32_t ScanIdx = 0;
                 while (ScanIdx < Unw->CountOfCodes) {
                     const UNWIND_CODE& Sc = Codes[ScanIdx];
+                    uint32_t Slots = 1;
+                    if (Sc.UnwindOp == UWOP_ALLOC_LARGE) Slots = (Sc.OpInfo == 0) ? 2u : 3u;
+                    else if (Sc.UnwindOp == UWOP_SAVE_NONVOL || Sc.UnwindOp == UWOP_SAVE_XMM128) Slots = 2u;
+                    else if (Sc.UnwindOp == UWOP_SAVE_NONVOL_FAR || Sc.UnwindOp == UWOP_SAVE_XMM128_FAR) Slots = 3u;
+                    if (ScanIdx + Slots > Unw->CountOfCodes) {
+                        break;
+                    }
                     if (Sc.UnwindOp == UWOP_SET_FPREG && PrologOff >= Sc.CodeOffset) {
                         HasExecutedSetFpReg = true;
                         break;
                     }
-                    if (Sc.UnwindOp == UWOP_ALLOC_LARGE) ScanIdx += (Sc.OpInfo == 0) ? 2 : 3;
-                    else if (Sc.UnwindOp == UWOP_SAVE_NONVOL || Sc.UnwindOp == UWOP_SAVE_XMM128) ScanIdx += 2;
-                    else if (Sc.UnwindOp == UWOP_SAVE_NONVOL_FAR || Sc.UnwindOp == UWOP_SAVE_XMM128_FAR) ScanIdx += 3;
-                    else ScanIdx += 1;
+                    ScanIdx += Slots;
                 }
             }
         }
@@ -248,7 +321,7 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
             : HostCtx->Rsp;
         EstFrame = CurEstFrame;
 
-        uint8_t I = 0;
+        uint32_t I = 0;
         while (I < Unw->CountOfCodes) {
             const UNWIND_CODE& C = Codes[I];
             bool ExecuteOp = (PrologOff >= C.CodeOffset);
@@ -265,10 +338,16 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
             case UWOP_ALLOC_LARGE: {
                 uint64_t AllocSz = 0;
                 if (C.OpInfo == 0) {
-                    AllocSz = (uint64_t)(*(const uint16_t*)&Codes[I + 1]) * 8ULL;
+                    if (I + 2u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                    uint16_t Raw = 0;
+                    memcpy(&Raw, &Codes[I + 1], sizeof(Raw));
+                    AllocSz = (uint64_t)Raw * 8ULL;
                     I += 2;
                 } else {
-                    AllocSz = *(const uint32_t*)&Codes[I + 1];
+                    if (I + 3u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                    uint32_t Raw = 0;
+                    memcpy(&Raw, &Codes[I + 1], sizeof(Raw));
+                    AllocSz = Raw;
                     I += 3;
                 }
                 if (ExecuteOp) HostCtx->Rsp += AllocSz;
@@ -285,7 +364,10 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
                 I += 1;
                 break;
             case UWOP_SAVE_NONVOL: {
-                uint64_t Off = (uint64_t)(*(const uint16_t*)&Codes[I + 1]) * 8ULL;
+                if (I + 2u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                uint16_t Raw = 0;
+                memcpy(&Raw, &Codes[I + 1], sizeof(Raw));
+                uint64_t Off = (uint64_t)Raw * 8ULL;
                 if (ExecuteOp) {
                     uint64_t SlotUc = CurEstFrame + Off;
                     ReadGuestQwordForUnwind(Uc, SlotUc, *Gprs[C.OpInfo]);
@@ -295,7 +377,9 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
                 break;
             }
             case UWOP_SAVE_NONVOL_FAR: {
-                uint64_t Off = *(const uint32_t*)&Codes[I + 1];
+                if (I + 3u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                uint32_t Off = 0;
+                memcpy(&Off, &Codes[I + 1], sizeof(Off));
                 if (ExecuteOp) {
                     uint64_t SlotUc = CurEstFrame + Off;
                     ReadGuestQwordForUnwind(Uc, SlotUc, *Gprs[C.OpInfo]);
@@ -305,22 +389,25 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
                 break;
             }
             case UWOP_SAVE_XMM128: {
-                uint64_t Off = (uint64_t)(*(const uint16_t*)&Codes[I + 1]) * 16ULL;
+                if (I + 2u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                uint16_t Raw = 0;
+                memcpy(&Raw, &Codes[I + 1], sizeof(Raw));
+                uint64_t Off = (uint64_t)Raw * 16ULL;
                 if (ExecuteOp) {
                     uint64_t SlotUc = CurEstFrame + Off;
-                    if (auto* H = UnicornMem::UcToHost(SlotUc)) memcpy(Xmms[C.OpInfo], H, 16);
-                    else if (Uc) uc_mem_read(Uc, SlotUc, Xmms[C.OpInfo], 16);
+                    UnicornMem::ReadGuestBytes(Uc, SlotUc, Xmms[C.OpInfo], 16);
                     if (HostCtxPtrs) HostCtxPtrs->FloatingContext[C.OpInfo & 0x0F] = SlotUc;
                 }
                 I += 2;
                 break;
             }
             case UWOP_SAVE_XMM128_FAR: {
-                uint64_t Off = *(const uint32_t*)&Codes[I + 1];
+                if (I + 3u > Unw->CountOfCodes) { I = Unw->CountOfCodes; break; }
+                uint32_t Off = 0;
+                memcpy(&Off, &Codes[I + 1], sizeof(Off));
                 if (ExecuteOp) {
                     uint64_t SlotUc = CurEstFrame + Off;
-                    if (auto* H = UnicornMem::UcToHost(SlotUc)) memcpy(Xmms[C.OpInfo], H, 16);
-                    else if (Uc) uc_mem_read(Uc, SlotUc, Xmms[C.OpInfo], 16);
+                    UnicornMem::ReadGuestBytes(Uc, SlotUc, Xmms[C.OpInfo], 16);
                     if (HostCtxPtrs) HostCtxPtrs->FloatingContext[C.OpInfo & 0x0F] = SlotUc;
                 }
                 I += 3;
@@ -345,10 +432,8 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
             }
         }
 
-        uint8_t Flags = (Unw->VersionFlags >> 3) & 0x1F;
         if (Flags & UNW_FLAG_CHAININFO) {
-            uint32_t AlignedCodes = (Unw->CountOfCodes + 1u) & ~1u;
-            CurRf = (const RUNTIME_FUNCTION_ENTRY*)((const uint8_t*)Codes + AlignedCodes * sizeof(UNWIND_CODE));
+            CurRf = (const RUNTIME_FUNCTION_ENTRY*)((const uint8_t*)Codes + (uint64_t)AlignedCodes * sizeof(UNWIND_CODE));
             continue;
         }
         break;
@@ -361,19 +446,22 @@ PVOID h_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t Control
     HostCtx->Rip = RetRip;
     HostCtx->Rsp += 8;
 
-    (void)PrimaryRf;
     if (RootUnw && !InPrimaryProlog && HandlerType != 0) {
         uint8_t RootFlags = (RootUnw->VersionFlags >> 3) & 0x1F;
         if ((RootFlags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) &&
             ((RootFlags & (uint8_t)HandlerType) != 0)) {
-            uint32_t AlignedCodes = (RootUnw->CountOfCodes + 1u) & ~1u;
-            const uint8_t* AfterCodes = (const uint8_t*)RootUnw + sizeof(UNWIND_INFO_HEADER) + AlignedCodes * sizeof(UNWIND_CODE);
-            uint32_t HandlerRva = *(const uint32_t*)AfterCodes;
-            if (HostHd) {
-                uint64_t HdOffset = (uint64_t)((AfterCodes + sizeof(uint32_t)) - HostImageBase);
-                *HostHd = (PVOID)(ImageBase + HdOffset);
+            const uint8_t* AfterCodes = (const uint8_t*)RootUnw + sizeof(UNWIND_INFO_HEADER) +
+                (uint64_t)RootAlignedCodes * sizeof(UNWIND_CODE);
+            if (AfterCodes >= HostImageBase &&
+                (uint64_t)(AfterCodes - HostImageBase) + sizeof(uint32_t) <= ModSize) {
+                uint32_t HandlerRva = 0;
+                memcpy(&HandlerRva, AfterCodes, sizeof(HandlerRva));
+                if (HostHd) {
+                    uint64_t HdOffset = (uint64_t)((AfterCodes + sizeof(uint32_t)) - HostImageBase);
+                    *HostHd = (PVOID)(ImageBase + HdOffset);
+                }
+                return (PVOID)(ImageBase + HandlerRva);
             }
-            return (PVOID)(ImageBase + HandlerRva);
         }
     }
 
@@ -536,9 +624,9 @@ NTSTATUS h_RtlSetOwnerSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor
 }
 
 NTSTATUS h_RtlSetGroupSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor, PSID Group, BOOLEAN GroupDefaulted) {
-    auto HostSd = (SECURITY_DESCRIPTOR*)UnicornMem::UcToHost((uint64_t)SecurityDescriptor);
-    if (!HostSd || HostSd->Revision != SECURITY_DESCRIPTOR_REVISION) return STATUS_INVALID_PARAMETER;
-    if (HostSd->Control & SE_SELF_RELATIVE) return STATUS_BAD_DESCRIPTOR_FORMAT;
+    auto HostSd = (SECURITY_DESCRIPTOR*)UnicornMem::ResolveGuestToHost((uint64_t)SecurityDescriptor);
+    if (!HostSd || HostSd->Revision != SECURITY_DESCRIPTOR_REVISION) return HostSd ? STATUS_UNKNOWN_REVISION : STATUS_INVALID_PARAMETER;
+    if (HostSd->Control & SE_SELF_RELATIVE) return STATUS_INVALID_SECURITY_DESCR;
     HostSd->Group = Group;
     if (GroupDefaulted) HostSd->Control |= SE_GROUP_DEFAULTED;
     else HostSd->Control &= ~SE_GROUP_DEFAULTED;
@@ -546,9 +634,9 @@ NTSTATUS h_RtlSetGroupSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor
 }
 
 NTSTATUS h_RtlSetSaclSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor, BOOLEAN SaclPresent, PACL Sacl, BOOLEAN SaclDefaulted) {
-    auto HostSd = (SECURITY_DESCRIPTOR*)UnicornMem::UcToHost((uint64_t)SecurityDescriptor);
-    if (!HostSd || HostSd->Revision != SECURITY_DESCRIPTOR_REVISION) return STATUS_INVALID_PARAMETER;
-    if (HostSd->Control & SE_SELF_RELATIVE) return STATUS_BAD_DESCRIPTOR_FORMAT;
+    auto HostSd = (SECURITY_DESCRIPTOR*)UnicornMem::ResolveGuestToHost((uint64_t)SecurityDescriptor);
+    if (!HostSd || HostSd->Revision != SECURITY_DESCRIPTOR_REVISION) return HostSd ? STATUS_UNKNOWN_REVISION : STATUS_INVALID_PARAMETER;
+    if (HostSd->Control & SE_SELF_RELATIVE) return STATUS_INVALID_SECURITY_DESCR;
     HostSd->Control &= ~(SE_SACL_PRESENT | SE_SACL_DEFAULTED);
     if (SaclPresent) {
         HostSd->Control |= SE_SACL_PRESENT;

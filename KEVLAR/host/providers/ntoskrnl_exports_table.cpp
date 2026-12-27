@@ -85,7 +85,6 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("ExInitializeSListHead", h_RtlInitializeSListHead);
     Provider::AddFuncImpl("ExQueryDepthSList", h_ExQueryDepthSList);
     Provider::AddFuncImpl("KeDelayExecutionThread", h_KeDelayExecutionThread);
-    Provider::AddFuncImpl("ExWaitForRundownProtectionRelease", h_ExWaitForRundownProtectionRelease);
     Provider::AddFuncImpl("KeCancelTimer", h_KeCancelTimer);
     Provider::AddFuncImpl("KeSetEvent", h_KeSetEvent);
     Provider::AddFuncImpl("KeSetTimer", h_KeSetTimer);
@@ -363,9 +362,6 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("RtlSetDaclSecurityDescriptor", h_RtlSetDaclSecurityDescriptor);
     Provider::AddFuncImpl("RtlSetOwnerSecurityDescriptor", h_RtlSetOwnerSecurityDescriptor);
     Provider::AddFuncImpl("RtlSetGroupSecurityDescriptor", h_RtlSetGroupSecurityDescriptor);
-    Provider::AddFuncImpl("ExInitializeRundownProtection", h_ExInitializeRundownProtection);
-    Provider::AddFuncImpl("ExAcquireRundownProtection", h_ExAcquireRundownProtection);
-    Provider::AddFuncImpl("ExReleaseRundownProtection", h_ExReleaseRundownProtection);
     Provider::AddFuncImpl("KeAcquireSpinLockAtDpcLevel", h_KeAcquireSpinLockAtDpcLevel);
     Provider::AddFuncImpl("KeReleaseSpinLockFromDpcLevel", h_KeReleaseSpinLockFromDpcLevel);
     Provider::AddFuncImpl("ExAllocatePoolZero", h_ExAllocatePoolZero);
@@ -786,6 +782,7 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("IoCsqRemoveNextIrp", h_IoCsqRemoveNextIrp);
     Provider::AddFuncImpl("IoRegisterDriverReinitialization", h_IoRegisterDriverReinitialization);
     Provider::AddFuncImpl("IoRegisterBootDriverReinitialization", h_IoRegisterBootDriverReinitialization);
+    Provider::AddFuncImpl("IoQueryFullDriverPath", h_IoQueryFullDriverPath);
     Provider::AddFuncImpl("ZwCancelIoFile", h_ZwCancelIoFile);
     Provider::AddFuncImpl("NtCancelIoFile", h_ZwCancelIoFile);
     Provider::AddFuncImpl("ZwCancelIoFileEx", h_ZwCancelIoFileEx);

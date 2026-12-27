@@ -23,12 +23,13 @@ uint64_t NTAPI IopFreeCompletionApcSentinel(uint64_t ApcUc, uint64_t, uint64_t, 
     return 0;
 }
 
+uint64_t gIoCompletionApcKernelSentinel = 0;
+
 uint64_t GetIoCompletionApcKernelSentinel() {
-    static uint64_t sSentinel = 0;
-    if (!sSentinel) {
-        sSentinel = UnicornEmu::AllocateSentinel("IopCompletionApcKernelRoutine", (PVOID)IopFreeCompletionApcSentinel);
+    if (!gIoCompletionApcKernelSentinel) {
+        gIoCompletionApcKernelSentinel = UnicornEmu::AllocateSentinel("IopCompletionApcKernelRoutine", (PVOID)IopFreeCompletionApcSentinel);
     }
-    return sSentinel;
+    return gIoCompletionApcKernelSentinel;
 }
 
 void WriteGuestBytesSafe(uint64_t GuestVa, const void* Src, size_t Len) {
@@ -90,6 +91,10 @@ void FreeDetachedIrpMemory(const IoManager::DetachedAsyncIrpResources& Detached)
 }
 
 } // namespace
+
+void IoManager::ResetAsyncPendingState() {
+    gIoCompletionApcKernelSentinel = 0;
+}
 
 void IoManager::ResetCallerIoEvent(HANDLE Event) {
     if (!Event)

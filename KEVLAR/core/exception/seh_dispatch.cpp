@@ -430,7 +430,10 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
 
         const bool InProlog = (RtFunc == RawRtFunc) &&
             SehDetail::IsInProlog(ControlPcRva, RtFunc->BeginAddress, UnwindInfo->SizeOfProlog);
-        if (!InProlog && (Flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))) {
+        const bool InEpilog = (RtFunc == RawRtFunc) &&
+            ((UnwindInfo->VersionFlags & 0x07u) == 2u) &&
+            SehDetail::IsInEpilogV2(HostBase, ModSize, RtFunc, UnwindInfo, ControlPcRva);
+        if (!InProlog && !InEpilog && (Flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))) {
             uint32_t AlignedCodesSize = UnwindInfo->CountOfCodes;
             if (AlignedCodesSize & 1) AlignedCodesSize++;
 
@@ -439,7 +442,11 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
             if (HandlerFieldOff + sizeof(uint32_t) <= ModSize) {
                 uint32_t HandlerRva = *(uint32_t*)(HostBase + HandlerFieldOff);
                 uint32_t ScopeTableRva = (uint32_t)(HandlerFieldOff + sizeof(uint32_t));
-                auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva);
+                auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva, ScopeTableRva);
+                if (HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh &&
+                    !SehDetail::ValidateScopeTableData(HostBase, ModSize, ScopeTableRva, true)) {
+                    HandlerKind = SehDetail::LanguageHandlerKind::GsHandlerCheck;
+                }
 
                 if (HandlerKind == SehDetail::LanguageHandlerKind::CSpecificHandler ||
                     HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh) {
@@ -696,9 +703,10 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                         break;
                     }
 
+                    RUNTIME_FUNCTION_ENTRY* RawRtFunc = RtFunc;
                     UNWIND_INFO_HEADER* UnwindInfo = nullptr;
                     uint8_t Flags = 0;
-                    uint32_t ScopeCheckRva = CurRva - 1;
+                    uint32_t ScopeCheckRva = (CurRva > 0) ? (CurRva - 1) : 0;
                     bool MachDone = false;
                     uint64_t MachRip = 0, MachRsp = 0;
                     RtFunc = SehDetail::UnwindChainedPrefix(Uc, HostBase, ModSize, RtFunc, ScopeCheckRva, WalkRsp, Flt.UnwoundGprs,
@@ -710,8 +718,12 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                         continue;
                     }
                     if (!UnwindInfo || !RtFunc) break;
-                    const bool InProlog = SehDetail::IsInProlog(ScopeCheckRva, RtFunc->BeginAddress, UnwindInfo->SizeOfProlog);
-                    if (!InProlog && (Flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))) {
+                    const bool InProlog = (RtFunc == RawRtFunc) &&
+                        SehDetail::IsInProlog(ScopeCheckRva, RtFunc->BeginAddress, UnwindInfo->SizeOfProlog);
+                    const bool InEpilog = (RtFunc == RawRtFunc) &&
+                        ((UnwindInfo->VersionFlags & 0x07u) == 2u) &&
+                        SehDetail::IsInEpilogV2(HostBase, ModSize, RtFunc, UnwindInfo, ScopeCheckRva);
+                    if (!InProlog && !InEpilog && (Flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))) {
                         uint32_t AlignedCodesSize = UnwindInfo->CountOfCodes;
                         if (AlignedCodesSize & 1) AlignedCodesSize++;
                         const uint64_t HandlerFieldOff = (uint64_t)((uint8_t*)(UnwindInfo + 1) - HostBase) +
@@ -719,7 +731,11 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                         if (HandlerFieldOff + sizeof(uint32_t) <= ModSize) {
                             uint32_t HandlerRva = *(uint32_t*)(HostBase + HandlerFieldOff);
                             uint32_t ScopeTableRva = (uint32_t)(HandlerFieldOff + sizeof(uint32_t));
-                            auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva);
+                            auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva, ScopeTableRva);
+                            if (HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh &&
+                                !SehDetail::ValidateScopeTableData(HostBase, ModSize, ScopeTableRva, true)) {
+                                HandlerKind = SehDetail::LanguageHandlerKind::GsHandlerCheck;
+                            }
                             if (HandlerKind == SehDetail::LanguageHandlerKind::CSpecificHandler ||
                                 HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh) {
                                 uint8_t EFrameReg = UnwindInfo->FrameRegisterOffset & 0x0F;

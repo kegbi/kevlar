@@ -184,17 +184,12 @@ uint64_t UnicornEmu::AllocateOrReuseSentinel(const char* Key, PVOID HostFunc, bo
     if (!Key) {
         return 0;
     }
-    {
-        std::shared_lock<std::shared_mutex> Guard(EngineLock);
-        for (const auto& [Addr, Entry] : SentinelMap) {
-            if (Entry.HostFunc == HostFunc &&
-                Entry.IsPassthrough == IsPassthrough &&
-                Entry.Name == Key) {
-                return Addr;
-            }
-        }
+    std::unique_lock<std::shared_mutex> Guard(EngineLock);
+    SentinelReuseKey Lookup{ std::string(Key), HostFunc, IsPassthrough };
+    if (auto It = SentinelByKey.find(Lookup); It != SentinelByKey.end()) {
+        return It->second;
     }
-    return AllocateSentinel(Key, HostFunc, IsPassthrough);
+    return AllocateSentinelLocked(Key, HostFunc, IsPassthrough);
 }
 
 void UnicornEmu::ResolveDelayImports(PEFile* Module, uint64_t TargetBaseUc) {

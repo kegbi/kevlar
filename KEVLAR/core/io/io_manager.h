@@ -55,6 +55,7 @@ struct IrpCompletionInfo {
 
 void Initialize();
 void Shutdown();
+void ResetAsyncPendingState();
 
 void SignalCompletion(uint64_t IrpUcAddr, NTSTATUS Status, ULONG_PTR Information);
 

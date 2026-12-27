@@ -496,7 +496,6 @@ uint32_t h_NdisAllocateNetBufferListContext(uint64_t NetBufferList, uint16_t Con
 }
 
 uint64_t h_NdisGetDataBuffer(uint64_t NetBuffer, uint32_t BytesNeeded, uint64_t Storage, uint32_t AlignMultiple, uint32_t AlignOffset) {
-    (void)AlignMultiple; (void)AlignOffset;
     auto* U = CurUc();
     if (!U || !NetBuffer || BytesNeeded == 0) return 0;
     uint64_t MdlUc = 0;
@@ -506,22 +505,28 @@ uint64_t h_NdisGetDataBuffer(uint64_t NetBuffer, uint32_t BytesNeeded, uint64_t 
     UnicornMem::ReadGuestBytes(U, NetBuffer + kNbOffDataLength, &DataLen, 4);
     if (!MdlUc || DataLen < BytesNeeded) return 0;
 
-    auto GetMdlVa = [&](uint64_t MUc, uint32_t& OutByteCount) -> uint64_t {
+    auto ReadMdlInfo = [&](uint64_t MUc, uint32_t& OutByteCount, uint64_t& OutNext) -> uint64_t {
         OutByteCount = 0;
-        auto* MHost = (const _MDL*)UnicornMem::UcToHost(MUc);
-        if (!MHost) return 0;
-        OutByteCount = MHost->ByteCount;
-        if (MHost->MappedSystemVa) return (uint64_t)MHost->MappedSystemVa;
-        if (MHost->StartVa) return (uint64_t)MHost->StartVa + (uint64_t)MHost->ByteOffset;
+        OutNext = 0;
+        _MDL MdlCopy{};
+        if (!UnicornMem::ReadGuestBytes(U, MUc, &MdlCopy, sizeof(MdlCopy))) return 0;
+        OutByteCount = MdlCopy.ByteCount;
+        OutNext = (uint64_t)MdlCopy.Next;
+        if (MdlCopy.MappedSystemVa) return (uint64_t)MdlCopy.MappedSystemVa;
+        if (MdlCopy.StartVa) return (uint64_t)MdlCopy.StartVa + (uint64_t)MdlCopy.ByteOffset;
         return 0;
     };
 
-    // Fast path: contiguous inside first MDL
+    // Fast path: contiguous inside first MDL and satisfies alignment constraint
     uint32_t FirstCount = 0;
-    uint64_t FirstVa = GetMdlVa(MdlUc, FirstCount);
+    uint64_t FirstNext = 0;
+    uint64_t FirstVa = ReadMdlInfo(MdlUc, FirstCount, FirstNext);
     if (!FirstVa) return 0;
     if (MdlOff <= FirstCount && (FirstCount - MdlOff) >= BytesNeeded) {
-        return FirstVa + MdlOff;
+        uint64_t CandidateVa = FirstVa + MdlOff;
+        if (AlignMultiple == 0 || (CandidateVa % AlignMultiple) == AlignOffset) {
+            return CandidateVa;
+        }
     }
 
     // Slow path: gather across MDL chain into Storage
@@ -532,7 +537,8 @@ uint64_t h_NdisGetDataBuffer(uint64_t NetBuffer, uint32_t BytesNeeded, uint64_t 
     uint32_t CurOff = MdlOff;
     for (int I = 0; CurMdl && Copied < BytesNeeded && I < 64; ++I) {
         uint32_t Bc = 0;
-        uint64_t Va = GetMdlVa(CurMdl, Bc);
+        uint64_t NextMdl = 0;
+        uint64_t Va = ReadMdlInfo(CurMdl, Bc, NextMdl);
         if (!Va) return 0;
         if (CurOff < Bc) {
             uint32_t Avail = Bc - CurOff;
@@ -541,8 +547,7 @@ uint64_t h_NdisGetDataBuffer(uint64_t NetBuffer, uint32_t BytesNeeded, uint64_t 
             Copied += Take;
         }
         CurOff = 0;
-        auto* MHost = (const _MDL*)UnicornMem::UcToHost(CurMdl);
-        CurMdl = MHost ? (uint64_t)MHost->Next : 0;
+        CurMdl = NextMdl;
     }
     if (Copied < BytesNeeded) return 0;
     if (!UnicornMem::WriteGuestBytes(U, Storage, Tmp.data(), BytesNeeded)) return 0;
@@ -662,6 +667,18 @@ void RegisterExports() {
     AddNdisExport("NdisDeregisterDeviceEx", h_NdisDeregisterDeviceEx);
     AddNdisExport("NdisAllocateIoWorkItem", h_NdisAllocateIoWorkItem);
     AddNdisExport("NdisFreeIoWorkItem", h_NdisFreeIoWorkItem);
+}
+
+void TrackNdisAlloc(uint64_t Addr, uint64_t Size, uint32_t Tag) {
+    if (!Addr) return;
+    std::lock_guard<std::mutex> G(gNdisMu);
+    gOwnedAllocs[Addr] = { Size, Tag };
+}
+
+bool UntrackNdisAlloc(uint64_t Addr) {
+    if (!Addr) return false;
+    std::lock_guard<std::mutex> G(gNdisMu);
+    return gOwnedAllocs.erase(Addr) != 0;
 }
 
 void ResetAll() {

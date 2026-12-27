@@ -20,6 +20,8 @@ std::unordered_map<uint64_t, uint64_t> gFltCbdToIopb;
 
 namespace {
 
+std::mutex gFltStubMu;
+std::unordered_map<std::string, uint64_t> gFltStubSentinels;
 thread_local bool gInFltUnload = false;
 constexpr uint32_t kFltMaxArrayEntries = 128u;
 constexpr uint32_t kFltFilterTag = 'tlFF';
@@ -796,14 +798,15 @@ PVOID h_FltGetRoutineAddress(const char* FltRoutineName) {
         Logger::Log("{YEL}\t[FLT-STUB] unimplemented filter routine called a1=%llx a2=%llx{RESET}\n", A1, A2);
         return 0;
     };
-    static std::mutex FltStubMu;
-    static std::unordered_map<std::string, uint64_t> FltStubSentinels;
-    std::lock_guard<std::mutex> Lk(FltStubMu);
-    if (auto It = FltStubSentinels.find(Name); It != FltStubSentinels.end()) return (PVOID)It->second;
+    {
+        std::lock_guard<std::mutex> Lk(gFltStubMu);
+        if (auto It = gFltStubSentinels.find(Name); It != gFltStubSentinels.end()) return (PVOID)It->second;
+    }
     RegisterFltExport(Name.c_str(), GenericFltStub);
     uint64_t Sentinel = UnicornEmu::AllocateSentinel(Name.c_str(), GenericFltStub);
-    FltStubSentinels[Name] = Sentinel;
-    return (PVOID)Sentinel;
+    std::lock_guard<std::mutex> Lk(gFltStubMu);
+    auto [It, Inserted] = gFltStubSentinels.emplace(Name, Sentinel);
+    return (PVOID)It->second;
 }
 
 void FltExportSnapshot(std::ostream& Out) {
@@ -981,6 +984,8 @@ void ResetAll() {
     gFltVolumes.clear();
     gFltInstances.clear();
     gFltCbdToIopb.clear();
+    std::lock_guard<std::mutex> StubGuard(gFltStubMu);
+    gFltStubSentinels.clear();
 }
 
 } // namespace FltMgr

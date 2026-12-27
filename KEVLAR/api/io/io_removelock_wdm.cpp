@@ -399,77 +399,6 @@ void h_ExFreeToLookasideListEx(PVOID Lookaside, PVOID Entry) {
     h_ExFreeToNPagedLookasideList(Lookaside, Entry);
 }
 
-// ---------- Cache-aware rundown protection ----------
-struct GuestRundownCacheAware {
-    _EX_RUNDOWN_REF* RunRefs;
-    PVOID PoolToFree;
-    ULONG RunRefSize;
-    ULONG Number;
-    _EX_RUNDOWN_REF Embedded;
-};
-
-ULONG h_ExSizeOfRundownProtectionCacheAware() {
-    return (ULONG)sizeof(GuestRundownCacheAware);
-}
-
-void h_ExInitializeRundownProtectionCacheAware(PVOID RunRefCacheAware, SIZE_T RunRefSize) {
-    (void)RunRefSize;
-    if (!RunRefCacheAware) return;
-    auto* Host = (GuestRundownCacheAware*)UcPtr(RunRefCacheAware);
-    if (!Host) return;
-    memset(Host, 0, sizeof(*Host));
-    Host->RunRefs = (_EX_RUNDOWN_REF*)((uint64_t)RunRefCacheAware + offsetof(GuestRundownCacheAware, Embedded));
-    Host->RunRefSize = sizeof(_EX_RUNDOWN_REF);
-    Host->Number = 1;
-    h_ExInitializeRundownProtection(Host->RunRefs);
-}
-
-PVOID h_ExAllocateCacheAwareRundownProtection(uint32_t PoolType, ULONG PoolTag) {
-    (void)PoolType;
-    auto* Uc = UnicornThread::GetCurrentEngine();
-    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
-    uint64_t Addr = UnicornMem::AllocatePoolWithTag(Uc, sizeof(GuestRundownCacheAware), PoolTag ? PoolTag : 'arCE');
-    if (!Addr) return nullptr;
-    h_ExInitializeRundownProtectionCacheAware((PVOID)Addr, sizeof(GuestRundownCacheAware));
-    if (auto* Host = (GuestRundownCacheAware*)UnicornMem::UcToHost(Addr)) {
-        Host->PoolToFree = (PVOID)Addr;
-    }
-    return (PVOID)Addr;
-}
-
-void h_ExFreeCacheAwareRundownProtection(PVOID RunRefCacheAware) {
-    if (!RunRefCacheAware) return;
-    if (UnicornMem::IsTracked((uint64_t)RunRefCacheAware)) {
-        auto* Uc = UnicornThread::GetCurrentEngine();
-        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
-        UnicornMem::FreePool(Uc, (uint64_t)RunRefCacheAware);
-    }
-}
-
-static _EX_RUNDOWN_REF* GetCacheAwareRef(PVOID RunRefCacheAware) {
-    auto* Host = RunRefCacheAware ? (GuestRundownCacheAware*)UcPtr(RunRefCacheAware) : nullptr;
-    if (!Host) return nullptr;
-    if (Host->RunRefs) return Host->RunRefs;
-    return (_EX_RUNDOWN_REF*)((uint64_t)RunRefCacheAware + offsetof(GuestRundownCacheAware, Embedded));
-}
-
-BOOLEAN h_ExAcquireRundownProtectionCacheAware(PVOID RunRefCacheAware) {
-    auto* Ref = GetCacheAwareRef(RunRefCacheAware);
-    return Ref ? h_ExAcquireRundownProtection(Ref) : FALSE;
-}
-
-void h_ExReleaseRundownProtectionCacheAware(PVOID RunRefCacheAware) {
-    if (auto* Ref = GetCacheAwareRef(RunRefCacheAware)) h_ExReleaseRundownProtection(Ref);
-}
-
-void h_ExWaitForRundownProtectionReleaseCacheAware(PVOID RunRefCacheAware) {
-    if (auto* Ref = GetCacheAwareRef(RunRefCacheAware)) h_ExWaitForRundownProtectionRelease(Ref);
-}
-
-void h_ExReInitializeRundownProtectionCacheAware(PVOID RunRefCacheAware) {
-    if (auto* Ref = GetCacheAwareRef(RunRefCacheAware)) h_ExInitializeRundownProtection(Ref);
-}
-
 CHAR h_ExGetPreviousMode() {
     if (auto* Eth = UnicornThread::GetCurrentEthread()) {
         return Eth->Tcb.PreviousMode;
@@ -934,14 +863,6 @@ void IoRemoveLockWdm::RegisterIoRemoveLockWdmExports() {
     Provider::AddFuncImpl("NtPowerInformation", h_ZwPowerInformation);
     Provider::AddFuncImpl("ExAllocateFromLookasideListEx", h_ExAllocateFromLookasideListEx);
     Provider::AddFuncImpl("ExFreeToLookasideListEx", h_ExFreeToLookasideListEx);
-    Provider::AddFuncImpl("ExInitializeRundownProtectionCacheAware", h_ExInitializeRundownProtectionCacheAware);
-    Provider::AddFuncImpl("ExSizeOfRundownProtectionCacheAware", h_ExSizeOfRundownProtectionCacheAware);
-    Provider::AddFuncImpl("ExAllocateCacheAwareRundownProtection", h_ExAllocateCacheAwareRundownProtection);
-    Provider::AddFuncImpl("ExFreeCacheAwareRundownProtection", h_ExFreeCacheAwareRundownProtection);
-    Provider::AddFuncImpl("ExAcquireRundownProtectionCacheAware", h_ExAcquireRundownProtectionCacheAware);
-    Provider::AddFuncImpl("ExReleaseRundownProtectionCacheAware", h_ExReleaseRundownProtectionCacheAware);
-    Provider::AddFuncImpl("ExWaitForRundownProtectionReleaseCacheAware", h_ExWaitForRundownProtectionReleaseCacheAware);
-    Provider::AddFuncImpl("ExReInitializeRundownProtectionCacheAware", h_ExReInitializeRundownProtectionCacheAware);
     Provider::AddFuncImpl("ExGetPreviousMode", h_ExGetPreviousMode);
     Provider::AddFuncImpl("KeIsExecutingDpc", h_KeIsExecutingDpc);
     Provider::AddFuncImpl("MmAllocateNonCachedMemory", h_MmAllocateNonCachedMemory);

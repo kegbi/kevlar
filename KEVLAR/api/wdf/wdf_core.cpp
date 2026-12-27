@@ -32,6 +32,7 @@ uint64_t gNextHandle = kFirstHandle;
 std::unordered_map<uint64_t, std::shared_ptr<WdfInternal::WdfObjectRecord>> gObjects;
 std::unordered_map<uint64_t, uint64_t> gCtxToHandle;
 std::unordered_map<uint64_t, uint64_t> gDrvObjToWdf;
+std::unordered_map<uint64_t, uint64_t> gWdmFoToWdf;
 
 std::mutex gDevMapMu;
 std::unordered_map<uint64_t, uint64_t> gWdmToWdfDev;
@@ -41,6 +42,9 @@ uint64_t gUnloadSentinel = 0;
 
 struct CleanupItem {
     uint64_t Handle = 0;
+    bool FirePnpStop = false;
+    uint64_t EvtD0Exit = 0;
+    uint64_t EvtReleaseHardware = 0;
     uint64_t EvtCleanup = 0;
     uint64_t EvtDestroy = 0;
     std::vector<WdfInternal::WdfContextSlot> Contexts;
@@ -100,8 +104,18 @@ void FinalizeSubtree(const std::vector<uint64_t>& Order) {
                 auto DIt = gDrvObjToWdf.find(Rec->DriverObjUc);
                 if (DIt != gDrvObjToWdf.end() && DIt->second == H) gDrvObjToWdf.erase(DIt);
             }
+            if (Rec->Kind == WdfInternal::WdfObjKind::Device && !Rec->IsControl && Rec->PnpStarted) {
+                Rec->PnpStarted = false;
+                Item.FirePnpStop = true;
+                Item.EvtD0Exit = Rec->EvtDeviceD0Exit;
+                Item.EvtReleaseHardware = Rec->EvtDeviceReleaseHardware;
+            }
             if (Rec->Kind == WdfInternal::WdfObjKind::Device && Rec->DevObjUc) {
                 UnmapDevs.push_back(Rec->DevObjUc);
+            }
+            if (Rec->Kind == WdfInternal::WdfObjKind::FileObject && Rec->WdmFileObjUc) {
+                auto FIt = gWdmFoToWdf.find(Rec->WdmFileObjUc);
+                if (FIt != gWdmFoToWdf.end() && FIt->second == H) gWdmFoToWdf.erase(FIt);
             }
             Item.Record = Rec;
             Items.push_back(std::move(Item));
@@ -110,6 +124,16 @@ void FinalizeSubtree(const std::vector<uint64_t>& Order) {
     }
     for (uint64_t DevUc : UnmapDevs) {
         WdfInternal::UnmapWdmDevice(DevUc);
+    }
+    // Fire PnP/Power teardown strictly outside all mutexes BEFORE Cleanup/Destroy.
+    for (auto& Item : Items) {
+        if (!Item.FirePnpStop) continue;
+        if (Item.EvtD0Exit) {
+            UnicornEmu::InvokeGuestFunction(Item.EvtD0Exit, Item.Handle, kWdfPowerDeviceD3Final, 0, 0, 2, nullptr, 0);
+        }
+        if (Item.EvtReleaseHardware) {
+            UnicornEmu::InvokeGuestFunction(Item.EvtReleaseHardware, Item.Handle, 0, 0, 0, 2, nullptr, 0);
+        }
     }
     // Invoke callbacks outside all mutexes in KMDF order: Cleanup then Destroy.
     for (auto& Item : Items) {
@@ -164,16 +188,6 @@ uint64_t EnsureUnloadSentinel() {
     return gUnloadSentinel;
 }
 
-bool ReadObjAttrs(uint64_t AttrsVa, WDF_OBJECT_ATTRIBUTES_X64& Out) {
-    Out = {};
-    if (!AttrsVa) return false;
-    uc_engine* Uc = WdfInternal::CurrentUc();
-    uint32_t Sz = 0;
-    if (!UnicornMem::ReadGuestBytes(Uc, AttrsVa, &Sz, sizeof(Sz)) || Sz < kMinObjAttrSize) return false;
-    size_t ToRead = (Sz < sizeof(Out)) ? Sz : sizeof(Out);
-    return UnicornMem::ReadGuestBytes(Uc, AttrsVa, &Out, ToRead);
-}
-
 bool ReadCtxInfo(uint64_t InfoVa, WDF_OBJECT_CONTEXT_TYPE_INFO_X64& Out) {
     Out = {};
     if (!InfoVa) return false;
@@ -197,7 +211,7 @@ NTSTATUS h_WdfObjectAllocateContext(uint64_t Globals, uint64_t Handle, uint64_t 
     (void)Globals;
     if (!Handle || !AttrsVa) return STATUS_INVALID_PARAMETER;
     WDF_OBJECT_ATTRIBUTES_X64 Attrs{};
-    if (!ReadObjAttrs(AttrsVa, Attrs) || !Attrs.ContextTypeInfo) return STATUS_INVALID_PARAMETER;
+    if (!WdfInternal::ReadObjAttrs(AttrsVa, Attrs) || !Attrs.ContextTypeInfo) return STATUS_INVALID_PARAMETER;
     NTSTATUS St = STATUS_SUCCESS;
     uint64_t BufUc = WdfInternal::FindOrCreateContext(Handle, Attrs.ContextTypeInfo, Attrs.ContextSizeOverride, true, &St);
     if (St < 0) return St;
@@ -367,6 +381,16 @@ NTSTATUS h_WdfDriverOpenParametersRegistryKey(
 } // namespace
 
 namespace WdfInternal {
+
+bool ReadObjAttrs(uint64_t AttrsVa, WDF_OBJECT_ATTRIBUTES_X64& Out) {
+    Out = {};
+    if (!AttrsVa) return false;
+    uc_engine* Uc = CurrentUc();
+    uint32_t Sz = 0;
+    if (!UnicornMem::ReadGuestBytes(Uc, AttrsVa, &Sz, sizeof(Sz)) || Sz < kMinObjAttrSize) return false;
+    size_t ToRead = (Sz < sizeof(Out)) ? Sz : sizeof(Out);
+    return UnicornMem::ReadGuestBytes(Uc, AttrsVa, &Out, ToRead);
+}
 
 bool ReadUnicodeString(uint64_t UsVa, std::wstring& Out) {
     return UnicornMem::ReadGuestUnicodeString(CurrentUc(), UsVa, Out, 1024);
@@ -615,6 +639,97 @@ void FreeRecordResources(WdfObjectRecord& Rec) {
     Rec.MemBufUc = Rec.ReqFormatBufUc = Rec.SyncObjUc = Rec.AuxObjUc = 0;
 }
 
+void ClaimUnstartedNonControlDevices(uint64_t DrvHandle, std::vector<PnpStartItem>& Out) {
+    Out.clear();
+    std::lock_guard<std::mutex> Guard(gObjMu);
+    for (const auto& [H, Rec] : gObjects) {
+        if (!Rec || Rec->Deleting) continue;
+        if (Rec->Kind != WdfObjKind::Device || Rec->IsControl || Rec->PnpStarted) continue;
+        if (DrvHandle && Rec->DriverHandle != DrvHandle) continue;
+        Rec->PnpStarted = true;
+        Out.push_back(PnpStartItem{ H, Rec->EvtDevicePrepareHardware, Rec->EvtDeviceD0Entry });
+    }
+}
+
+uint64_t LookupWdfFileObject(uint64_t WdmFileObjUc) {
+    if (!WdmFileObjUc) return 0;
+    std::lock_guard<std::mutex> Guard(gObjMu);
+    auto It = gWdmFoToWdf.find(WdmFileObjUc);
+    if (It == gWdmFoToWdf.end()) return 0;
+    auto OIt = gObjects.find(It->second);
+    if (OIt == gObjects.end() || !OIt->second || OIt->second->Deleting) return 0;
+    return It->second;
+}
+
+void UnmapWdfFileObject(uint64_t WdmFileObjUc) {
+    if (!WdmFileObjUc) return;
+    std::lock_guard<std::mutex> Guard(gObjMu);
+    gWdmFoToWdf.erase(WdmFileObjUc);
+}
+
+uint64_t MapOrCreateWdfFileObject(uint64_t DevHandle, uint64_t WdmFileObjUc) {
+    uint64_t BindGlobals = 0;
+    bool HasAttrs = false;
+    WDF_OBJECT_ATTRIBUTES_X64 SavedAttrs{};
+    {
+        std::lock_guard<std::mutex> Guard(gObjMu);
+        if (WdmFileObjUc) {
+            auto It = gWdmFoToWdf.find(WdmFileObjUc);
+            if (It != gWdmFoToWdf.end()) {
+                auto OIt = gObjects.find(It->second);
+                if (OIt != gObjects.end() && OIt->second && !OIt->second->Deleting) {
+                    return It->second;
+                }
+            }
+        }
+        auto DIt = gObjects.find(DevHandle);
+        if (DIt != gObjects.end() && DIt->second) {
+            BindGlobals = DIt->second->BindGlobals;
+            HasAttrs = DIt->second->HasFileObjAttrs;
+            SavedAttrs = DIt->second->FileObjAttrs;
+        }
+    }
+
+    NTSTATUS St = STATUS_SUCCESS;
+    uint64_t FoH = CreateObject(
+        WdfObjKind::FileObject, BindGlobals, 0, DevHandle, &St,
+        [&](WdfObjectRecord& Rec) {
+            Rec.WdmFileObjUc = WdmFileObjUc;
+            Rec.FileObjDevHandle = DevHandle;
+            if (HasAttrs) {
+                Rec.EvtCleanupCallback = SavedAttrs.EvtCleanupCallback;
+                Rec.EvtDestroyCallback = SavedAttrs.EvtDestroyCallback;
+            }
+        });
+    if (!FoH) return 0;
+
+    if (HasAttrs && SavedAttrs.ContextTypeInfo) {
+        FindOrCreateContext(FoH, SavedAttrs.ContextTypeInfo, SavedAttrs.ContextSizeOverride, true, nullptr);
+    }
+
+    if (WdmFileObjUc) {
+        uint64_t Existing = 0;
+        {
+            std::lock_guard<std::mutex> Guard(gObjMu);
+            auto It = gWdmFoToWdf.find(WdmFileObjUc);
+            if (It != gWdmFoToWdf.end()) {
+                auto OIt = gObjects.find(It->second);
+                if (OIt != gObjects.end() && OIt->second && !OIt->second->Deleting) {
+                    Existing = It->second;
+                }
+            }
+            if (!Existing) {
+                gWdmFoToWdf[WdmFileObjUc] = FoH;
+            }
+        }
+        if (Existing) {
+            DeleteObjectTree(FoH, true);
+            return Existing;
+        }
+    }
+    return FoH;
+}
+
 void ResetCoreState() {
     {
         std::lock_guard<std::mutex> Guard(gObjMu);
@@ -627,6 +742,7 @@ void ResetCoreState() {
         gObjects.clear();
         gCtxToHandle.clear();
         gDrvObjToWdf.clear();
+        gWdmFoToWdf.clear();
         gNextHandle = kFirstHandle;
     }
     {

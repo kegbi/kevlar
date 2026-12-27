@@ -1,9 +1,11 @@
 #include "nt_file.h"
+#include "nt_reg_notify.h"
 #include "core/io/io_manager.h"
 #include "core/registry/virtual_fs.h"
 #include "core/object/handle_manager.h"
 #include "nt_memory.h"
 #include "api/ps/ps_process.h"
+#include "api/ps/se_security_ops.h"
 #include "api/io/io_device.h"
 #include "api/ke/ke_apc.h"
 #include "api/ke/ke_event.h"
@@ -777,6 +779,8 @@ static NTSTATUS SafeHostNtClose(HANDLE Handle) {
     }
 }
 
+void NtFileResetCatRootState() { std::lock_guard<std::mutex> Lk(g_CatRootDirMu); g_CatRootDirCounts.clear(); }
+
 NTSTATUS h_ZwClose(HANDLE Handle) {
     Logger::Log("{CYN}\tClosing Kernel Handle : %llx{RESET}\n", Handle);
     UntrackCatRootDirHandle(Handle);
@@ -791,6 +795,7 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
         std::wstring NtKeyPath = RegPath.empty() ? L"" : VirtualReg::LocalRegPathToNtPath(RegPath);
         auto CmPre = CmCallbackManager::NotifyPreKeyHandleClose(Handle, NtKeyPath);
         if (CmPre.ShouldAbort()) return CmPre.Status;
+        NtRegNotify::CancelWatchesForHandle(Handle);
         VRegHandleManager::FreeHandle(Handle);
         NTSTATUS CloseSt = CmCallbackManager::NotifyPostKeyHandleClose(CmPre, STATUS_SUCCESS);
         CmKeyObjects::ReleaseKeyHandle(Handle);
@@ -802,6 +807,7 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
         std::wstring NtKeyPath = VirtualReg::LocalRegPathToNtPath(TrackedRegPath);
         TrackedCmPre = CmCallbackManager::NotifyPreKeyHandleClose(Handle, NtKeyPath);
         if (TrackedCmPre.ShouldAbort()) return TrackedCmPre.Status;
+        NtRegNotify::CancelWatchesForHandle(Handle);
         VRegHandleManager::UntrackHostHandle(Handle);
     }
     auto FinishTrackedKey = [&](NTSTATUS St) -> NTSTATUS {
@@ -821,6 +827,9 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
     }
     if (ObjectDirectoryManager::IsDirectoryHandle(Handle)) {
         ObjectDirectoryManager::FreeDirectoryHandle(Handle);
+        return STATUS_SUCCESS;
+    }
+    if (SeSecurityOps::CloseSyntheticTokenHandle(Handle)) {
         return STATUS_SUCCESS;
     }
     if ((uintptr_t)Handle >= 0xFFFF000000000000ULL) {

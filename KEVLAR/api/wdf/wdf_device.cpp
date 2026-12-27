@@ -60,11 +60,43 @@ void h_WdfDeviceInitSetIoType(uint64_t Globals, uint64_t DevInit, uint32_t IoTyp
     (void)Globals;
     WdfInternal::AccessObject(DevInit, [&](WdfInternal::WdfObjectRecord& Rec) { Rec.IoType = IoType; });
 }
-void h_WdfDeviceInitSetPnpPowerEventCallbacks(uint64_t Globals, uint64_t DevInit, uint64_t Cb) {
-    (void)Globals; (void)DevInit; (void)Cb;
+void h_WdfDeviceInitSetPnpPowerEventCallbacks(uint64_t Globals, uint64_t DevInit, uint64_t CbVa) {
+    (void)Globals;
+    if (!DevInit || !CbVa) return;
+    uc_engine* Uc = WdfInternal::CurrentUc();
+    if (!Uc) return;
+    uint32_t Sz = 0;
+    if (!UnicornMem::ReadGuestBytes(Uc, CbVa, &Sz, sizeof(Sz)) || Sz < 0x10u) return;
+    WDF_PNPPOWER_EVENT_CALLBACKS_X64 Cb{};
+    size_t ToRead = (Sz < sizeof(Cb)) ? Sz : sizeof(Cb);
+    if (!UnicornMem::ReadGuestBytes(Uc, CbVa, &Cb, ToRead)) return;
+    WdfInternal::AccessObject(DevInit, [&](WdfInternal::WdfObjectRecord& Rec) {
+        Rec.EvtDeviceD0Entry = Cb.EvtDeviceD0Entry;
+        Rec.EvtDeviceD0Exit = Cb.EvtDeviceD0Exit;
+        Rec.EvtDevicePrepareHardware = Cb.EvtDevicePrepareHardware;
+        Rec.EvtDeviceReleaseHardware = Cb.EvtDeviceReleaseHardware;
+    });
 }
-void h_WdfDeviceInitSetFileObjectConfig(uint64_t Globals, uint64_t DevInit, uint64_t Cfg, uint64_t Attrs) {
-    (void)Globals; (void)DevInit; (void)Cfg; (void)Attrs;
+void h_WdfDeviceInitSetFileObjectConfig(uint64_t Globals, uint64_t DevInit, uint64_t CfgVa, uint64_t AttrsVa) {
+    (void)Globals;
+    if (!DevInit || !CfgVa) return;
+    uc_engine* Uc = WdfInternal::CurrentUc();
+    if (!Uc) return;
+    uint32_t Sz = 0;
+    if (!UnicornMem::ReadGuestBytes(Uc, CfgVa, &Sz, sizeof(Sz)) || Sz < sizeof(WDF_FILEOBJECT_CONFIG_X64)) return;
+    WDF_FILEOBJECT_CONFIG_X64 Cfg{};
+    if (!UnicornMem::ReadGuestBytes(Uc, CfgVa, &Cfg, sizeof(Cfg))) return;
+    WDF_OBJECT_ATTRIBUTES_X64 Attrs{};
+    bool HasAttrs = AttrsVa ? WdfInternal::ReadObjAttrs(AttrsVa, Attrs) : false;
+    WdfInternal::AccessObject(DevInit, [&](WdfInternal::WdfObjectRecord& Rec) {
+        Rec.EvtDeviceFileCreate = Cfg.EvtDeviceFileCreate;
+        Rec.EvtFileClose = Cfg.EvtFileClose;
+        Rec.EvtFileCleanup = Cfg.EvtFileCleanup;
+        Rec.AutoForwardCleanupClose = Cfg.AutoForwardCleanupClose;
+        Rec.FileObjectClass = Cfg.FileObjectClass;
+        Rec.HasFileObjAttrs = HasAttrs;
+        Rec.FileObjAttrs = Attrs;
+    });
 }
 void h_WdfDeviceInitSetDeviceClass(uint64_t Globals, uint64_t DevInit, uint64_t Guid) {
     (void)Globals; (void)DevInit; (void)Guid;
@@ -170,6 +202,17 @@ NTSTATUS h_WdfDeviceCreate(uint64_t Globals, uint64_t DevInitPtrVa, uint64_t Dev
             Rec.IoType = InitCopy.IoType;
             Rec.IsControl = InitCopy.IsControl;
             Rec.EvtDeviceShutdownNotification = InitCopy.EvtDeviceShutdownNotification;
+            Rec.EvtDevicePrepareHardware = InitCopy.EvtDevicePrepareHardware;
+            Rec.EvtDeviceReleaseHardware = InitCopy.EvtDeviceReleaseHardware;
+            Rec.EvtDeviceD0Entry = InitCopy.EvtDeviceD0Entry;
+            Rec.EvtDeviceD0Exit = InitCopy.EvtDeviceD0Exit;
+            Rec.EvtDeviceFileCreate = InitCopy.EvtDeviceFileCreate;
+            Rec.EvtFileClose = InitCopy.EvtFileClose;
+            Rec.EvtFileCleanup = InitCopy.EvtFileCleanup;
+            Rec.AutoForwardCleanupClose = InitCopy.AutoForwardCleanupClose;
+            Rec.FileObjectClass = InitCopy.FileObjectClass;
+            Rec.HasFileObjAttrs = InitCopy.HasFileObjAttrs;
+            Rec.FileObjAttrs = InitCopy.FileObjAttrs;
         });
     if (ObjSt < 0 || !DevHandle) return ObjSt < 0 ? ObjSt : kStatusInsufficientResources;
 
@@ -310,6 +353,29 @@ NTSTATUS h_WdfFdoInitQueryProperty(uint64_t Globals, uint64_t DevInit, uint32_t 
 }
 
 
+uint64_t h_WdfDeviceGetFileObject(uint64_t Globals, uint64_t Device, uint64_t WdmFileObjUc) {
+    (void)Globals;
+    uint64_t FoH = WdfInternal::LookupWdfFileObject(WdmFileObjUc);
+    if (!FoH || !Device) return FoH;
+    uint64_t FoDev = 0;
+    WdfInternal::AccessObjectConst(FoH, [&](const WdfInternal::WdfObjectRecord& Rec) { FoDev = Rec.FileObjDevHandle; });
+    return (!FoDev || FoDev == Device) ? FoH : 0;
+}
+uint64_t h_WdfFileObjectGetDevice(uint64_t Globals, uint64_t FileObject) {
+    (void)Globals;
+    uint64_t DevH = 0;
+    WdfInternal::AccessObjectConst(FileObject, [&](const WdfInternal::WdfObjectRecord& Rec) {
+        DevH = Rec.FileObjDevHandle ? Rec.FileObjDevHandle : Rec.ParentHandle;
+    });
+    return DevH;
+}
+uint64_t h_WdfFileObjectWdmGetFileObject(uint64_t Globals, uint64_t FileObject) {
+    (void)Globals;
+    uint64_t WdmFo = 0;
+    WdfInternal::AccessObjectConst(FileObject, [&](const WdfInternal::WdfObjectRecord& Rec) { WdmFo = Rec.WdmFileObjUc; });
+    return WdmFo;
+}
+
 } // namespace
 
 namespace WdfInternal {
@@ -361,6 +427,9 @@ void PopulateDeviceSlots(uint64_t* S) {
     S[WdfDeviceAssignSxWakeSettingsTableIndex] = AllocSlotSentinel("wdf!WdfDeviceAssignSxWakeSettings", (PVOID)&h_WdfDeviceAssignSxWakeSettings);
     S[WdfFdoInitWdmGetPhysicalDeviceTableIndex] = AllocSlotSentinel("wdf!WdfFdoInitWdmGetPhysicalDevice", (PVOID)&h_WdfFdoInitWdmGetPhysicalDevice);
     S[WdfFdoInitQueryPropertyTableIndex] = AllocSlotSentinel("wdf!WdfFdoInitQueryProperty", (PVOID)&h_WdfFdoInitQueryProperty);
+    S[WdfDeviceGetFileObjectTableIndex] = AllocSlotSentinel("wdf!WdfDeviceGetFileObject", (PVOID)&h_WdfDeviceGetFileObject);
+    S[WdfFileObjectGetDeviceTableIndex] = AllocSlotSentinel("wdf!WdfFileObjectGetDevice", (PVOID)&h_WdfFileObjectGetDevice);
+    S[WdfFileObjectWdmGetFileObjectTableIndex] = AllocSlotSentinel("wdf!WdfFileObjectWdmGetFileObject", (PVOID)&h_WdfFileObjectWdmGetFileObject);
 }
 
 } // namespace WdfInternal
@@ -383,5 +452,19 @@ NTSTATUS WdfLoader::FireWdfDeviceAdd(uint64_t DriverObjUc, uint64_t PdoObjUc) {
     // Invoked strictly outside all mutexes.
     bool Ok = UnicornEmu::InvokeGuestFunction(EvtAdd, DrvHandle, DevInit, 0, 0, 2, &RetRax, 0);
     if (!Ok) return (NTSTATUS)0xC0000001L;
-    return (NTSTATUS)(uint32_t)RetRax;
+    NTSTATUS AddSt = (NTSTATUS)(uint32_t)RetRax;
+    if (AddSt >= 0) {
+        std::vector<WdfInternal::PnpStartItem> ToStart;
+        WdfInternal::ClaimUnstartedNonControlDevices(DrvHandle, ToStart);
+        // Invoked strictly outside all mutexes in KMDF order: PrepareHardware then D0Entry.
+        for (const auto& Item : ToStart) {
+            if (Item.EvtPrepareHardware) {
+                UnicornEmu::InvokeGuestFunction(Item.EvtPrepareHardware, Item.DevHandle, 0, 0, 0, 3, nullptr, 0);
+            }
+            if (Item.EvtD0Entry) {
+                UnicornEmu::InvokeGuestFunction(Item.EvtD0Entry, Item.DevHandle, kWdfPowerDeviceD3Final, 0, 0, 2, nullptr, 0);
+            }
+        }
+    }
+    return AddSt;
 }

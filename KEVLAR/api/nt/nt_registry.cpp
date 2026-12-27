@@ -1,4 +1,5 @@
 #include "nt_registry.h"
+#include "nt_reg_notify.h"
 #include "nt_query.h"
 #include "api/ob/cm_callback.h"
 #include "api/ob/ob_directory.h"
@@ -213,6 +214,7 @@ NTSTATUS h_ZwSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG Titl
     if (!RegPath.empty()) {
         VirtualReg::WriteValueToFile(RegPath, ValNameStr.c_str(), Type, HostData, DataSize);
         St = 0;
+        NtRegNotify::NotifyPathMutated(NtKeyPath, 0x4u);
     }
     return CmCallbackManager::NotifyPostSetValueKey(CmPre, St);
 }
@@ -230,6 +232,7 @@ NTSTATUS h_ZwDeleteKey(HANDLE KeyHandle) {
     if (!RegPath.empty()) {
         VirtualReg::DeleteKeyDir(RegPath);
         St = 0;
+        NtRegNotify::NotifyPathMutated(NtKeyPath, 0x1u);
     }
     return CmCallbackManager::NotifyPostDeleteKey(CmPre, St);
 }
@@ -571,6 +574,7 @@ NTSTATUS h_ZwDeleteValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName) {
             } else {
                 VirtualReg::DeleteValueFile(RegPath, ValNameStr.c_str());
                 St = 0;
+                NtRegNotify::NotifyPathMutated(NtKeyPath, 0x4u);
             }
         }
     }
@@ -609,6 +613,7 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
             if (!Ec) {
                 *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                 if (HostDisp) *HostDisp = Existed ? 2u : 1u;
+                if (!Existed) NtRegNotify::NotifyPathMutated(NtKeyPathStr, 0x1u);
                 Logger::Log("  {GRN}VReg: created local key (no-tpm) %ls{RESET}\n", LocalRegPath.c_str());
                 Logger::Log("  {YEL}Create key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
                 return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
@@ -655,6 +660,7 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
 
     *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
     if (HostDisp) *HostDisp = ExistedLocally ? 2u : 1u;
+    if (!ExistedLocally) NtRegNotify::NotifyPathMutated(NtKeyPathStr, 0x1u);
     Logger::Log("  {GRN}VReg: created local key %ls (disp=%u){RESET}\n", LocalRegPath.c_str(), ExistedLocally ? 2u : 1u);
     Logger::Log("  {YEL}Create key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
     return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);

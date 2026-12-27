@@ -198,3 +198,4 @@ void h_IoRegisterDriverReinitialization(_DRIVER_OBJECT* DriverObject, PVOID Driv
 void h_IoRegisterBootDriverReinitialization(_DRIVER_OBJECT* DriverObject, PVOID DriverReinitializationRoutine, PVOID Context);
 uint32_t IoDispatchDriverReinitializationRoutines(bool DriverEntrySucceeded);
 void IoResetCsqAndReinitState();
+NTSTATUS h_IoQueryFullDriverPath(_DRIVER_OBJECT* DriverObject, PUNICODE_STRING FullPath);

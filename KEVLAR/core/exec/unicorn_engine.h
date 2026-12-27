@@ -50,6 +50,28 @@ struct StubEntry {
     bool IsPassthrough;
 };
 
+struct SentinelReuseKey {
+    std::string Name;
+    PVOID HostFunc = nullptr;
+    bool IsPassthrough = false;
+
+    bool operator==(const SentinelReuseKey& Other) const noexcept {
+        return HostFunc == Other.HostFunc &&
+               IsPassthrough == Other.IsPassthrough &&
+               Name == Other.Name;
+    }
+};
+
+struct SentinelReuseKeyHash {
+    size_t operator()(const SentinelReuseKey& K) const noexcept {
+        size_t H = std::hash<std::string>{}(K.Name);
+        size_t HPtr = std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(K.HostFunc));
+        H ^= HPtr + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+        H ^= (K.IsPassthrough ? 0x1ULL : 0x0ULL) + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+        return H;
+    }
+};
+
 struct MemoryRegion {
     uint64_t UcBase;
     uint64_t Size;
@@ -64,6 +86,7 @@ extern uc_engine* PrimaryEngine;
 extern uint64_t NextSentinelAddr;
 extern uint64_t NextSysModAddr;
 extern std::unordered_map<uint64_t, StubEntry> SentinelMap;
+extern std::unordered_map<SentinelReuseKey, uint64_t, SentinelReuseKeyHash> SentinelByKey;
 extern std::vector<MemoryRegion> MappedRegions;
 
 struct SysModInfo {

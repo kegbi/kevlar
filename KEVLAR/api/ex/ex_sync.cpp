@@ -229,9 +229,14 @@ void h_ExReleaseFastMutexUnsafe(PFAST_MUTEX FastMutex) {
     ReleaseFastMutexNonRecursive(FastMutex, false);
 }
 
+static volatile LONG64* ResolvePushLockHost(volatile uint64_t* PushLock) {
+    const uint64_t Va = reinterpret_cast<uint64_t>(PushLock);
+    if (!Va || (Va & 7ULL) != 0ULL) return nullptr;
+    return static_cast<volatile LONG64*>(UnicornMem::ResolveGuestToHost(Va));
+}
+
 void h_ExInitializePushLock(volatile uint64_t* PushLock) {
-    auto HostLock = PushLock ? UcPtr((uint64_t*)PushLock) : nullptr;
-    if (HostLock) *HostLock = 0;
+    if (auto HostLock = ResolvePushLockHost(PushLock)) *HostLock = 0;
 }
 
 void h_ExAcquirePushLockExclusiveEx(volatile uint64_t* PushLock, uint32_t Flags) {
@@ -254,67 +259,76 @@ void h_ExReleasePushLockSharedEx(volatile uint64_t* PushLock, uint32_t Flags) {
     h_ExfReleasePushLockShared(PushLock);
 }
 
-void h_ExfAcquirePushLockExclusive(volatile uint64_t* PushLock) {
-    if (!PushLock) return;
-    auto HostLock = (volatile LONG64*)UcPtr((uint64_t*)PushLock);
-    if (!HostLock) return;
-    for (int Spin = 0; Spin < 64 && !KevlarGlobal::StopRequested; Spin++) {
+bool ExAcquirePushLockExclusiveBlocking(volatile uint64_t* PushLock) {
+    auto HostLock = ResolvePushLockHost(PushLock);
+    if (!HostLock) return false;
+    auto* CurCtx = UnicornThread::GetCurrent();
+    auto ShouldAbort = [&]() -> bool {
+        return KevlarGlobal::StopRequested.load(std::memory_order_acquire) ||
+               (CurCtx && CurCtx->Terminated.load(std::memory_order_acquire));
+    };
+    for (int Spin = 0; Spin < 64 && !ShouldAbort(); Spin++) {
         LONG64 Cur = *HostLock;
         if ((Cur & 1LL) == 0) {
             if (_InterlockedCompareExchange64(HostLock, 1LL, Cur) == Cur)
-                return;
+                return true;
         }
         _mm_pause();
     }
-    auto* CurCtx = UnicornThread::GetCurrent();
-    auto ShouldAbort = [&]() -> bool {
-        return KevlarGlobal::StopRequested || (CurCtx && CurCtx->Terminated.load(std::memory_order_acquire));
-    };
     std::unique_lock<std::mutex> Lk(g_PushLockWaitMutex);
     while (!ShouldAbort()) {
         LONG64 Cur = *HostLock;
         if ((Cur & 1LL) == 0) {
             if (_InterlockedCompareExchange64(HostLock, 1LL, Cur) == Cur)
-                return;
+                return true;
             continue;
         }
         g_PushLockWaitCv.wait_for(Lk, std::chrono::milliseconds(5));
     }
+    return false;
+}
+
+void h_ExfAcquirePushLockExclusive(volatile uint64_t* PushLock) {
+    (void)ExAcquirePushLockExclusiveBlocking(PushLock);
+}
+
+bool ExAcquirePushLockSharedBlocking(volatile uint64_t* PushLock) {
+    auto HostLock = ResolvePushLockHost(PushLock);
+    if (!HostLock) return false;
+    auto* CurCtx = UnicornThread::GetCurrent();
+    auto ShouldAbort = [&]() -> bool {
+        return KevlarGlobal::StopRequested.load(std::memory_order_acquire) ||
+               (CurCtx && CurCtx->Terminated.load(std::memory_order_acquire));
+    };
+    for (int Spin = 0; Spin < 64 && !ShouldAbort(); Spin++) {
+        LONG64 Cur = *HostLock;
+        if ((Cur & 3LL) == 0 || ((Cur & 2LL) == 0 && (Cur & ~0xFULL) != 0)) {
+            LONG64 Next = ((Cur & ~0xFULL) + 0x10LL) | 1LL;
+            if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur)
+                return true;
+        }
+        _mm_pause();
+    }
+    std::unique_lock<std::mutex> Lk(g_PushLockWaitMutex);
+    while (!ShouldAbort()) {
+        LONG64 Cur = *HostLock;
+        if ((Cur & 3LL) == 0 || ((Cur & 2LL) == 0 && (Cur & ~0xFULL) != 0)) {
+            LONG64 Next = ((Cur & ~0xFULL) + 0x10LL) | 1LL;
+            if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur)
+                return true;
+            continue;
+        }
+        g_PushLockWaitCv.wait_for(Lk, std::chrono::milliseconds(5));
+    }
+    return false;
 }
 
 void h_ExfAcquirePushLockShared(volatile uint64_t* PushLock) {
-    if (!PushLock) return;
-    auto HostLock = (volatile LONG64*)UcPtr((uint64_t*)PushLock);
-    if (!HostLock) return;
-    for (int Spin = 0; Spin < 64 && !KevlarGlobal::StopRequested; Spin++) {
-        LONG64 Cur = *HostLock;
-        if ((Cur & 3LL) == 0 || ((Cur & 2LL) == 0 && (Cur & ~0xFULL) != 0)) {
-            LONG64 Next = ((Cur & ~0xFULL) + 0x10LL) | 1LL;
-            if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur)
-                return;
-        }
-        _mm_pause();
-    }
-    auto* CurCtx = UnicornThread::GetCurrent();
-    auto ShouldAbort = [&]() -> bool {
-        return KevlarGlobal::StopRequested || (CurCtx && CurCtx->Terminated.load(std::memory_order_acquire));
-    };
-    std::unique_lock<std::mutex> Lk(g_PushLockWaitMutex);
-    while (!ShouldAbort()) {
-        LONG64 Cur = *HostLock;
-        if ((Cur & 3LL) == 0 || ((Cur & 2LL) == 0 && (Cur & ~0xFULL) != 0)) {
-            LONG64 Next = ((Cur & ~0xFULL) + 0x10LL) | 1LL;
-            if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur)
-                return;
-            continue;
-        }
-        g_PushLockWaitCv.wait_for(Lk, std::chrono::milliseconds(5));
-    }
+    (void)ExAcquirePushLockSharedBlocking(PushLock);
 }
 
 void h_ExfReleasePushLockExclusive(volatile uint64_t* PushLock) {
-    if (!PushLock) return;
-    auto HostLock = (volatile LONG64*)UcPtr((uint64_t*)PushLock);
+    auto HostLock = ResolvePushLockHost(PushLock);
     if (!HostLock) return;
     {
         std::lock_guard<std::mutex> Lk(g_PushLockWaitMutex);
@@ -324,15 +338,16 @@ void h_ExfReleasePushLockExclusive(volatile uint64_t* PushLock) {
 }
 
 void h_ExfReleasePushLockShared(volatile uint64_t* PushLock) {
-    if (!PushLock) return;
-    auto HostLock = (volatile LONG64*)UcPtr((uint64_t*)PushLock);
+    auto HostLock = ResolvePushLockHost(PushLock);
     if (!HostLock) return;
     {
         std::lock_guard<std::mutex> Lk(g_PushLockWaitMutex);
         while (!KevlarGlobal::StopRequested) {
             LONG64 Cur = *HostLock;
-            LONG64 ShareCount = (Cur >> 4);
-            LONG64 Next = (ShareCount > 1) ? (((ShareCount - 1) << 4) | 1LL) : 0LL;
+            uint64_t ShareCount = static_cast<uint64_t>(Cur) >> 4;
+            LONG64 Next = (ShareCount > 1u)
+                ? (static_cast<LONG64>((ShareCount - 1u) << 4) | 1LL)
+                : 0LL;
             if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur)
                 break;
         }
@@ -341,11 +356,10 @@ void h_ExfReleasePushLockShared(volatile uint64_t* PushLock) {
 }
 
 void h_ExfReleasePushLock(volatile uint64_t* PushLock) {
-    if (!PushLock) return;
-    auto HostLock = (volatile LONG64*)UcPtr((uint64_t*)PushLock);
+    auto HostLock = ResolvePushLockHost(PushLock);
     if (!HostLock) return;
     LONG64 Cur = *HostLock;
-    if ((Cur >> 4) >= 1) {
+    if ((static_cast<uint64_t>(Cur) >> 4) >= 1u) {
         h_ExfReleasePushLockShared(PushLock);
     } else {
         h_ExfReleasePushLockExclusive(PushLock);
@@ -753,75 +767,16 @@ void  h_ExReleaseSpinLockExclusive(EX_SPIN_LOCK* SpinLock, uint32_t OldIrql)
     }
 }
 
-static BOOLEAN ExfAcquireRundownProtectionImpl(volatile LONG64* Count) {
-    LONG64 cur = *Count;
-    if (cur & 1)
-        return FALSE;
-
-    while (true) {
-        LONG64 prev = _InterlockedCompareExchange64(Count, cur + 2, cur);
-        if (prev == cur)
-            return TRUE;
-        cur = prev;
-        if (cur & 1)
-            return FALSE;
+void ExSyncResetAll() {
+    {
+        std::lock_guard<std::mutex> Lk(g_EresMutex);
+        g_EresTable.clear();
     }
-}
-
-static BOOLEAN ExAcquireRundownProtectionImpl(volatile LONG64* Count) {
-    _mm_prefetch((const char*)Count, _MM_HINT_T0);
-
-    LONG64 expected = *Count & ~1LL;
-    if (_InterlockedCompareExchange64(Count, expected + 2, expected) == expected)
-        return TRUE;
-
-    return ExfAcquireRundownProtectionImpl(Count);
-}
-
-static void ExReleaseRundownProtectionImpl(volatile LONG64* Count) {
-    LONG64 cur = *Count;
-    while (true) {
-        LONG64 prev = _InterlockedCompareExchange64(Count, cur - 2, cur);
-        if (prev == cur)
-            break;
-        cur = prev;
+    g_EresCv.notify_all();
+    {
+        std::lock_guard<std::mutex> Lk(g_FastMutexLock);
+        g_FastMutexTable.clear();
     }
-}
-
-void h_ExInitializeRundownProtection(_EX_RUNDOWN_REF* RunRef) {
-    auto HostRef = UcPtr(RunRef);
-    if (HostRef)
-        _InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&HostRef->Count), 0);
-}
-
-BOOLEAN h_ExAcquireRundownProtection(_EX_RUNDOWN_REF* RunRef) {
-    auto HostRef = UcPtr(RunRef);
-    if (!HostRef)
-        return FALSE;
-    return ExAcquireRundownProtectionImpl(reinterpret_cast<volatile LONG64*>(&HostRef->Count));
-}
-
-void h_ExReleaseRundownProtection(_EX_RUNDOWN_REF* RunRef) {
-    auto HostRef = UcPtr(RunRef);
-    if (!HostRef)
-        return;
-    ExReleaseRundownProtectionImpl(reinterpret_cast<volatile LONG64*>(&HostRef->Count));
-}
-
-void h_ExWaitForRundownProtectionRelease(_EX_RUNDOWN_REF* RunRef) {
-    auto HostRef = UcPtr(RunRef);
-    if (!HostRef)
-        return;
-
-    auto Count = reinterpret_cast<volatile LONG64*>(&HostRef->Count);
-    LONG64 cur = *Count;
-    while (!(cur & 1)) {
-        LONG64 prev = _InterlockedCompareExchange64(Count, cur | 1, cur);
-        if (prev == cur)
-            break;
-        cur = prev;
-    }
-
-    while (!KevlarGlobal::StopRequested && (*Count & ~1LL) != 0)
-        _mm_pause();
+    g_FastMutexCv.notify_all();
+    g_PushLockWaitCv.notify_all();
 }

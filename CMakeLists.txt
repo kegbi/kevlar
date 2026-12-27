@@ -117,16 +117,25 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ex/ex_pool.cpp
     KEVLAR/api/ex/ex_sync.cpp
     KEVLAR/api/ex/ex_pushlock.cpp
+    KEVLAR/api/ex/ex_rundown_queue.cpp
+    KEVLAR/api/ex/ex_runonce_lists.cpp
     KEVLAR/api/ex/ex_misc.cpp
     KEVLAR/api/ex/ex_timer.cpp
     KEVLAR/api/ex/ex_wnf_feature.cpp
     KEVLAR/api/etw/etw_trace.cpp
+    KEVLAR/api/etw/pcw_counters.cpp
+    KEVLAR/api/etw/pcw_counters.h
     KEVLAR/api/etw/wpp_wmi.cpp
     KEVLAR/api/mm/mm_pool.cpp
     KEVLAR/api/mm/mm_mdl.cpp
     KEVLAR/api/mm/mm_virtual.cpp
     KEVLAR/api/mm/mm_pagable_verifier.cpp
     KEVLAR/api/io/io_device.cpp
+    KEVLAR/api/io/io_dma_pofx.cpp
+    KEVLAR/api/io/io_dma_pofx.h
+    KEVLAR/api/io/io_driver_ext.cpp
+    KEVLAR/api/io/io_driver_ext.h
+    KEVLAR/api/io/io_driver_info.cpp
     KEVLAR/api/io/io_pnp_ifc.cpp
     KEVLAR/api/io/io_controller.cpp
     KEVLAR/api/io/io_irp_builders.cpp
@@ -136,11 +145,15 @@ set(KEVLAR_SOURCES
     KEVLAR/api/io/flt_filter.cpp
     KEVLAR/api/io/flt_comm_and_context.cpp
     KEVLAR/api/io/flt_ecp_and_info.cpp
+    KEVLAR/api/io/flt_pushlock_name.cpp
+    KEVLAR/api/io/flt_pushlock_name.h
     KEVLAR/api/nt/nt_query.cpp
     KEVLAR/api/nt/nt_query_firmware.cpp
     KEVLAR/api/nt/nt_query_process.cpp
     KEVLAR/api/nt/nt_file.cpp
     KEVLAR/api/nt/nt_registry.cpp
+    KEVLAR/api/nt/nt_reg_notify.cpp
+    KEVLAR/api/nt/nt_reg_notify.h
     KEVLAR/api/nt/nt_memory.cpp
     KEVLAR/api/nt/nt_memory_phys.cpp
     KEVLAR/api/nt/nt_section.cpp
@@ -148,6 +161,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ps/ps_notify.cpp
     KEVLAR/api/ps/ps_silo_prefix.cpp
     KEVLAR/api/ps/se_token.cpp
+    KEVLAR/api/ps/se_sddl.cpp
+    KEVLAR/api/ps/se_security_ops.cpp
     KEVLAR/api/cng/cng_bcrypt.cpp
     KEVLAR/api/tbs/tbs_tpm.cpp
     KEVLAR/api/tbs/tbs_tpm_commands.cpp
@@ -161,6 +176,10 @@ set(KEVLAR_SOURCES
     KEVLAR/api/rtl/rtl_compress.cpp
     KEVLAR/api/rtl/rtl_registry.cpp
     KEVLAR/api/rtl/rtl_bitmap_avl.cpp
+    KEVLAR/api/rtl/rtl_rbtree_hash.cpp
+    KEVLAR/api/rtl/rtl_rbtree_hash.h
+    KEVLAR/api/rtl/rtl_ver_crt.cpp
+    KEVLAR/api/rtl/rtl_ver_crt.h
     KEVLAR/api/rtl/crt_string.cpp
     KEVLAR/api/wdf/wdf_loader.cpp
     KEVLAR/api/wdf/wdf_core.cpp
@@ -168,6 +187,10 @@ set(KEVLAR_SOURCES
     KEVLAR/api/wdf/wdf_core_util.cpp
     KEVLAR/api/wdf/wdf_io_sync.cpp
     KEVLAR/api/net/net_ndis.cpp
+    KEVLAR/api/net/net_ndis_ext.cpp
+    KEVLAR/api/net/net_ndis_ext.h
+    KEVLAR/api/net/net_nmr.cpp
+    KEVLAR/api/net/net_nmr.h
     KEVLAR/api/net/net_wfp_wsk.cpp
     KEVLAR/host/main/kevlar.cpp
     KEVLAR/host/main/kevlar_cli.cpp

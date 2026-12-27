@@ -80,14 +80,56 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         WriteSidAtOffset(HostBuf + 16, 16, 0x4000); // S-1-16-16384 (System Mandatory Level)
         *HostTokenInfo = (PVOID)BufUc;
         return 0;
-    } else if (Cls == 17) { // TokenOrigin (legacy probe)
-        uint64_t IntBuf = UnicornMem::AllocatePool(Uc, 16);
-        auto HostInt = (DWORD*)UnicornMem::UcToHost(IntBuf);
-        if (!IntBuf || !HostInt)
+    } else if (Cls == 6) { // TokenDefaultDacl (PACL = nullptr, 8B)
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 8);
+        auto* HostBuf = (uint8_t*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
             return (NTSTATUS)0xC000009A;
-        memset(HostInt, 0, 16);
-        *HostInt = 0x4000;
-        *HostTokenInfo = (PVOID)IntBuf;
+        memset(HostBuf, 0, 8);
+        *HostTokenInfo = (PVOID)BufUc;
+        return 0;
+    } else if (Cls == 7) { // TokenSource ("SYSTEM\0\0" + LUID{0x3E7,0}, 16B)
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 16);
+        auto* HostBuf = (uint8_t*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
+            return (NTSTATUS)0xC000009A;
+        memset(HostBuf, 0, 16);
+        memcpy(HostBuf, "SYSTEM", 6);
+        LUID SrcId = { 0x3E7u, 0 };
+        memcpy(HostBuf + 8, &SrcId, sizeof(SrcId));
+        *HostTokenInfo = (PVOID)BufUc;
+        return 0;
+    } else if (Cls == 11) { // TokenRestrictedSids (GroupCount=0, 16B)
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 16);
+        auto* HostBuf = (uint8_t*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
+            return (NTSTATUS)0xC000009A;
+        memset(HostBuf, 0, 16);
+        *HostTokenInfo = (PVOID)BufUc;
+        return 0;
+    } else if (Cls == 17) { // TokenOrigin (8-byte LUID{0x3E7, 0})
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 8);
+        auto* HostBuf = (LUID*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
+            return (NTSTATUS)0xC000009A;
+        *HostBuf = { 0x3E7u, 0 };
+        *HostTokenInfo = (PVOID)BufUc;
+        return 0;
+    } else if (Cls == 18) { // TokenElevationType (TokenElevationTypeFull = 2)
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 4);
+        auto* HostBuf = (ULONG*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
+            return (NTSTATUS)0xC000009A;
+        *HostBuf = 2u;
+        *HostTokenInfo = (PVOID)BufUc;
+        return 0;
+    } else if (Cls == 27) { // TokenMandatoryPolicy (NO_WRITE_UP = 1, 4B)
+        uint64_t BufUc = UnicornMem::AllocatePool(Uc, 4);
+        auto* HostBuf = (ULONG*)UnicornMem::UcToHost(BufUc);
+        if (!BufUc || !HostBuf)
+            return (NTSTATUS)0xC000009A;
+        *HostBuf = 1u;
+        *HostTokenInfo = (PVOID)BufUc;
         return 0;
     } else if (Cls == 4 || Cls == 5) { // TokenOwner / TokenPrimaryGroup
         uint64_t BufUc = UnicornMem::AllocatePool(Uc, 48);
@@ -126,7 +168,7 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         HostBuf->PrivilegeCount = 5;
         *HostTokenInfo = (PVOID)BufUc;
         return 0;
-    } else if (Cls == 12 || Cls == 15 || Cls == 18 || Cls == 21 || Cls == 22 || Cls == 23 || Cls == 24 || Cls == 26 || Cls == 29) {
+    } else if (Cls == 12 || Cls == 15 || Cls == 21 || Cls == 22 || Cls == 23 || Cls == 24 || Cls == 26 || Cls == 29) {
         uint64_t BufUc = UnicornMem::AllocatePool(Uc, 16);
         auto* HostBuf = (ULONG*)UnicornMem::UcToHost(BufUc);
         if (!BufUc || !HostBuf)
@@ -412,12 +454,24 @@ BOOLEAN h_SePrivilegeCheck(PPRIVILEGE_SET RequiredPrivileges, PVOID SubjectSecur
     return TRUE;
 }
 
-static bool IsLocalSystemSid(const uint8_t* SidBytes, ULONG AvailLen) {
-    if (!SidBytes || AvailLen < 12) return false;
-    return SidBytes[0] == 1 && SidBytes[1] == 1 &&
-           SidBytes[2] == 0 && SidBytes[3] == 0 && SidBytes[4] == 0 &&
-           SidBytes[5] == 0 && SidBytes[6] == 0 && SidBytes[7] == 5 &&
-           *(const uint32_t*)(SidBytes + 8) == 18u; // S-1-5-18 (LocalSystem)
+static bool IsSystemTokenSubjectSid(const uint8_t* SidBytes, ULONG AvailLen) {
+    if (!SidBytes || AvailLen < 12 || SidBytes[0] != 1) return false;
+    if (SidBytes[2] != 0 || SidBytes[3] != 0 || SidBytes[4] != 0 || SidBytes[5] != 0 || SidBytes[6] != 0)
+        return false;
+    const uint8_t Auth = SidBytes[7];
+    const uint8_t SubCnt = SidBytes[1];
+    const uint32_t Sub0 = *(const uint32_t*)(SidBytes + 8);
+    if (SubCnt == 1 && Auth == 5) {
+        return Sub0 == 18u || Sub0 == 11u || Sub0 == 4u; // SY, AU, IU
+    }
+    if (SubCnt == 1 && Auth == 1) {
+        return Sub0 == 0u; // WD (S-1-1-0)
+    }
+    if (SubCnt == 2 && Auth == 5 && AvailLen >= 16) {
+        const uint32_t Sub1 = *(const uint32_t*)(SidBytes + 12);
+        return Sub0 == 32u && Sub1 == 544u; // BA (S-1-5-32-544)
+    }
+    return false;
 }
 
 static ACCESS_MASK MapGenericAccessMask(ACCESS_MASK Access, const GENERIC_MAPPING* Map) {
@@ -433,7 +487,10 @@ static ACCESS_MASK MapGenericAccessMask(ACCESS_MASK Access, const GENERIC_MAPPIN
 BOOLEAN h_SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, PVOID SubjectSecurityContext, BOOLEAN SubjectContextLocked,
     ACCESS_MASK DesiredAccess, ACCESS_MASK PreviouslyGrantedAccess, PPRIVILEGE_SET* Privileges,
     PGENERIC_MAPPING GenericMapping, char AccessMode, PACCESS_MASK GrantedAccess, PNTSTATUS AccessStatus) {
-    (void)SubjectSecurityContext; (void)SubjectContextLocked; (void)Privileges; (void)AccessMode;
+    (void)SubjectSecurityContext; (void)SubjectContextLocked; (void)AccessMode;
+    if (Privileges) {
+        if (auto* HostPrivs = UcPtr(Privileges)) *HostPrivs = nullptr;
+    }
     auto* HostGranted = GrantedAccess ? UcPtr(GrantedAccess) : nullptr;
     auto* HostSt = AccessStatus ? UcPtr(AccessStatus) : nullptr;
     auto Deny = [&](NTSTATUS St) -> BOOLEAN {
@@ -451,7 +508,7 @@ BOOLEAN h_SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, PVOID SubjectSe
         return Deny((NTSTATUS)0xC0000022L); // STATUS_ACCESS_DENIED
 
     uint64_t SdVa = (uint64_t)SecurityDescriptor;
-    const auto* HostSd = (const uint8_t*)UnicornMem::UcToHost(SdVa);
+    const auto* HostSd = (const uint8_t*)UnicornMem::ResolveGuestToHost(SdVa);
     if (!HostSd)
         return Deny((NTSTATUS)0xC0000022L);
     uint64_t MaxSdAvail = QueryMappedMaxBytesFromVa(SdVa);
@@ -480,7 +537,7 @@ BOOLEAN h_SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, PVOID SubjectSe
             const auto* Abs = (const SECURITY_DESCRIPTOR*)HostSd;
             if (Abs->Dacl) {
                 uint64_t DaclVa = (uint64_t)Abs->Dacl;
-                DaclPtr = (const uint8_t*)UnicornMem::UcToHost(DaclVa);
+                DaclPtr = (const uint8_t*)UnicornMem::ResolveGuestToHost(DaclVa);
                 if (!DaclPtr) return Deny((NTSTATUS)0xC0000022L);
                 DaclAvail = (ULONG)QueryMappedMaxBytesFromVa(DaclVa);
             }
@@ -511,12 +568,16 @@ BOOLEAN h_SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, PVOID SubjectSe
     for (WORD I = 0; I < AclHdr->AceCount && Off + 4 <= DaclSize; ++I) {
         const auto* AceHdr = (const ACE_HEADER*)(DaclPtr + Off);
         if (AceHdr->AceSize < 8 || Off + AceHdr->AceSize > DaclSize) break;
+        if ((AceHdr->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            Off += AceHdr->AceSize;
+            continue;
+        }
         if ((AceHdr->AceType == ACCESS_ALLOWED_ACE_TYPE || AceHdr->AceType == ACCESS_DENIED_ACE_TYPE) &&
             AceHdr->AceSize >= 12) {
             ACCESS_MASK AceMask = MapGenericAccessMask(*(const ACCESS_MASK*)(DaclPtr + Off + 4), HostMap);
             const uint8_t* SidPtr = DaclPtr + Off + 8;
             ULONG SidAvail = AceHdr->AceSize - 8;
-            if (IsLocalSystemSid(SidPtr, SidAvail)) {
+            if (IsSystemTokenSubjectSid(SidPtr, SidAvail)) {
                 if (AceHdr->AceType == ACCESS_DENIED_ACE_TYPE) {
                     if (WantsMaxAllowed) {
                         Denied |= (AceMask & ~Granted);

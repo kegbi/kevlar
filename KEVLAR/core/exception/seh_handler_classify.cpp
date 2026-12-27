@@ -3,11 +3,45 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include <PEMapper/pefile.h>
+#include <Zydis/Zydis.h>
+#include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <windows.h>
 
 namespace {
+
+const ZydisDecoder* GetX64Decoder() {
+    static std::once_flag Once;
+    static ZydisDecoder Decoder{};
+    std::call_once(Once, []() {
+        ZydisDecoderInit(&Decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    });
+    return &Decoder;
+}
+
+int ZydisRegToGprIndex(ZydisRegister Reg) {
+    switch (Reg) {
+    case ZYDIS_REGISTER_RAX: return 0;
+    case ZYDIS_REGISTER_RCX: return 1;
+    case ZYDIS_REGISTER_RDX: return 2;
+    case ZYDIS_REGISTER_RBX: return 3;
+    case ZYDIS_REGISTER_RSP: return 4;
+    case ZYDIS_REGISTER_RBP: return 5;
+    case ZYDIS_REGISTER_RSI: return 6;
+    case ZYDIS_REGISTER_RDI: return 7;
+    case ZYDIS_REGISTER_R8:  return 8;
+    case ZYDIS_REGISTER_R9:  return 9;
+    case ZYDIS_REGISTER_R10: return 10;
+    case ZYDIS_REGISTER_R11: return 11;
+    case ZYDIS_REGISTER_R12: return 12;
+    case ZYDIS_REGISTER_R13: return 13;
+    case ZYDIS_REGISTER_R14: return 14;
+    case ZYDIS_REGISTER_R15: return 15;
+    default: return -1;
+    }
+}
 
 std::string ResolveTargetName(uint64_t TargetAddr) {
     if (!TargetAddr) {
@@ -63,6 +97,163 @@ SehDetail::LanguageHandlerKind ClassifyByName(const std::string& RawName) {
     return SehDetail::LanguageHandlerKind::Unknown;
 }
 
+bool ReadQwordPreferHost(
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize,
+    uint64_t AddrUc, uint64_t& OutVal)
+{
+    if (HostBase && AddrUc >= UcBase) {
+        const uint64_t Off = AddrUc - UcBase;
+        if (Off <= ModSize && ModSize - Off >= sizeof(uint64_t)) {
+            memcpy(&OutVal, HostBase + Off, sizeof(uint64_t));
+            return true;
+        }
+    }
+    return Uc && UnicornMem::ReadGuestBytes(Uc, AddrUc, &OutVal, sizeof(uint64_t));
+}
+
+size_t ReadCodeBytesAt(
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize,
+    uint64_t AddrUc, uint8_t OutBuf[15])
+{
+    if (HostBase && AddrUc >= UcBase && AddrUc < UcBase + ModSize) {
+        const uint64_t Off = AddrUc - UcBase;
+        const size_t Avail = (size_t)std::min<uint64_t>(15ULL, ModSize - Off);
+        memcpy(OutBuf, HostBase + Off, Avail);
+        return Avail;
+    }
+    uint64_t ModUc = 0, ModSz = 0;
+    uint8_t* ModHost = nullptr;
+    if (SehDetail::FindModuleForAddress(AddrUc, ModUc, ModSz, &ModHost) && ModHost) {
+        const uint64_t Off = AddrUc - ModUc;
+        if (Off < ModSz) {
+            const size_t Avail = (size_t)std::min<uint64_t>(15ULL, ModSz - Off);
+            memcpy(OutBuf, ModHost + Off, Avail);
+            return Avail;
+        }
+    }
+    if (Uc) {
+        for (size_t TryLen : { (size_t)15, (size_t)6, (size_t)5, (size_t)2 }) {
+            if (UnicornMem::ReadGuestBytes(Uc, AddrUc, OutBuf, TryLen)) {
+                return TryLen;
+            }
+        }
+    }
+    return 0;
+}
+
+SehDetail::LanguageHandlerKind ResolveTargetWithJmpThunks(
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint64_t TargetUc)
+{
+    uint64_t CurUc = TargetUc;
+    for (int Hop = 0; Hop <= 2 && CurUc != 0; ++Hop) {
+        auto Kind = ClassifyByName(ResolveTargetName(CurUc));
+        if (Kind != SehDetail::LanguageHandlerKind::Unknown) {
+            return Kind;
+        }
+        if (Hop == 2) {
+            break;
+        }
+        uint8_t Bytes[15] = {};
+        const size_t Avail = ReadCodeBytesAt(Uc, HostBase, UcBase, ModSize, CurUc, Bytes);
+        if (Avail == 0) {
+            break;
+        }
+        ZydisDecodedInstruction Insn{};
+        ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(GetX64Decoder(), Bytes, Avail, &Insn, Ops)) ||
+            Insn.mnemonic != ZYDIS_MNEMONIC_JMP || Insn.operand_count_visible < 1) {
+            break;
+        }
+        uint64_t NextUc = 0;
+        if (Ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+            (Bytes[0] == 0xE9 || Bytes[0] == 0xEB)) {
+            ZyanU64 Abs = 0;
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&Insn, &Ops[0], CurUc, &Abs))) {
+                break;
+            }
+            NextUc = Abs;
+        } else if (Bytes[0] == 0xFF && Bytes[1] == 0x25 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            Ops[0].mem.base == ZYDIS_REGISTER_RIP &&
+            Ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+            Ops[0].size == 64) {
+            ZyanU64 SlotUc = 0;
+            if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&Insn, &Ops[0], CurUc, &SlotUc))) {
+                break;
+            }
+            if (!ReadQwordPreferHost(Uc, HostBase, UcBase, ModSize, SlotUc, NextUc)) {
+                break;
+            }
+        } else {
+            break;
+        }
+        if (NextUc == 0 || NextUc == CurUc) {
+            break;
+        }
+        CurUc = NextUc;
+    }
+    return SehDetail::LanguageHandlerKind::Unknown;
+}
+
+bool ScanHandlerBodyForCSpecificHandler(
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t ScanStartRva)
+{
+    if (!HostBase || ScanStartRva == 0 || ScanStartRva >= ModSize) {
+        return false;
+    }
+    const RUNTIME_FUNCTION_ENTRY* HandlerRt =
+        SehDispatch::FindRuntimeFunction(const_cast<uint8_t*>(HostBase), ModSize, ScanStartRva);
+    const uint64_t CapEnd = std::min<uint64_t>(ModSize, (uint64_t)ScanStartRva + 256ULL);
+    uint64_t ScanEndRva = CapEnd;
+    if (HandlerRt && HandlerRt->EndAddress > ScanStartRva && HandlerRt->EndAddress <= ModSize) {
+        ScanEndRva = std::min<uint64_t>(HandlerRt->EndAddress, CapEnd);
+    }
+
+    uint64_t Rva = ScanStartRva;
+    const ZydisDecoder* Dec = GetX64Decoder();
+    for (int Insns = 0; Insns < 64 && Rva < ScanEndRva; ++Insns) {
+        ZydisDecodedInstruction Insn{};
+        ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        const ZyanUSize Avail = (ZyanUSize)(ModSize - Rva);
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(Dec, HostBase + Rva, Avail, &Insn, Ops)) ||
+            Insn.length == 0) {
+            break;
+        }
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_INT3 || Insn.mnemonic == ZYDIS_MNEMONIC_UD2) {
+            break;
+        }
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_RET && !HandlerRt) {
+            break;
+        }
+        if ((Insn.mnemonic == ZYDIS_MNEMONIC_CALL || Insn.mnemonic == ZYDIS_MNEMONIC_JMP) &&
+            Insn.operand_count_visible >= 1) {
+            uint64_t TargetUc = 0;
+            const uint64_t InsnUc = UcBase + Rva;
+            if (Ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                ZyanU64 Abs = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&Insn, &Ops[0], InsnUc, &Abs))) {
+                    TargetUc = Abs;
+                }
+            } else if (Ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                Ops[0].mem.base == ZYDIS_REGISTER_RIP &&
+                Ops[0].mem.index == ZYDIS_REGISTER_NONE &&
+                Ops[0].size == 64) {
+                ZyanU64 SlotUc = 0;
+                if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&Insn, &Ops[0], InsnUc, &SlotUc))) {
+                    ReadQwordPreferHost(Uc, HostBase, UcBase, ModSize, SlotUc, TargetUc);
+                }
+            }
+            if (TargetUc != 0 &&
+                ResolveTargetWithJmpThunks(Uc, HostBase, UcBase, ModSize, TargetUc) ==
+                    SehDetail::LanguageHandlerKind::CSpecificHandler) {
+                return true;
+            }
+        }
+        Rva += Insn.length;
+    }
+    return false;
+}
+
 bool EmulateEpilogAt(
     uc_engine* Uc,
     const uint8_t* HostBase,
@@ -73,106 +264,26 @@ bool EmulateEpilogAt(
     uint64_t* OutReturnAddr,
     uint64_t* OutCallerRsp)
 {
+    if (!Uc || !HostBase || CurRva >= ModSize) {
+        return false;
+    }
     uint64_t Rsp = InOutRsp;
     uint64_t Gprs[16];
     memcpy(Gprs, InOutGprs, sizeof(Gprs));
 
-    uint32_t Rva = CurRva;
-    for (int Step = 0; Step < 32 && Rva < ModSize; ++Step) {
-        const uint8_t* P = HostBase + Rva;
-        const uint64_t Avail = ModSize - Rva;
-
-        // ret / rep ret
-        if (P[0] == 0xC3 || (Avail >= 2 && P[0] == 0xF3 && P[1] == 0xC3)) {
-            uint64_t RetAddr = 0;
-            if (uc_mem_read(Uc, Rsp, &RetAddr, 8) != UC_ERR_OK) {
-                return false;
-            }
-            InOutRsp = Rsp + 8;
-            Gprs[4] = InOutRsp;
-            memcpy(InOutGprs, Gprs, sizeof(Gprs));
-            if (OutReturnAddr) *OutReturnAddr = RetAddr;
-            if (OutCallerRsp) *OutCallerRsp = Rsp + 8;
-            return true;
-        }
-
-        // add rsp, imm8 (48 83 C4 ib)
-        if (Avail >= 4 && P[0] == 0x48 && P[1] == 0x83 && P[2] == 0xC4) {
-            Rsp += (int64_t)(int8_t)P[3];
-            Gprs[4] = Rsp;
-            Rva += 4;
-            continue;
-        }
-
-        // add rsp, imm32 (48 81 C4 id)
-        if (Avail >= 7 && P[0] == 0x48 && P[1] == 0x81 && P[2] == 0xC4) {
-            int32_t Imm = 0;
-            memcpy(&Imm, P + 3, 4);
-            Rsp += (int64_t)Imm;
-            Gprs[4] = Rsp;
-            Rva += 7;
-            continue;
-        }
-
-        // lea rsp, [reg + disp8] (48/49 8D ModRM disp8)
-        if (Avail >= 4 && (P[0] == 0x48 || P[0] == 0x49) && P[1] == 0x8D) {
-            const uint8_t Mod = (P[2] >> 6) & 3u;
-            const uint8_t Reg = (P[2] >> 3) & 7u;
-            const uint8_t Rm  = P[2] & 7u;
-            const uint8_t BaseIdx = (uint8_t)(((P[0] & 1u) << 3) | Rm);
-            if (Reg == 4u && Rm != 4u) {
-                if (Mod == 1u && Avail >= 4) {
-                    Rsp = Gprs[BaseIdx] + (int64_t)(int8_t)P[3];
-                    Gprs[4] = Rsp;
-                    Rva += 4;
-                    continue;
-                }
-                if (Mod == 2u && Avail >= 7) {
-                    int32_t Disp = 0;
-                    memcpy(&Disp, P + 3, 4);
-                    Rsp = Gprs[BaseIdx] + (int64_t)Disp;
-                    Gprs[4] = Rsp;
-                    Rva += 7;
-                    continue;
-                }
-                if (Mod == 0u && Rm != 5u && Avail >= 3) {
-                    Rsp = Gprs[BaseIdx];
-                    Gprs[4] = Rsp;
-                    Rva += 3;
-                    continue;
-                }
-            }
+    const ZydisDecoder* Dec = GetX64Decoder();
+    uint64_t Rva = CurRva;
+    for (int Step = 0; Step < 64 && Rva < ModSize; ++Step) {
+        ZydisDecodedInstruction Insn{};
+        ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        const ZyanUSize Avail = (ZyanUSize)(ModSize - Rva);
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(Dec, HostBase + Rva, Avail, &Insn, Ops)) ||
+            Insn.length == 0) {
             return false;
         }
 
-        // pop r64 (58..5F or 41 58..5F)
-        if (P[0] >= 0x58 && P[0] <= 0x5F) {
-            const uint8_t RegIdx = (uint8_t)(P[0] - 0x58);
-            uint64_t Val = 0;
-            if (uc_mem_read(Uc, Rsp, &Val, 8) != UC_ERR_OK) {
-                return false;
-            }
-            Gprs[RegIdx] = Val;
-            Rsp += 8;
-            Gprs[4] = Rsp;
-            Rva += 1;
-            continue;
-        }
-        if (Avail >= 2 && P[0] == 0x41 && P[1] >= 0x58 && P[1] <= 0x5F) {
-            const uint8_t RegIdx = (uint8_t)(8u + (P[1] - 0x58));
-            uint64_t Val = 0;
-            if (uc_mem_read(Uc, Rsp, &Val, 8) != UC_ERR_OK) {
-                return false;
-            }
-            Gprs[RegIdx] = Val;
-            Rsp += 8;
-            Gprs[4] = Rsp;
-            Rva += 2;
-            continue;
-        }
-
-        // jmp rel8 / rel32 (tail-call epilog)
-        if (P[0] == 0xEB || P[0] == 0xE9) {
+        // ret (incl. rep ret) and all jmp forms (tail-call epilog)
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_RET || Insn.mnemonic == ZYDIS_MNEMONIC_JMP) {
             uint64_t RetAddr = 0;
             if (uc_mem_read(Uc, Rsp, &RetAddr, 8) != UC_ERR_OK) {
                 return false;
@@ -185,7 +296,132 @@ bool EmulateEpilogAt(
             return true;
         }
 
-        break;
+        // nop (all lengths)
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_NOP) {
+            Rva += Insn.length;
+            continue;
+        }
+
+        // Memory-source XMM loads treated as GPR/RSP no-ops
+        if ((Insn.mnemonic == ZYDIS_MNEMONIC_MOVAPS ||
+             Insn.mnemonic == ZYDIS_MNEMONIC_MOVUPS ||
+             Insn.mnemonic == ZYDIS_MNEMONIC_MOVDQA ||
+             Insn.mnemonic == ZYDIS_MNEMONIC_MOVDQU ||
+             Insn.mnemonic == ZYDIS_MNEMONIC_VMOVAPS ||
+             Insn.mnemonic == ZYDIS_MNEMONIC_VMOVDQA) &&
+            Insn.operand_count_visible >= 2 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].reg.value >= ZYDIS_REGISTER_XMM0 &&
+            Ops[0].reg.value <= ZYDIS_REGISTER_XMM15 &&
+            Ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            Rva += Insn.length;
+            continue;
+        }
+
+        // add rsp, imm
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_ADD &&
+            Insn.operand_count_visible >= 2 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].reg.value == ZYDIS_REGISTER_RSP &&
+            Ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const int64_t Delta = Ops[1].imm.is_signed ? Ops[1].imm.value.s : (int64_t)Ops[1].imm.value.u;
+            Rsp = (uint64_t)((int64_t)Rsp + Delta);
+            Gprs[4] = Rsp;
+            Rva += Insn.length;
+            continue;
+        }
+
+        // lea rsp, [base + disp] (no index, base != RIP)
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_LEA &&
+            Insn.operand_count_visible >= 2 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].reg.value == ZYDIS_REGISTER_RSP &&
+            Ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            Ops[1].mem.index == ZYDIS_REGISTER_NONE &&
+            Ops[1].mem.base != ZYDIS_REGISTER_NONE &&
+            Ops[1].mem.base != ZYDIS_REGISTER_RIP) {
+            const int BaseIdx = ZydisRegToGprIndex(Ops[1].mem.base);
+            if (BaseIdx < 0) {
+                return false;
+            }
+            const int64_t Disp = Ops[1].mem.disp.has_displacement ? Ops[1].mem.disp.value : 0;
+            Rsp = (uint64_t)((int64_t)Gprs[BaseIdx] + Disp);
+            Gprs[4] = Rsp;
+            Rva += Insn.length;
+            continue;
+        }
+
+        // mov rsp, r64
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+            Insn.operand_count_visible >= 2 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].reg.value == ZYDIS_REGISTER_RSP &&
+            Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[1].size == 64) {
+            const int SrcIdx = ZydisRegToGprIndex(Ops[1].reg.value);
+            if (SrcIdx < 0) {
+                return false;
+            }
+            Rsp = Gprs[SrcIdx];
+            Gprs[4] = Rsp;
+            Rva += Insn.length;
+            continue;
+        }
+
+        // mov r64, [base + disp] (base != RIP, index == NONE, 64-bit)
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_MOV &&
+            Insn.operand_count_visible >= 2 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].size == 64 &&
+            Ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+            Ops[1].size == 64 &&
+            Ops[1].mem.index == ZYDIS_REGISTER_NONE &&
+            Ops[1].mem.base != ZYDIS_REGISTER_NONE &&
+            Ops[1].mem.base != ZYDIS_REGISTER_RIP) {
+            const int DstIdx = ZydisRegToGprIndex(Ops[0].reg.value);
+            const int BaseIdx = ZydisRegToGprIndex(Ops[1].mem.base);
+            if (DstIdx < 0 || BaseIdx < 0) {
+                return false;
+            }
+            const int64_t Disp = Ops[1].mem.disp.has_displacement ? Ops[1].mem.disp.value : 0;
+            const uint64_t Addr = (uint64_t)((int64_t)Gprs[BaseIdx] + Disp);
+            uint64_t Val = 0;
+            if (uc_mem_read(Uc, Addr, &Val, 8) != UC_ERR_OK) {
+                return false;
+            }
+            Gprs[DstIdx] = Val;
+            if (DstIdx == 4) {
+                Rsp = Val;
+            }
+            Rva += Insn.length;
+            continue;
+        }
+
+        // pop r64 (pop rsp sets Rsp = Val without adding 8)
+        if (Insn.mnemonic == ZYDIS_MNEMONIC_POP &&
+            Insn.operand_count_visible >= 1 &&
+            Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            Ops[0].size == 64) {
+            const int RegIdx = ZydisRegToGprIndex(Ops[0].reg.value);
+            if (RegIdx < 0) {
+                return false;
+            }
+            uint64_t Val = 0;
+            if (uc_mem_read(Uc, Rsp, &Val, 8) != UC_ERR_OK) {
+                return false;
+            }
+            Gprs[RegIdx] = Val;
+            if (RegIdx == 4) {
+                Rsp = Val;
+            } else {
+                Rsp += 8;
+            }
+            Gprs[4] = Rsp;
+            Rva += Insn.length;
+            continue;
+        }
+
+        return false;
     }
 
     return false;
@@ -194,6 +430,67 @@ bool EmulateEpilogAt(
 } // namespace
 
 namespace SehDetail {
+
+bool ValidateScopeTableData(
+    const uint8_t* HostBase, uint64_t ModSize, uint32_t ScopeTableRva, bool RequireGsTrailer)
+{
+    if (!HostBase || ScopeTableRva == 0 || (uint64_t)ScopeTableRva + 4ULL > ModSize) {
+        return false;
+    }
+    uint32_t Count = 0;
+    memcpy(&Count, HostBase + ScopeTableRva, sizeof(Count));
+    if (Count < 1u || Count > kMaxSehScopeCount) {
+        return false;
+    }
+    const uint64_t TableHeaderEnd = (uint64_t)ScopeTableRva + 4ULL;
+    if ((uint64_t)Count > (ModSize - TableHeaderEnd) / sizeof(SCOPE_TABLE_ENTRY)) {
+        return false;
+    }
+    const uint64_t TableEnd = TableHeaderEnd + (uint64_t)Count * sizeof(SCOPE_TABLE_ENTRY);
+    if (TableEnd > ModSize) {
+        return false;
+    }
+
+    for (uint32_t I = 0; I < Count; ++I) {
+        SCOPE_TABLE_ENTRY Entry{};
+        memcpy(&Entry, HostBase + TableHeaderEnd + (uint64_t)I * sizeof(SCOPE_TABLE_ENTRY), sizeof(Entry));
+        if (Entry.BeginAddress >= Entry.EndAddress || (uint64_t)Entry.EndAddress > ModSize) {
+            return false;
+        }
+        if (Entry.JumpTarget != 0) {
+            if ((uint64_t)Entry.JumpTarget >= ModSize) {
+                return false;
+            }
+            if (!(Entry.HandlerAddress == SEH_EXCEPTION_EXECUTE_HANDLER ||
+                  (Entry.HandlerAddress != 0 && (uint64_t)Entry.HandlerAddress < ModSize))) {
+                return false;
+            }
+        } else {
+            if (!(Entry.HandlerAddress != 0 && (uint64_t)Entry.HandlerAddress < ModSize)) {
+                return false;
+            }
+        }
+    }
+
+    if (RequireGsTrailer) {
+        if (TableEnd + 4ULL > ModSize) {
+            return false;
+        }
+        uint32_t GsData = 0;
+        memcpy(&GsData, HostBase + TableEnd, sizeof(GsData));
+        if (GsData & 0x4u) {
+            if (TableEnd + 12ULL > ModSize) {
+                return false;
+            }
+            uint32_t Alignment = 0;
+            memcpy(&Alignment, HostBase + TableEnd + 8ULL, sizeof(Alignment));
+            if (Alignment < 8u || Alignment > 0x10000u || (Alignment & (Alignment - 1u)) != 0u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 bool ValidateUnwindInfoHeader(
     const uint8_t* HostBase, uint64_t ModSize, uint32_t UnwindRva,
@@ -239,9 +536,9 @@ bool IsInProlog(uint32_t ControlPcRva, uint32_t BeginAddress, uint8_t SizeOfProl
 }
 
 LanguageHandlerKind ClassifyLanguageHandler(
-    uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva)
+    uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva,
+    uint32_t ScopeTableRva)
 {
-    (void)Uc;
     if (!HostBase || HandlerRva == 0 || HandlerRva >= ModSize) {
         return LanguageHandlerKind::Unknown;
     }
@@ -316,22 +613,39 @@ LanguageHandlerKind ClassifyLanguageHandler(
         break;
     }
 
-    // Check if the handler function body matches the canonical MSVC __C_specific_handler stub/dispatch pattern
-    // without misclassifying __GSHandlerCheck (which only carries a 4-byte cookie offset, not a SCOPE_TABLE).
+    const uint32_t ScanStartRva = CurRva;
+    if (ScanHandlerBodyForCSpecificHandler(Uc, HostBase, UcBase, ModSize, ScanStartRva)) {
+        if (ScopeTableRva == 0 || ValidateScopeTableData(HostBase, ModSize, ScopeTableRva, true)) {
+            return LanguageHandlerKind::GsHandlerCheckSeh;
+        }
+        return LanguageHandlerKind::GsHandlerCheck;
+    }
+
     return LanguageHandlerKind::Unknown;
 }
 
-bool TryUnwindEpilogV2(
-    uc_engine* Uc, uint8_t* HostBase, uint64_t ModSize,
-    RUNTIME_FUNCTION_ENTRY* RtFunc, UNWIND_INFO_HEADER* UnwindInfo,
-    uint32_t ControlPcRva, uint64_t& InOutRsp, uint64_t InOutGprs[16],
-    uint64_t* OutReturnAddr, uint64_t* OutCallerRsp)
+bool IsInEpilogV2(
+    const uint8_t* HostBase, uint64_t ModSize,
+    const RUNTIME_FUNCTION_ENTRY* RtFunc, const UNWIND_INFO_HEADER* UnwindInfo,
+    uint32_t ControlPcRva)
 {
-    if (!Uc || !HostBase || !RtFunc || !UnwindInfo) {
+    if (!HostBase || !RtFunc || !UnwindInfo) {
+        return false;
+    }
+    if (RtFunc->EndAddress > ModSize || RtFunc->BeginAddress >= RtFunc->EndAddress) {
         return false;
     }
     const uint8_t Version = UnwindInfo->VersionFlags & 0x07u;
     if (Version != 2u || UnwindInfo->CountOfCodes == 0) {
+        return false;
+    }
+    const uint8_t* UnwPtr = (const uint8_t*)UnwindInfo;
+    if (UnwPtr < HostBase || (uint64_t)(UnwPtr - HostBase) >= ModSize) {
+        return false;
+    }
+    const uint64_t UnwOff = (uint64_t)(UnwPtr - HostBase);
+    if (UnwOff + sizeof(UNWIND_INFO_HEADER) +
+        (uint64_t)UnwindInfo->CountOfCodes * sizeof(UNWIND_CODE) > ModSize) {
         return false;
     }
 
@@ -347,32 +661,47 @@ bool TryUnwindEpilogV2(
         return false;
     }
 
-    bool InEpilog = false;
     // Flag OpInfo & 1 indicates a single epilog located at the end of the function.
     if (Codes[0].OpInfo & 1u) {
-        if (RtFunc->EndAddress >= EpilogLen &&
-            ControlPcRva >= RtFunc->EndAddress - EpilogLen &&
-            ControlPcRva < RtFunc->EndAddress) {
-            InEpilog = true;
+        if (RtFunc->EndAddress >= EpilogLen) {
+            const uint32_t EpStart = RtFunc->EndAddress - EpilogLen;
+            if (EpStart >= RtFunc->BeginAddress && EpStart < RtFunc->EndAddress &&
+                ControlPcRva >= EpStart && ControlPcRva < RtFunc->EndAddress) {
+                return true;
+            }
         }
     }
 
-    for (uint8_t I = 1; !InEpilog && I < Count && Codes[I].UnwindOp == UWOP_EPILOG; ++I) {
+    for (uint8_t I = 1; I < Count && Codes[I].UnwindOp == UWOP_EPILOG; ++I) {
         const uint32_t OffFromEnd = ((uint32_t)Codes[I].OpInfo << 8) | (uint32_t)Codes[I].CodeOffset;
         if (OffFromEnd == 0 || OffFromEnd > RtFunc->EndAddress) {
             continue;
         }
         const uint32_t EpStart = RtFunc->EndAddress - OffFromEnd;
-        const uint32_t EpEnd = EpStart + EpilogLen;
-        if (ControlPcRva >= EpStart && ControlPcRva < EpEnd) {
-            InEpilog = true;
+        if (EpStart < RtFunc->BeginAddress || EpStart >= RtFunc->EndAddress) {
+            continue;
+        }
+        uint64_t EpEnd = (uint64_t)EpStart + (uint64_t)EpilogLen;
+        if (EpEnd > RtFunc->EndAddress) {
+            EpEnd = RtFunc->EndAddress;
+        }
+        if ((uint64_t)ControlPcRva >= EpStart && (uint64_t)ControlPcRva < EpEnd) {
+            return true;
         }
     }
 
-    if (!InEpilog) {
+    return false;
+}
+
+bool TryUnwindEpilogV2(
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t ModSize,
+    const RUNTIME_FUNCTION_ENTRY* RtFunc, const UNWIND_INFO_HEADER* UnwindInfo,
+    uint32_t ControlPcRva, uint64_t& InOutRsp, uint64_t InOutGprs[16],
+    uint64_t* OutReturnAddr, uint64_t* OutCallerRsp)
+{
+    if (!Uc || !IsInEpilogV2(HostBase, ModSize, RtFunc, UnwindInfo, ControlPcRva)) {
         return false;
     }
-
     return EmulateEpilogAt(Uc, HostBase, ModSize, ControlPcRva, InOutRsp, InOutGprs, OutReturnAddr, OutCallerRsp);
 }
 

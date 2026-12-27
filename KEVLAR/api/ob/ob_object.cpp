@@ -3,6 +3,7 @@
 #include "api/nt/nt_file.h"
 #include "api/nt/nt_memory.h"
 #include "api/ps/ps_process.h"
+#include "api/ps/se_security_ops.h"
 #include "api/io/io_device.h"
 #include "api/ob/ob_directory.h"
 #include "core/registry/virtual_fs.h"
@@ -371,6 +372,16 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
             *HostObject = nullptr;
             return (NTSTATUS)0xC0000024; // STATUS_OBJECT_TYPE_MISMATCH
         }
+    }
+
+    uint64_t SynthTokenUc = 0;
+    if (SeSecurityOps::LookupSyntheticTokenHandle(handle, SynthTokenUc)) {
+        if (ObjectType && SeTokenObjectType && !DoesObOpMatchType((uint64_t)ObjectType, SeTokenObjectType)) {
+            *HostObject = nullptr;
+            return (NTSTATUS)0xC0000024; // STATUS_OBJECT_TYPE_MISMATCH
+        }
+        *HostObject = (PVOID)SynthTokenUc;
+        return STATUS_SUCCESS;
     }
 
     if (uintptr_t ExistingKernObj = HandleManager::GetKernelObject((uintptr_t)handle)) {

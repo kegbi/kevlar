@@ -6,6 +6,7 @@
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -17,7 +18,15 @@ namespace {
 constexpr NTSTATUS kStatusNotImplemented = (NTSTATUS)0xC0000002L;
 constexpr NTSTATUS kStatusNotSupported = (NTSTATUS)0xC00000BBL;
 constexpr NTSTATUS kStatusInsufficientResources = (NTSTATUS)0xC000009AL;
+constexpr NTSTATUS kStatusObjectNameNotFound = (NTSTATUS)0xC0000034L;
+constexpr NTSTATUS kStatusObjectNameCollision = (NTSTATUS)0xC0000035L;
 constexpr uint64_t kDriverGlobalsAllocSize = 0x60ULL;
+
+// {49215DFF-F5AC-4901-8588-AB3D540F6021}
+constexpr GUID kGuidWdfLoaderInterfaceStandard = {
+    0x49215DFFu, 0xF5ACu, 0x4901u,
+    { 0x85u, 0x88u, 0xABu, 0x3Du, 0x54u, 0x0Fu, 0x60u, 0x21u }
+};
 
 struct WdfBindEntry {
     uint64_t GlobalsUc = 0;
@@ -30,6 +39,8 @@ struct WdfBindEntry {
 // InvokeGuestFunction, UnicornMem::Allocate*/FreePool, PoolLock, or EngineLock.
 std::mutex gBindsMu;
 std::unordered_map<uint64_t, WdfBindEntry> gBinds;
+std::unordered_map<uint64_t, WDF_CLASS_LIBRARY_INFO_X64> gClassLibs;
+std::array<uint64_t, 4> gLdrIfcSentinels = {};
 uint64_t gFuncTableUc = 0;
 std::vector<uint64_t> gSlotAddrs;
 
@@ -208,9 +219,129 @@ NTSTATUS h_WdfVersionUnbindClass(uint64_t BindInfoVa, uint64_t ComponentGlobals,
     return STATUS_SUCCESS;
 }
 
+NTSTATUS h_WdfRegisterClassLibrary(
+    uint64_t ClassLibraryInfoVa,
+    uint64_t SourceStringVa,
+    uint64_t ObjectNameVa) {
+    (void)SourceStringVa;
+    (void)ObjectNameVa;
+    uc_engine* Uc = WdfInternal::CurrentUc();
+    if (!Uc || !ClassLibraryInfoVa) return STATUS_INVALID_PARAMETER;
+
+    WDF_CLASS_LIBRARY_INFO_X64 Info{};
+    if (!UnicornMem::ReadGuestBytes(Uc, ClassLibraryInfoVa, &Info, sizeof(Info)) ||
+        Info.Size < sizeof(WDF_CLASS_LIBRARY_INFO_X64)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    {
+        std::lock_guard<std::mutex> Guard(gBindsMu);
+        if (gClassLibs.find(ClassLibraryInfoVa) != gClassLibs.end()) {
+            return kStatusObjectNameCollision;
+        }
+        gClassLibs[ClassLibraryInfoVa] = Info;
+    }
+
+    if (Info.ClassLibraryInitialize) {
+        uint64_t RetRax = 0;
+        // Invoked strictly outside gBindsMu.
+        bool Ok = UnicornEmu::InvokeGuestFunction(
+            Info.ClassLibraryInitialize, 0, 0, 0, 0, 0, &RetRax, 0);
+        NTSTATUS InitSt = Ok ? (NTSTATUS)(uint32_t)RetRax : (NTSTATUS)0xC0000001L;
+        if (InitSt < 0) {
+            std::lock_guard<std::mutex> Guard(gBindsMu);
+            gClassLibs.erase(ClassLibraryInfoVa);
+            return InitSt;
+        }
+    }
+
+    Logger::Log("{GRN}[WDF] WdfRegisterClassLibrary: info=0x%llx v%u.%u.%u init=0x%llx deinit=0x%llx{RESET}\n",
+        ClassLibraryInfoVa, Info.Version.Major, Info.Version.Minor, Info.Version.Build,
+        Info.ClassLibraryInitialize, Info.ClassLibraryDeinitialize);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_WdfDeregisterClassLibrary(uint64_t ClassLibraryInfoVa) {
+    uint64_t DeinitFn = 0;
+    {
+        std::lock_guard<std::mutex> Guard(gBindsMu);
+        auto It = gClassLibs.find(ClassLibraryInfoVa);
+        if (It == gClassLibs.end()) {
+            return kStatusObjectNameNotFound;
+        }
+        DeinitFn = It->second.ClassLibraryDeinitialize;
+        gClassLibs.erase(It);
+    }
+
+    if (DeinitFn) {
+        // Invoked strictly outside gBindsMu.
+        UnicornEmu::InvokeGuestFunction(DeinitFn, 0, 0, 0, 0, 0, nullptr, 0);
+    }
+
+    Logger::Log("{GRN}[WDF] WdfDeregisterClassLibrary: info=0x%llx deinit=0x%llx{RESET}\n",
+        ClassLibraryInfoVa, DeinitFn);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_WdfLdrDiagnosticsValueByNameAsULONG(
+    uint64_t ModuleInfo, uint64_t ValueName, uint64_t ValueOut) {
+    (void)ModuleInfo; (void)ValueName; (void)ValueOut;
+    return kStatusObjectNameNotFound;
+}
+
+std::array<uint64_t, 4> EnsureLoaderInterfaceSentinels() {
+    {
+        std::lock_guard<std::mutex> Guard(gBindsMu);
+        if (gLdrIfcSentinels[0] && gLdrIfcSentinels[1] && gLdrIfcSentinels[2] && gLdrIfcSentinels[3]) {
+            return gLdrIfcSentinels;
+        }
+    }
+
+    // Allocate sentinels strictly outside gBindsMu (AllocateSentinel takes EngineLock).
+    std::array<uint64_t, 4> Local = {
+        WdfInternal::AllocSlotSentinel("wdfldr!IfcRegisterLibrary", (PVOID)&h_WdfRegisterClassLibrary),
+        WdfInternal::AllocSlotSentinel("wdfldr!IfcVersionBind", (PVOID)&h_WdfVersionBind),
+        WdfInternal::AllocSlotSentinel("wdfldr!IfcVersionUnbind", (PVOID)&h_WdfVersionUnbind),
+        WdfInternal::AllocSlotSentinel("wdfldr!IfcDiagnosticsValueByNameAsULONG", (PVOID)&h_WdfLdrDiagnosticsValueByNameAsULONG),
+    };
+
+    std::lock_guard<std::mutex> Guard(gBindsMu);
+    for (size_t I = 0; I < Local.size(); ++I) {
+        if (!gLdrIfcSentinels[I]) gLdrIfcSentinels[I] = Local[I];
+    }
+    return gLdrIfcSentinels;
+}
+
 NTSTATUS h_WdfLdrQueryInterface(uint64_t InterfaceVa) {
-    (void)InterfaceVa;
-    return kStatusNotSupported;
+    if (!InterfaceVa) return kStatusNotSupported;
+    uc_engine* Uc = WdfInternal::CurrentUc();
+    if (!Uc) return kStatusNotSupported;
+
+    WDF_INTERFACE_HEADER_X64 Hdr{};
+    if (!UnicornMem::ReadGuestBytes(Uc, InterfaceVa, &Hdr, sizeof(Hdr)) || !Hdr.InterfaceType) {
+        return kStatusNotSupported;
+    }
+
+    GUID TypeGuid{};
+    if (!UnicornMem::ReadGuestBytes(Uc, Hdr.InterfaceType, &TypeGuid, sizeof(TypeGuid))) {
+        return kStatusNotSupported;
+    }
+    if (std::memcmp(&TypeGuid, &kGuidWdfLoaderInterfaceStandard, sizeof(GUID)) != 0) {
+        return kStatusNotSupported;
+    }
+    if (Hdr.InterfaceSize < sizeof(WDF_LOADER_INTERFACE_X64)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    auto Sentinels = EnsureLoaderInterfaceSentinels();
+    if (!UnicornMem::WriteGuestBytes(
+            Uc,
+            InterfaceVa + offsetof(WDF_LOADER_INTERFACE_X64, RegisterLibrary),
+            Sentinels.data(),
+            sizeof(Sentinels))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
 }
 
 void RegisterPair(const char* FnName, PVOID Fn) {
@@ -261,6 +392,8 @@ void WdfLoader::RegisterWdfExports() {
     RegisterPair("WdfVersionUnbind", (PVOID)&h_WdfVersionUnbind);
     RegisterPair("WdfVersionBindClass", (PVOID)&h_WdfVersionBindClass);
     RegisterPair("WdfVersionUnbindClass", (PVOID)&h_WdfVersionUnbindClass);
+    RegisterPair("WdfRegisterClassLibrary", (PVOID)&h_WdfRegisterClassLibrary);
+    RegisterPair("WdfDeregisterClassLibrary", (PVOID)&h_WdfDeregisterClassLibrary);
     RegisterPair("WdfLdrQueryInterface", (PVOID)&h_WdfLdrQueryInterface);
 }
 
@@ -282,6 +415,8 @@ void WdfLoader::ResetAll() {
             GlobalPtrs.push_back(K);
         }
         gBinds.clear();
+        gClassLibs.clear();
+        gLdrIfcSentinels = {};
     }
 
     uc_engine* Uc = WdfInternal::CurrentUc();

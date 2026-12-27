@@ -97,6 +97,76 @@ static_assert(sizeof(WDF_DRIVER_CONFIG_X64) == 0x20, "WDF_DRIVER_CONFIG_X64 must
 static_assert(offsetof(WDF_DRIVER_CONFIG_X64, EvtDriverDeviceAdd) == 0x08, "EvtDriverDeviceAdd offset");
 static_assert(offsetof(WDF_DRIVER_CONFIG_X64, EvtDriverUnload) == 0x10, "EvtDriverUnload offset");
 
+inline constexpr uint32_t kWdfPowerDeviceD3Final = 5u;
+
+struct WDF_CLASS_LIBRARY_INFO_X64 {
+    uint32_t Size;
+    WDF_VERSION_X64 Version;
+    uint64_t ClassLibraryInitialize;
+    uint64_t ClassLibraryDeinitialize;
+    uint64_t ClassLibraryBindClient;
+    uint64_t ClassLibraryUnbindClient;
+};
+static_assert(sizeof(WDF_CLASS_LIBRARY_INFO_X64) == 0x30, "WDF_CLASS_LIBRARY_INFO_X64 must be 0x30 bytes");
+static_assert(offsetof(WDF_CLASS_LIBRARY_INFO_X64, Version) == 0x04, "Version offset");
+static_assert(offsetof(WDF_CLASS_LIBRARY_INFO_X64, ClassLibraryInitialize) == 0x10, "ClassLibraryInitialize offset");
+static_assert(offsetof(WDF_CLASS_LIBRARY_INFO_X64, ClassLibraryDeinitialize) == 0x18, "ClassLibraryDeinitialize offset");
+static_assert(offsetof(WDF_CLASS_LIBRARY_INFO_X64, ClassLibraryBindClient) == 0x20, "ClassLibraryBindClient offset");
+static_assert(offsetof(WDF_CLASS_LIBRARY_INFO_X64, ClassLibraryUnbindClient) == 0x28, "ClassLibraryUnbindClient offset");
+
+struct WDF_INTERFACE_HEADER_X64 {
+    uint64_t InterfaceType;
+    uint32_t InterfaceSize;
+    uint32_t Pad0;
+};
+static_assert(sizeof(WDF_INTERFACE_HEADER_X64) == 0x10, "WDF_INTERFACE_HEADER_X64 must be 0x10 bytes");
+static_assert(offsetof(WDF_INTERFACE_HEADER_X64, InterfaceSize) == 0x08, "InterfaceSize offset");
+
+struct WDF_LOADER_INTERFACE_X64 {
+    WDF_INTERFACE_HEADER_X64 Header;
+    uint64_t RegisterLibrary;
+    uint64_t VersionBind;
+    uint64_t VersionUnbind;
+    uint64_t DiagnosticsValueByNameAsULONG;
+};
+static_assert(sizeof(WDF_LOADER_INTERFACE_X64) == 0x30, "WDF_LOADER_INTERFACE_X64 must be 0x30 bytes");
+static_assert(offsetof(WDF_LOADER_INTERFACE_X64, RegisterLibrary) == 0x10, "RegisterLibrary offset");
+static_assert(offsetof(WDF_LOADER_INTERFACE_X64, VersionBind) == 0x18, "VersionBind offset");
+static_assert(offsetof(WDF_LOADER_INTERFACE_X64, VersionUnbind) == 0x20, "VersionUnbind offset");
+static_assert(offsetof(WDF_LOADER_INTERFACE_X64, DiagnosticsValueByNameAsULONG) == 0x28, "DiagnosticsValueByNameAsULONG offset");
+
+struct WDF_PNPPOWER_EVENT_CALLBACKS_X64 {
+    uint32_t Size;
+    uint32_t Pad0;
+    uint64_t EvtDeviceD0Entry;
+    uint64_t EvtDeviceD0EntryPostInterruptsEnabled;
+    uint64_t EvtDeviceD0Exit;
+    uint64_t EvtDeviceD0ExitPreInterruptsDisabled;
+    uint64_t EvtDevicePrepareHardware;
+    uint64_t EvtDeviceReleaseHardware;
+};
+static_assert(sizeof(WDF_PNPPOWER_EVENT_CALLBACKS_X64) == 0x38, "WDF_PNPPOWER_EVENT_CALLBACKS_X64 must be 0x38 bytes");
+static_assert(offsetof(WDF_PNPPOWER_EVENT_CALLBACKS_X64, EvtDeviceD0Entry) == 0x08, "EvtDeviceD0Entry offset");
+static_assert(offsetof(WDF_PNPPOWER_EVENT_CALLBACKS_X64, EvtDeviceD0Exit) == 0x18, "EvtDeviceD0Exit offset");
+static_assert(offsetof(WDF_PNPPOWER_EVENT_CALLBACKS_X64, EvtDevicePrepareHardware) == 0x28, "EvtDevicePrepareHardware offset");
+static_assert(offsetof(WDF_PNPPOWER_EVENT_CALLBACKS_X64, EvtDeviceReleaseHardware) == 0x30, "EvtDeviceReleaseHardware offset");
+
+struct WDF_FILEOBJECT_CONFIG_X64 {
+    uint32_t Size;
+    uint32_t Pad0;
+    uint64_t EvtDeviceFileCreate;
+    uint64_t EvtFileClose;
+    uint64_t EvtFileCleanup;
+    uint32_t AutoForwardCleanupClose;
+    uint32_t FileObjectClass;
+};
+static_assert(sizeof(WDF_FILEOBJECT_CONFIG_X64) == 0x28, "WDF_FILEOBJECT_CONFIG_X64 must be 0x28 bytes");
+static_assert(offsetof(WDF_FILEOBJECT_CONFIG_X64, EvtDeviceFileCreate) == 0x08, "EvtDeviceFileCreate offset");
+static_assert(offsetof(WDF_FILEOBJECT_CONFIG_X64, EvtFileClose) == 0x10, "EvtFileClose offset");
+static_assert(offsetof(WDF_FILEOBJECT_CONFIG_X64, EvtFileCleanup) == 0x18, "EvtFileCleanup offset");
+static_assert(offsetof(WDF_FILEOBJECT_CONFIG_X64, AutoForwardCleanupClose) == 0x20, "AutoForwardCleanupClose offset");
+static_assert(offsetof(WDF_FILEOBJECT_CONFIG_X64, FileObjectClass) == 0x24, "FileObjectClass offset");
+
 namespace WdfInternal {
 
 enum class WdfObjKind : uint32_t {
@@ -116,6 +186,7 @@ enum class WdfObjKind : uint32_t {
     Timer,
     Dpc,
     WorkItem,
+    FileObject,
 };
 
 struct WdfContextSlot {
@@ -163,6 +234,22 @@ struct WdfObjectRecord {
     uint8_t IsControl = 0;
     uint8_t ShutdownFlags = 0;
     uint64_t EvtDeviceShutdownNotification = 0;
+
+    // PnP/Power & FileObject fields
+    uint64_t EvtDevicePrepareHardware = 0;
+    uint64_t EvtDeviceReleaseHardware = 0;
+    uint64_t EvtDeviceD0Entry = 0;
+    uint64_t EvtDeviceD0Exit = 0;
+    bool PnpStarted = false;
+    uint64_t EvtDeviceFileCreate = 0;
+    uint64_t EvtFileClose = 0;
+    uint64_t EvtFileCleanup = 0;
+    uint32_t AutoForwardCleanupClose = 0;
+    uint32_t FileObjectClass = 0;
+    bool HasFileObjAttrs = false;
+    WDF_OBJECT_ATTRIBUTES_X64 FileObjAttrs{};
+    uint64_t WdmFileObjUc = 0;
+    uint64_t FileObjDevHandle = 0;
 
     // Queue fields
     uint64_t QueueDevHandle = 0;
@@ -247,6 +334,17 @@ void DestroyObjectsForBind(uint64_t BindGlobals);
 void FreeRecordResources(WdfObjectRecord& Rec);
 uint64_t FindOrCreateContext(uint64_t Handle, uint64_t TypeInfoVa, uint64_t ContextSizeOverride, bool CreateIfMissing, NTSTATUS* OutStatus);
 uint64_t FindDriverHandleForObject(uint64_t BindGlobals, uint64_t DriverObjUc);
+bool ReadObjAttrs(uint64_t AttrsVa, WDF_OBJECT_ATTRIBUTES_X64& Out);
+
+struct PnpStartItem {
+    uint64_t DevHandle = 0;
+    uint64_t EvtPrepareHardware = 0;
+    uint64_t EvtD0Entry = 0;
+};
+void ClaimUnstartedNonControlDevices(uint64_t DrvHandle, std::vector<PnpStartItem>& Out);
+uint64_t MapOrCreateWdfFileObject(uint64_t DevHandle, uint64_t WdmFileObjUc);
+uint64_t LookupWdfFileObject(uint64_t WdmFileObjUc);
+void UnmapWdfFileObject(uint64_t WdmFileObjUc);
 
 // Bind helpers (wdf_loader.cpp).
 bool LookupBind(uint64_t GlobalsUc, uint64_t& OutDriverObjUc, uint64_t& OutRegPathUc);

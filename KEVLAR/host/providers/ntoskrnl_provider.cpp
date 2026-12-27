@@ -16,38 +16,57 @@
 #include "api/ex/ex_pool.h"
 #include "api/ex/ex_sync.h"
 #include "api/ex/ex_pushlock.h"
+#include "api/ex/ex_rundown_queue.h"
+#include "api/ex/ex_runonce_lists.h"
 #include "api/ex/ex_misc.h"
 #include "api/mm/mm_pool.h"
 #include "api/mm/mm_mdl.h"
 #include "api/mm/mm_virtual.h"
 #include "api/io/io_device.h"
+#include "api/io/io_dma_pofx.h"
+#include "api/io/io_driver_ext.h"
 #include "api/io/io_removelock_wdm.h"
 #include "api/nt/nt_query.h"
 #include "api/nt/nt_file.h"
 #include "api/nt/nt_registry.h"
+#include "api/nt/nt_reg_notify.h"
 #include "api/nt/nt_memory.h"
+#include "core/registry/virtual_fs.h"
 #include "api/rtl/rtl_string.h"
 #include "api/rtl/rtl_misc.h"
 #include "api/rtl/rtl_registry.h"
 #include "api/rtl/rtl_bitmap_avl.h"
+#include "api/rtl/rtl_rbtree_hash.h"
+#include "api/rtl/rtl_ver_crt.h"
 #include "api/ps/se_token.h"
+#include "api/ps/se_sddl.h"
+#include "api/ps/se_security_ops.h"
 #include "api/ob/cm_callback.h"
 #include "core/debug/dbg_misc.h"
 #include "core/debug/dbg_bugcheck.h"
 #include "api/io/flt_filter.h"
 #include "api/io/flt_ecp_and_info.h"
+#include "api/io/flt_pushlock_name.h"
 #include "api/rtl/crt_string.h"
 #include "core/debug/dbg_print.h"
 #include "core/exec/timing_spoof.h"
 #include "api/tbs/tbs_tpm.h"
 #include "api/cng/cng_bcrypt.h"
 #include "api/etw/etw_trace.h"
+#include "api/etw/pcw_counters.h"
 #include "api/etw/wpp_wmi.h"
 #include "api/ex/ex_wnf_feature.h"
 #include "api/wdf/wdf_loader.h"
 #include "api/net/net_ndis.h"
+#include "api/net/net_ndis_ext.h"
+#include "api/net/net_nmr.h"
 #include "api/net/net_wfp_wsk.h"
 #include <intrin.h>
+
+namespace {
+std::mutex gAcpiMu;
+std::unordered_map<uint64_t, uint64_t> gAcpiCachedTables;
+} // namespace
 
 static bool IsEffectiveGuestCpuAmd() {
     const auto Prof = KevlarTelemetry::GetProfileSnapshot();
@@ -101,15 +120,13 @@ static uint64_t h_HalAcpiGetTableEx(uint64_t Arg0, uint64_t Arg1, uint64_t Arg2,
         return 0;
     }
 
-    static std::mutex AcpiMu;
-    static std::unordered_map<uint64_t, uint64_t> CachedTables;
-    std::lock_guard<std::mutex> Lk(AcpiMu);
+    std::lock_guard<std::mutex> Lk(gAcpiMu);
     const uint32_t CpuCnt = KevlarGlobal::GetVirtualProcessorCount();
     uint64_t CacheKey = ((uint64_t)CpuCnt << 40) |
                         ((uint64_t)(KevlarGlobal::DisableTpm ? 2 : 0) << 32) |
                         ((uint64_t)(IsAmd ? 1 : 0) << 32) | (uint64_t)Sig;
-    auto It = CachedTables.find(CacheKey);
-    if (It != CachedTables.end()) {
+    auto It = gAcpiCachedTables.find(CacheKey);
+    if (It != gAcpiCachedTables.end()) {
         return It->second;
     }
 
@@ -179,7 +196,7 @@ static uint64_t h_HalAcpiGetTableEx(uint64_t Arg0, uint64_t Arg1, uint64_t Arg2,
     void* Host = UnicornMem::UcToHost(UcAddr);
     if (!Host) return 0;
     memcpy(Host, Tbl.data(), Tbl.size());
-    CachedTables[CacheKey] = UcAddr;
+    gAcpiCachedTables[CacheKey] = UcAddr;
     Logger::Log("{GRN}\tHalAcpiGetTableEx: sig=0x%x -> UC 0x%llx (%zu B){RESET}\n", Sig, UcAddr, Tbl.size());
     return UcAddr;
 }
@@ -628,29 +645,62 @@ void ntoskrnl_provider::RegisterExtraStubs() {
     Provider::AddFuncImpl("TdiDeregisterPnPHandlers", h_TdiDeregisterPnPHandlers);
     Provider::AddFuncImpl("TdiDeregisterAddressChangeHandler", h_TdiDeregisterPnPHandlers);
     RtlBitmapAvl::RegisterRtlBitmapAvlExports();
+    RtlRbHash::RegisterExports();
+    RtlVerCrt::RegisterExports();
     IoRemoveLockWdm::RegisterIoRemoveLockWdmExports();
+    IoDriverExt::RegisterExports();
+    IoDmaPoFx::RegisterExports();
     EtwTrace::RegisterEtwTraceExports();
+    PcwCounters::RegisterExports();
     WppWmi::RegisterWppWmiExports();
     ExWnfFeature::RegisterExWnfFeatureExports();
+    ExRundownQueue::RegisterExports();
+    ExRunOnceLists::RegisterExports();
+    ExPushLockExRegisterExports();
     WdfLoader::RegisterWdfExports();
     FltMgr::RegisterExports();
     FltEcpInfo::RegisterExports();
+    FltPushLockName::RegisterExports();
     PsSiloPrefix::RegisterExports();
+    SeSddl::RegisterExports();
+    SeSecurityOps::RegisterExports();
     CmCallbackManager::RegisterExports();
     NetNdis::RegisterExports();
+    NetNdisExt::RegisterExports();
+    NetNmr::RegisterExports();
     NetWfpWsk::RegisterExports();
+    NtRegNotify::RegisterExports();
 }
 
 void ntoskrnl_provider::ResetProviderSubsystems() {
+    {
+        std::lock_guard<std::mutex> Lk(gAcpiMu);
+        gAcpiCachedTables.clear();
+    }
+    NtRegNotify::ResetAll();
+    VRegHandleManager::ResetAll();
+    NtFileResetCatRootState();
     CngBcrypt::ResetAll();
     EtwTrace::ResetAll();
+    PcwCounters::ResetAll();
     WppWmi::ResetAll();
     ExWnfFeature::ResetAll();
+    RtlRbHash::ResetAll();
+    RtlVerCrt::ResetAll();
+    ExRundownQueue::ResetAll();
+    ExRunOnceLists::ResetAll();
+    ExSyncResetAll();
     WdfLoader::ResetAll();
     FltMgr::ResetAll();
     FltEcpInfo::ResetAll();
+    FltPushLockName::ResetAll();
     PsSiloPrefix::ResetAll();
+    SeSecurityOps::ResetAll();
     IoRemoveLockWdm::ResetAll();
+    IoDriverExt::ResetAll();
+    IoDmaPoFx::ResetAll();
     NetNdis::ResetAll();
+    NetNdisExt::ResetAll();
+    NetNmr::ResetAll();
     NetWfpWsk::ResetAll();
 }

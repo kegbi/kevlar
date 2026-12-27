@@ -21,12 +21,19 @@ bool ValidateUnwindInfoHeader(
     const uint8_t* HostBase, uint64_t ModSize, uint32_t UnwindRva,
     UNWIND_INFO_HEADER** OutInfo, uint8_t* OutVersion, uint8_t* OutFlags,
     uint32_t* OutAlignedCodes);
+bool ValidateScopeTableData(
+    const uint8_t* HostBase, uint64_t ModSize, uint32_t ScopeTableRva, bool RequireGsTrailer);
 bool IsInProlog(uint32_t ControlPcRva, uint32_t BeginAddress, uint8_t SizeOfProlog);
 LanguageHandlerKind ClassifyLanguageHandler(
-    uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva);
+    uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva,
+    uint32_t ScopeTableRva = 0);
+bool IsInEpilogV2(
+    const uint8_t* HostBase, uint64_t ModSize,
+    const RUNTIME_FUNCTION_ENTRY* RtFunc, const UNWIND_INFO_HEADER* UnwindInfo,
+    uint32_t ControlPcRva);
 bool TryUnwindEpilogV2(
-    uc_engine* Uc, uint8_t* HostBase, uint64_t ModSize,
-    RUNTIME_FUNCTION_ENTRY* RtFunc, UNWIND_INFO_HEADER* UnwindInfo,
+    uc_engine* Uc, const uint8_t* HostBase, uint64_t ModSize,
+    const RUNTIME_FUNCTION_ENTRY* RtFunc, const UNWIND_INFO_HEADER* UnwindInfo,
     uint32_t ControlPcRva, uint64_t& InOutRsp, uint64_t InOutGprs[16],
     uint64_t* OutReturnAddr, uint64_t* OutCallerRsp);
 bool ScanStackForReturnAddress(uc_engine* Uc, uint64_t StartRsp, uint64_t* OutAddr, uint64_t* OutNewRsp);

@@ -1,6 +1,8 @@
 #include "include/common.h"
 #include "ex_pushlock.h"
+#include "api/ex/ex_sync.h"
 #include "api/ke/ke_sync.h"
+#include "host/providers/provider.h"
 
 static __int64 h_ExTimedWaitForUnblockPushLock(volatile __int64* A1, char* A2, LARGE_INTEGER* A3) {
     auto HostA2 = A2 ? (char*)UcPtr(A2) : nullptr;
@@ -215,4 +217,84 @@ __int64 h_ExEnumHandleTable(
 
     h_KeLeaveCriticalRegion();
     return V5;
+}
+
+namespace {
+
+BOOLEAN h_ExTryAcquirePushLockExclusiveEx(volatile uint64_t* PushLock, uint32_t Flags) {
+    (void)Flags;
+    if (!PushLock || (((uint64_t)PushLock & 7ULL) != 0ULL)) return FALSE;
+    auto* HostLock = reinterpret_cast<volatile LONG64*>(
+        UnicornMem::ResolveGuestToHost((uint64_t)PushLock));
+    if (!HostLock) return FALSE;
+    LONG64 Cur = *HostLock;
+    if ((Cur & 1LL) != 0LL) return FALSE;
+    return (_InterlockedCompareExchange64(HostLock, 1LL, Cur) == Cur) ? TRUE : FALSE;
+}
+
+BOOLEAN h_ExTryAcquirePushLockSharedEx(volatile uint64_t* PushLock, uint32_t Flags) {
+    (void)Flags;
+    if (!PushLock || (((uint64_t)PushLock & 7ULL) != 0ULL)) return FALSE;
+    auto* HostLock = reinterpret_cast<volatile LONG64*>(
+        UnicornMem::ResolveGuestToHost((uint64_t)PushLock));
+    if (!HostLock) return FALSE;
+    for (;;) {
+        LONG64 Cur = *HostLock;
+        if ((Cur & 3LL) == 0LL || ((Cur & 2LL) == 0LL && (Cur & ~0xFULL) != 0LL)) {
+            LONG64 Next = static_cast<LONG64>((static_cast<uint64_t>(Cur) & ~0xFULL) + 0x10ULL) | 1LL;
+            if (_InterlockedCompareExchange64(HostLock, Next, Cur) == Cur) {
+                return TRUE;
+            }
+            continue;
+        }
+        return FALSE;
+    }
+}
+
+void h_ExReleasePushLockEx(volatile uint64_t* PushLock, uint32_t Flags) {
+    (void)Flags;
+    h_ExfReleasePushLock(PushLock);
+}
+
+void h_ExAcquirePushLockExclusive(volatile uint64_t* PushLock) {
+    h_ExfAcquirePushLockExclusive(PushLock);
+}
+
+void h_ExAcquirePushLockShared(volatile uint64_t* PushLock) {
+    h_ExfAcquirePushLockShared(PushLock);
+}
+
+void h_ExReleasePushLockExclusive(volatile uint64_t* PushLock) {
+    h_ExfReleasePushLockExclusive(PushLock);
+}
+
+void h_ExReleasePushLockShared(volatile uint64_t* PushLock) {
+    h_ExfReleasePushLockShared(PushLock);
+}
+
+void h_ExReleasePushLock(volatile uint64_t* PushLock) {
+    h_ExfReleasePushLock(PushLock);
+}
+
+BOOLEAN h_ExfTryAcquirePushLockExclusive(volatile uint64_t* PushLock) {
+    return h_ExTryAcquirePushLockExclusiveEx(PushLock, 0u);
+}
+
+BOOLEAN h_ExfTryAcquirePushLockShared(volatile uint64_t* PushLock) {
+    return h_ExTryAcquirePushLockSharedEx(PushLock, 0u);
+}
+
+} // namespace
+
+void ExPushLockExRegisterExports() {
+    Provider::AddFuncImpl("ExTryAcquirePushLockExclusiveEx", h_ExTryAcquirePushLockExclusiveEx);
+    Provider::AddFuncImpl("ExTryAcquirePushLockSharedEx", h_ExTryAcquirePushLockSharedEx);
+    Provider::AddFuncImpl("ExReleasePushLockEx", h_ExReleasePushLockEx);
+    Provider::AddFuncImpl("ExAcquirePushLockExclusive", h_ExAcquirePushLockExclusive);
+    Provider::AddFuncImpl("ExAcquirePushLockShared", h_ExAcquirePushLockShared);
+    Provider::AddFuncImpl("ExReleasePushLockExclusive", h_ExReleasePushLockExclusive);
+    Provider::AddFuncImpl("ExReleasePushLockShared", h_ExReleasePushLockShared);
+    Provider::AddFuncImpl("ExReleasePushLock", h_ExReleasePushLock);
+    Provider::AddFuncImpl("ExfTryAcquirePushLockExclusive", h_ExfTryAcquirePushLockExclusive);
+    Provider::AddFuncImpl("ExfTryAcquirePushLockShared", h_ExfTryAcquirePushLockShared);
 }

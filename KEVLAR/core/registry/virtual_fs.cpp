@@ -505,3 +505,10 @@ void VRegHandleManager::UntrackHostHandle(HANDLE HostHandle) {
     std::lock_guard<std::mutex> Lock(VRegHandleMutex);
     TrackedHostRegHandleMap.erase((uint64_t)HostHandle);
 }
+
+void VRegHandleManager::ResetAll() {
+    std::lock_guard<std::mutex> Lock(VRegHandleMutex);
+    VRegHandleMap.clear();
+    TrackedHostRegHandleMap.clear();
+    VRegHandleCounter = 0xFACE0001;
+}

@@ -282,6 +282,12 @@
     <ClCompile Include="api\ex\ex_pushlock.cpp">
       <Filter>api\ex</Filter>
     </ClCompile>
+    <ClCompile Include="api\ex\ex_rundown_queue.cpp">
+      <Filter>api\ex</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ex\ex_runonce_lists.cpp">
+      <Filter>api\ex</Filter>
+    </ClCompile>
     <ClCompile Include="api\ex\ex_misc.cpp">
       <Filter>api\ex</Filter>
     </ClCompile>
@@ -292,6 +298,9 @@
       <Filter>api\ex</Filter>
     </ClCompile>
     <ClCompile Include="api\etw\etw_trace.cpp">
+      <Filter>api\etw</Filter>
+    </ClCompile>
+    <ClCompile Include="api\etw\pcw_counters.cpp">
       <Filter>api\etw</Filter>
     </ClCompile>
     <ClCompile Include="api\etw\wpp_wmi.cpp">
@@ -310,6 +319,15 @@
       <Filter>api\mm</Filter>
     </ClCompile>
     <ClCompile Include="api\io\io_device.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
+    <ClCompile Include="api\io\io_dma_pofx.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
+    <ClCompile Include="api\io\io_driver_ext.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
+    <ClCompile Include="api\io\io_driver_info.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
     <ClCompile Include="api\io\io_pnp_ifc.cpp">
@@ -339,6 +357,9 @@
     <ClCompile Include="api\io\flt_ecp_and_info.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
+    <ClCompile Include="api\io\flt_pushlock_name.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
     <ClCompile Include="api\nt\nt_query.cpp">
       <Filter>api\nt</Filter>
     </ClCompile>
@@ -352,6 +373,9 @@
       <Filter>api\nt</Filter>
     </ClCompile>
     <ClCompile Include="api\nt\nt_registry.cpp">
+      <Filter>api\nt</Filter>
+    </ClCompile>
+    <ClCompile Include="api\nt\nt_reg_notify.cpp">
       <Filter>api\nt</Filter>
     </ClCompile>
     <ClCompile Include="api\nt\nt_memory.cpp">
@@ -373,6 +397,12 @@
       <Filter>api\ps</Filter>
     </ClCompile>
     <ClCompile Include="api\ps\se_token.cpp">
+      <Filter>api\ps</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ps\se_sddl.cpp">
+      <Filter>api\ps</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ps\se_security_ops.cpp">
       <Filter>api\ps</Filter>
     </ClCompile>
     <ClCompile Include="api\cng\cng_bcrypt.cpp">
@@ -414,6 +444,12 @@
     <ClCompile Include="api\rtl\rtl_bitmap_avl.cpp">
       <Filter>api\rtl</Filter>
     </ClCompile>
+    <ClCompile Include="api\rtl\rtl_rbtree_hash.cpp">
+      <Filter>api\rtl</Filter>
+    </ClCompile>
+    <ClCompile Include="api\rtl\rtl_ver_crt.cpp">
+      <Filter>api\rtl</Filter>
+    </ClCompile>
     <ClCompile Include="api\rtl\crt_string.cpp">
       <Filter>api\rtl</Filter>
     </ClCompile>
@@ -433,6 +469,12 @@
       <Filter>api\wdf</Filter>
     </ClCompile>
     <ClCompile Include="api\net\net_ndis.cpp">
+      <Filter>api\net</Filter>
+    </ClCompile>
+    <ClCompile Include="api\net\net_ndis_ext.cpp">
+      <Filter>api\net</Filter>
+    </ClCompile>
+    <ClCompile Include="api\net\net_nmr.cpp">
       <Filter>api\net</Filter>
     </ClCompile>
     <ClCompile Include="api\net\net_wfp_wsk.cpp">
@@ -602,6 +644,12 @@
     <ClInclude Include="api\ex\ex_pushlock.h">
       <Filter>api\ex</Filter>
     </ClInclude>
+    <ClInclude Include="api\ex\ex_rundown_queue.h">
+      <Filter>api\ex</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ex\ex_runonce_lists.h">
+      <Filter>api\ex</Filter>
+    </ClInclude>
     <ClInclude Include="api\ex\ex_misc.h">
       <Filter>api\ex</Filter>
     </ClInclude>
@@ -609,6 +657,9 @@
       <Filter>api\ex</Filter>
     </ClInclude>
     <ClInclude Include="api\etw\etw_trace.h">
+      <Filter>api\etw</Filter>
+    </ClInclude>
+    <ClInclude Include="api\etw\pcw_counters.h">
       <Filter>api\etw</Filter>
     </ClInclude>
     <ClInclude Include="api\etw\wpp_wmi.h">
@@ -626,6 +677,12 @@
     <ClInclude Include="api\io\io_device.h">
       <Filter>api\io</Filter>
     </ClInclude>
+    <ClInclude Include="api\io\io_dma_pofx.h">
+      <Filter>api\io</Filter>
+    </ClInclude>
+    <ClInclude Include="api\io\io_driver_ext.h">
+      <Filter>api\io</Filter>
+    </ClInclude>
     <ClInclude Include="api\io\io_removelock_wdm.h">
       <Filter>api\io</Filter>
     </ClInclude>
@@ -638,6 +695,9 @@
     <ClInclude Include="api\io\flt_ecp_and_info.h">
       <Filter>api\io</Filter>
     </ClInclude>
+    <ClInclude Include="api\io\flt_pushlock_name.h">
+      <Filter>api\io</Filter>
+    </ClInclude>
     <ClInclude Include="api\nt\nt_query.h">
       <Filter>api\nt</Filter>
     </ClInclude>
@@ -645,6 +705,9 @@
       <Filter>api\nt</Filter>
     </ClInclude>
     <ClInclude Include="api\nt\nt_registry.h">
+      <Filter>api\nt</Filter>
+    </ClInclude>
+    <ClInclude Include="api\nt\nt_reg_notify.h">
       <Filter>api\nt</Filter>
     </ClInclude>
     <ClInclude Include="api\nt\nt_memory.h">
@@ -663,6 +726,12 @@
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\ps\se_token.h">
+      <Filter>api\ps</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ps\se_sddl.h">
+      <Filter>api\ps</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ps\se_security_ops.h">
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\cng\cng_bcrypt.h">
@@ -695,6 +764,12 @@
     <ClInclude Include="api\rtl\rtl_bitmap_avl.h">
       <Filter>api\rtl</Filter>
     </ClInclude>
+    <ClInclude Include="api\rtl\rtl_rbtree_hash.h">
+      <Filter>api\rtl</Filter>
+    </ClInclude>
+    <ClInclude Include="api\rtl\rtl_ver_crt.h">
+      <Filter>api\rtl</Filter>
+    </ClInclude>
     <ClInclude Include="api\rtl\crt_string.h">
       <Filter>api\rtl</Filter>
     </ClInclude>
@@ -705,6 +780,12 @@
       <Filter>api\wdf</Filter>
     </ClInclude>
     <ClInclude Include="api\net\net_ndis.h">
+      <Filter>api\net</Filter>
+    </ClInclude>
+    <ClInclude Include="api\net\net_ndis_ext.h">
+      <Filter>api\net</Filter>
+    </ClInclude>
+    <ClInclude Include="api\net\net_nmr.h">
       <Filter>api\net</Filter>
     </ClInclude>
     <ClInclude Include="api\net\net_wfp_wsk.h">

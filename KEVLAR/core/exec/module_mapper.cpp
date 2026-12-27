@@ -9,8 +9,10 @@
 #include "include/common.h"
 #include <malloc.h>
 
-uint64_t UnicornEmu::AllocateSentinel(const char* FuncName, PVOID HostFunc, bool IsPassthrough) {
-    std::unique_lock<std::shared_mutex> Guard(EngineLock);
+uint64_t UnicornEmu::AllocateSentinelLocked(const char* FuncName, PVOID HostFunc, bool IsPassthrough) {
+    if (!FuncName) {
+        return 0;
+    }
 
     NextSentinelAddr = (NextSentinelAddr + 0xF) & ~0xFULL;
 
@@ -28,9 +30,15 @@ uint64_t UnicornEmu::AllocateSentinel(const char* FuncName, PVOID HostFunc, bool
     Entry.IsPassthrough = IsPassthrough;
 
     SentinelMap[Addr] = Entry;
+    SentinelByKey.try_emplace(SentinelReuseKey{ Entry.Name, HostFunc, IsPassthrough }, Addr);
     NextSentinelAddr += 0x10;
 
     return Addr;
+}
+
+uint64_t UnicornEmu::AllocateSentinel(const char* FuncName, PVOID HostFunc, bool IsPassthrough) {
+    std::unique_lock<std::shared_mutex> Guard(EngineLock);
+    return AllocateSentinelLocked(FuncName, HostFunc, IsPassthrough);
 }
 
 void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {

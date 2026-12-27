@@ -273,10 +273,16 @@ void ImportOpSnapshotRow(uint64_t Handle, uint64_t ObjectTypePtrUc, uint32_t Ope
 }
 
 void ResetAll() {
-    std::lock_guard<std::mutex> Guard(gObCallbackLock);
-    gObCallbackOrder.clear();
-    gObCallbackSets.clear();
-    gNextObRegHandle = 0x0BC0000100000001ULL;
+    {
+        std::lock_guard<std::mutex> Guard(gObCallbackLock);
+        gObCallbackOrder.clear();
+        gObCallbackSets.clear();
+        gNextObRegHandle = 0x0BC0000100000001ULL;
+    }
+    {
+        std::lock_guard<std::mutex> G(gHandleAccessLock);
+        gHandleAccessMap.clear();
+    }
 }
 
 } // namespace ObCallbackManager

@@ -117,5 +117,6 @@ namespace UnicornEmu {
         std::string& OutResolvedFuncName,
         uint64_t& OutTargetUcAddr,
         int Depth = 0);
+    uint64_t AllocateSentinelLocked(const char* FuncName, PVOID HostFunc, bool IsPassthrough = false);
     uint64_t AllocateOrReuseSentinel(const char* Key, PVOID HostFunc, bool IsPassthrough = false);
 }

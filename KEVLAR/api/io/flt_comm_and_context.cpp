@@ -33,13 +33,6 @@ struct FltClientPortState {
     bool Connected = true;
 };
 
-struct FltFileNameEntry {
-    uint64_t InfoUc = 0;
-    int32_t RefCount = 1;
-    std::wstring FullName;
-    uint32_t Format = 0;
-};
-
 struct FltGenericWorkItemState {
     uint64_t WorkItemUc = 0;
     bool Queued = false;
@@ -69,7 +62,6 @@ std::unordered_map<uint64_t, FltContextEntry> gFltContextsByPayload;
 std::unordered_map<CtxSlotKey, uint64_t, CtxSlotKeyHash> gFltContextBindings;
 
 std::mutex gFltNameMu;
-std::unordered_map<uint64_t, FltFileNameEntry> gFltFileNames;
 std::unordered_map<uint64_t, HANDLE> gFltFileObjToHandle;
 
 std::mutex gFltWorkItemMu;
@@ -191,72 +183,6 @@ NTSTATUS GetContextCommon(uint64_t TargetUc, uint16_t ContextType, uint64_t* Out
     Cit->second.RefCount++;
     *OutCtxHost = Bit->second;
     return STATUS_SUCCESS;
-}
-
-uint64_t AllocateParsedFileNameInfo(uc_engine* Uc, const std::wstring& FullName, uint32_t Format) {
-    if (!Uc) return 0;
-    size_t StrBytes = FullName.size() * sizeof(wchar_t);
-    size_t Total = sizeof(FltFileNameInformationRaw) + StrBytes + sizeof(wchar_t) + 0x10u;
-    uint64_t InfoUc = UnicornMem::AllocatePoolWithTag(Uc, Total, 'nFlF');
-    auto* InfoHost = InfoUc ? (FltFileNameInformationRaw*)UnicornMem::UcToHost(InfoUc) : nullptr;
-    if (!InfoHost) {
-        SafeFreePool(Uc, InfoUc);
-        return 0;
-    }
-    memset(InfoHost, 0, Total);
-    InfoHost->Size = (uint16_t)sizeof(FltFileNameInformationRaw);
-    InfoHost->Format = Format;
-    uint64_t StrUc = InfoUc + sizeof(FltFileNameInformationRaw);
-    auto* StrHost = (uint8_t*)InfoHost + sizeof(FltFileNameInformationRaw);
-    if (StrBytes > 0) memcpy(StrHost, FullName.data(), StrBytes);
-    InfoHost->Name.Length = (USHORT)StrBytes;
-    InfoHost->Name.MaximumLength = (USHORT)(StrBytes + sizeof(wchar_t));
-    InfoHost->Name.Buffer = (PWSTR)StrUc;
-    {
-        std::lock_guard<std::mutex> Guard(gFltNameMu);
-        gFltFileNames[InfoUc] = FltFileNameEntry{ InfoUc, 1, FullName, Format };
-    }
-    return InfoUc;
-}
-
-void ParseFileNameIntoStruct(FltFileNameInformationRaw* Info) {
-    if (!Info || !Info->Name.Buffer || Info->Name.Length < sizeof(wchar_t)) return;
-    const wchar_t* Buf = UcPtr(Info->Name.Buffer);
-    if (!Buf) return;
-    size_t TotalChars = Info->Name.Length / sizeof(wchar_t);
-    std::wstring_view Sv(Buf, TotalChars);
-    uint64_t BaseUc = (uint64_t)Info->Name.Buffer;
-
-    auto SetSlice = [&](UNICODE_STRING& Us, size_t Start, size_t Len) {
-        Us.Length = (USHORT)(Len * sizeof(wchar_t));
-        Us.MaximumLength = Us.Length;
-        Us.Buffer = (Len > 0) ? (PWSTR)(BaseUc + Start * sizeof(wchar_t)) : nullptr;
-    };
-
-    size_t VolLen = 0;
-    if (Sv.size() >= 8 && _wcsnicmp(Sv.data(), L"\\Device\\", 8) == 0) {
-        size_t NextSlash = Sv.find(L'\\', 8);
-        VolLen = (NextSlash == std::wstring_view::npos) ? Sv.size() : NextSlash;
-        SetSlice(Info->Volume, 0, VolLen);
-    }
-    size_t LastSlash = Sv.rfind(L'\\');
-    if (LastSlash != std::wstring_view::npos && LastSlash >= VolLen) {
-        SetSlice(Info->ParentDir, VolLen, (LastSlash + 1) - VolLen);
-        size_t FinalStart = LastSlash + 1;
-        size_t FinalLen = Sv.size() - FinalStart;
-        SetSlice(Info->FinalComponent, FinalStart, FinalLen);
-        std::wstring_view Final = Sv.substr(FinalStart, FinalLen);
-        size_t Colon = Final.find(L':');
-        std::wstring_view BasePart = (Colon == std::wstring_view::npos) ? Final : Final.substr(0, Colon);
-        if (Colon != std::wstring_view::npos) {
-            SetSlice(Info->Stream, FinalStart + Colon, Final.size() - Colon);
-        }
-        size_t Dot = BasePart.rfind(L'.');
-        if (Dot != std::wstring_view::npos && Dot + 1 < BasePart.size()) {
-            SetSlice(Info->Extension, FinalStart + Dot + 1, BasePart.size() - Dot - 1);
-        }
-    }
-    Info->NamesParsed = 0x000Fu; // FLTFL_FILE_NAME_PARSED_ALL
 }
 
 NTSTATUS FltCreateFileInternal(
@@ -409,8 +335,6 @@ void ResetCommAndContextState() {
     }
     {
         std::lock_guard<std::mutex> Guard(gFltNameMu);
-        for (const auto& [P, _] : gFltFileNames) Pools.push_back(P);
-        gFltFileNames.clear();
         gFltFileObjToHandle.clear();
     }
     {
@@ -606,71 +530,6 @@ NTSTATUS h_FltSetStreamContext(PVOID Inst, PVOID Fo, uint32_t Op, PVOID NewCtx, 
 NTSTATUS h_FltGetStreamContext(PVOID Inst, PVOID Fo, PVOID* Ctx) { (void)Inst; return GetCtxExport((uint64_t)Fo, kFltContextStream, Ctx); }
 NTSTATUS h_FltSetStreamHandleContext(PVOID Inst, PVOID Fo, uint32_t Op, PVOID NewCtx, PVOID* OldCtx) { (void)Inst; return SetCtxExport((uint64_t)Fo, kFltContextStreamHandle, Op, NewCtx, OldCtx); }
 NTSTATUS h_FltGetStreamHandleContext(PVOID Inst, PVOID Fo, PVOID* Ctx) { (void)Inst; return GetCtxExport((uint64_t)Fo, kFltContextStreamHandle, Ctx); }
-
-// ===== File Name Info =====
-
-NTSTATUS h_FltGetFileNameInformationUnsafe(PVOID FileObject, PVOID Instance, uint32_t NameOptions, PVOID* FileNameInformation) {
-    (void)Instance;
-    auto* HostOut = FileNameInformation ? UcPtr(FileNameInformation) : nullptr;
-    if (!HostOut) return STATUS_INVALID_PARAMETER;
-    *HostOut = nullptr;
-    std::wstring NtPath, DosPath;
-    if (FileObject) {
-        if (!ObjectDirectoryManager::LookupNamedObjectPath((uint64_t)FileObject, NtPath, DosPath)) {
-            if (const auto* Fo = (const _FILE_OBJECT*)UcPtr(FileObject)) {
-                if (Fo->FileName.Buffer && Fo->FileName.Length >= sizeof(wchar_t)) {
-                    if (const auto* Buf = UcPtr(Fo->FileName.Buffer)) {
-                        NtPath.assign(Buf, Fo->FileName.Length / sizeof(wchar_t));
-                    }
-                }
-            }
-        }
-    }
-    if (NtPath.empty()) NtPath = L"\\Device\\HarddiskVolume3\\unknown.dat";
-    uint64_t InfoUc = AllocateParsedFileNameInfo(CurrentUc(), NtPath, NameOptions & 0xFFu);
-    if (!InfoUc) return kStatusInsufficientResources;
-    *HostOut = (PVOID)InfoUc;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS h_FltGetFileNameInformation(PVOID CallbackData, uint32_t NameOptions, PVOID* FileNameInformation) {
-    const auto* Cbd = (const FltCallbackDataRaw*)UcPtr(CallbackData);
-    if (!Cbd || !Cbd->Iopb) return STATUS_INVALID_PARAMETER;
-    const auto* Iopb = (const FltIoParameterBlockRaw*)UcPtr((PVOID)Cbd->Iopb);
-    if (!Iopb) return STATUS_INVALID_PARAMETER;
-    return h_FltGetFileNameInformationUnsafe((PVOID)Iopb->TargetFileObject, (PVOID)Iopb->TargetInstance, NameOptions, FileNameInformation);
-}
-
-NTSTATUS h_FltParseFileNameInformation(PVOID FileNameInformation) {
-    auto* Info = (FltFileNameInformationRaw*)UcPtr(FileNameInformation);
-    if (!Info) return STATUS_INVALID_PARAMETER;
-    ParseFileNameIntoStruct(Info);
-    return STATUS_SUCCESS;
-}
-
-void h_FltReferenceFileNameInformation(PVOID FileNameInformation) {
-    if (!FileNameInformation) return;
-    std::lock_guard<std::mutex> Guard(gFltNameMu);
-    if (auto It = gFltFileNames.find((uint64_t)FileNameInformation); It != gFltFileNames.end()) It->second.RefCount++;
-}
-
-void h_FltReleaseFileNameInformation(PVOID FileNameInformation) {
-    uint64_t InfoUc = (uint64_t)FileNameInformation;
-    if (!InfoUc) return;
-    bool FreeIt = false;
-    {
-        std::lock_guard<std::mutex> Guard(gFltNameMu);
-        auto It = gFltFileNames.find(InfoUc);
-        if (It != gFltFileNames.end()) {
-            It->second.RefCount--;
-            if (It->second.RefCount <= 0) {
-                gFltFileNames.erase(It);
-                FreeIt = true;
-            }
-        }
-    }
-    if (FreeIt) SafeFreePool(CurrentUc(), InfoUc);
-}
 
 // ===== Filter File I/O =====
 
@@ -965,11 +824,6 @@ void RegisterCommAndContextExports() {
 }
 
 void RegisterFileAndWorkItemExports() {
-    RegisterFltExport("FltGetFileNameInformation", (PVOID)h_FltGetFileNameInformation);
-    RegisterFltExport("FltGetFileNameInformationUnsafe", (PVOID)h_FltGetFileNameInformationUnsafe);
-    RegisterFltExport("FltParseFileNameInformation", (PVOID)h_FltParseFileNameInformation);
-    RegisterFltExport("FltReferenceFileNameInformation", (PVOID)h_FltReferenceFileNameInformation);
-    RegisterFltExport("FltReleaseFileNameInformation", (PVOID)h_FltReleaseFileNameInformation);
     RegisterFltExport("FltClose", (PVOID)h_FltClose);
     RegisterFltExport("FltCreateFile", (PVOID)h_FltCreateFile);
     RegisterFltExport("FltCreateFileEx", (PVOID)h_FltCreateFileEx);

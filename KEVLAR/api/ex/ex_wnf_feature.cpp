@@ -11,6 +11,7 @@ namespace {
 
 constexpr uint32_t kMaxFeatureUpdates = 1024u;
 constexpr uint32_t kMaxWnfPayloadBytes = 4096u;
+constexpr uint32_t kMaxFeatureUsageCounts = 4096u;
 constexpr uint32_t kWnfEventDataChanged = 1u;
 
 constexpr NTSTATUS kStatusRevisionMismatch = (NTSTATUS)0xC0000059L;
@@ -29,6 +30,9 @@ struct GuestFeatureUpdate {
 };
 static_assert(sizeof(GuestFeatureUpdate) == 0x20, "RTL_FEATURE_CONFIGURATION_UPDATE must be 0x20 bytes");
 
+struct GuestFeatureUsageReport { uint32_t FeatureId; uint16_t Version; uint16_t Variant; };
+static_assert(sizeof(GuestFeatureUsageReport) == 0x08, "RTL_FEATURE_USAGE_REPORT must be 0x08 bytes");
+
 struct FeatureNotifyEntry { uint64_t CallbackUc = 0; uint64_t ContextUc = 0; };
 struct WnfStateEntry { bool Exists = false; uint32_t ChangeStamp = 0; uint32_t MaxSize = kMaxWnfPayloadBytes; std::vector<uint8_t> Data; };
 struct WnfSubEntry {
@@ -41,6 +45,9 @@ std::mutex gFeatureMu;
 uint64_t gFeatureChangeStamp = 1ULL;
 std::unordered_map<uint32_t, GuestFeatureConfig> gFeatureConfigs;
 std::unordered_map<uint64_t, FeatureNotifyEntry> gFeatureNotifies;
+std::unordered_map<uint64_t, uint64_t> gFeatureUsageProviders;
+std::unordered_map<uint32_t, uint64_t> gFeatureUsageCounts;
+uint64_t gFeatureFlushArmCount = 0ULL;
 uint64_t gNextFeatureNotifyHandle = 0xFEA00001ULL;
 uint64_t gNextFeatureUsageHandle = 0xFEB00001ULL;
 
@@ -149,17 +156,55 @@ NTSTATUS h_RtlUnregisterFeatureConfigurationChangeNotification(uint64_t Registra
 }
 
 NTSTATUS h_RtlRegisterFeatureUsageProvider(PVOID ProviderInfo, uint64_t* Handle) {
-    (void)ProviderInfo;
     if (!Handle) return STATUS_INVALID_PARAMETER;
     uint64_t NewHandle = 0;
-    { std::lock_guard<std::mutex> Guard(gFeatureMu); NewHandle = gNextFeatureUsageHandle++; }
-    return UnicornMem::WriteGuestBytes(CurrentUc(), (uint64_t)Handle, &NewHandle, sizeof(NewHandle)) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    {
+        std::lock_guard<std::mutex> Guard(gFeatureMu);
+        NewHandle = gNextFeatureUsageHandle++;
+        gFeatureUsageProviders[NewHandle] = (uint64_t)ProviderInfo;
+    }
+    if (!UnicornMem::WriteGuestBytes(CurrentUc(), (uint64_t)Handle, &NewHandle, sizeof(NewHandle))) {
+        std::lock_guard<std::mutex> Guard(gFeatureMu);
+        gFeatureUsageProviders.erase(NewHandle);
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_RtlUnregisterFeatureUsageProvider(uint64_t Handle) {
+    std::lock_guard<std::mutex> Guard(gFeatureMu);
+    return (gFeatureUsageProviders.erase(Handle) > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
 NTSTATUS h_RtlNotifyFeatureUsage(const void* UsageReport) {
     if (!UsageReport) return STATUS_INVALID_PARAMETER;
-    uint8_t Buf[8] = {};
-    return UnicornMem::ReadGuestBytes(CurrentUc(), (uint64_t)UsageReport, Buf, sizeof(Buf)) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    GuestFeatureUsageReport Report{};
+    if (!UnicornMem::ReadGuestBytes(CurrentUc(), (uint64_t)UsageReport, &Report, sizeof(Report)))
+        return STATUS_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> Guard(gFeatureMu);
+    if (gFeatureUsageCounts.find(Report.FeatureId) != gFeatureUsageCounts.end() ||
+        gFeatureUsageCounts.size() < kMaxFeatureUsageCounts) {
+        gFeatureUsageCounts[Report.FeatureId]++;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_RtlRecordFeatureUsage(uint32_t FeatureId, uint32_t ReportingKind, uint32_t ReportingOptions, const char* OriginName) {
+    (void)ReportingKind; (void)ReportingOptions; (void)OriginName;
+    std::lock_guard<std::mutex> Guard(gFeatureMu);
+    if (gFeatureUsageCounts.find(FeatureId) != gFeatureUsageCounts.end() ||
+        gFeatureUsageCounts.size() < kMaxFeatureUsageCounts) {
+        gFeatureUsageCounts[FeatureId]++;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_RtlArmFeatureUsageProviderFlushNotification(uint64_t Handle) {
+    std::lock_guard<std::mutex> Guard(gFeatureMu);
+    if (Handle != 0 && gFeatureUsageProviders.find(Handle) == gFeatureUsageProviders.end())
+        return STATUS_NOT_FOUND;
+    gFeatureFlushArmCount++;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS h_RtlQueryAllFeatureConfigurations(
@@ -462,7 +507,10 @@ void RegisterExWnfFeatureExports() {
     Provider::AddFuncImpl("RtlRegisterFeatureConfigurationChangeNotification", h_RtlRegisterFeatureConfigurationChangeNotification);
     Provider::AddFuncImpl("RtlUnregisterFeatureConfigurationChangeNotification", h_RtlUnregisterFeatureConfigurationChangeNotification);
     Provider::AddFuncImpl("RtlRegisterFeatureUsageProvider", h_RtlRegisterFeatureUsageProvider);
+    Provider::AddFuncImpl("RtlUnregisterFeatureUsageProvider", h_RtlUnregisterFeatureUsageProvider);
     Provider::AddFuncImpl("RtlNotifyFeatureUsage", h_RtlNotifyFeatureUsage);
+    Provider::AddFuncImpl("RtlRecordFeatureUsage", h_RtlRecordFeatureUsage);
+    Provider::AddFuncImpl("RtlArmFeatureUsageProviderFlushNotification", h_RtlArmFeatureUsageProviderFlushNotification);
     Provider::AddFuncImpl("RtlQueryAllFeatureConfigurations", h_RtlQueryAllFeatureConfigurations);
     Provider::AddFuncImpl("RtlSetFeatureConfigurations", h_RtlSetFeatureConfigurations);
     Provider::AddFuncImpl("RtlQueryFeatureUsageNotificationSubscriptions", h_RtlQueryFeatureUsageNotificationSubscriptions);
@@ -492,6 +540,7 @@ void ResetAll() {
     {
         std::lock_guard<std::mutex> Guard(gFeatureMu);
         gFeatureChangeStamp = 1ULL; gFeatureConfigs.clear(); gFeatureNotifies.clear();
+        gFeatureUsageProviders.clear(); gFeatureUsageCounts.clear(); gFeatureFlushArmCount = 0ULL;
         gNextFeatureNotifyHandle = 0xFEA00001ULL; gNextFeatureUsageHandle = 0xFEB00001ULL;
     }
     {

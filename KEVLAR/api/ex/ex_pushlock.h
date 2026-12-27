@@ -8,3 +8,4 @@ int h_ExpUnblockPushLock(volatile __int64* A1, void* A2, char A3);
 int h_ExfUnblockPushLock(volatile __int64* A1, void* A2);
 void h_ExUnlockHandleTableEntry(PVOID HandleTable, PVOID HandleTableEntry);
 __int64 h_ExEnumHandleTable(__int64 A1Uc, __int64 (__fastcall *A2CbUc)(__int64, signed __int64*, uint64_t, __int64), __int64 A3Uc, uint64_t* A4Uc);
+void ExPushLockExRegisterExports();

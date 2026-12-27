@@ -16,6 +16,7 @@
 #include "api/ke/ke_misc.h"
 #include "api/ex/ex_misc.h"
 #include "api/io/io_device.h"
+#include "core/io/io_manager.h"
 #include "api/io/flt_filter.h"
 #include "api/mm/mm_virtual.h"
 #include "api/ob/cm_callback.h"
@@ -45,6 +46,7 @@ namespace UnicornEmu {
     uint64_t NextSentinelAddr = SENTINEL_BASE_UC;
     uint64_t NextSysModAddr = SYSMOD_BASE_UC;
     std::unordered_map<uint64_t, StubEntry> SentinelMap;
+    std::unordered_map<SentinelReuseKey, uint64_t, SentinelReuseKeyHash> SentinelByKey;
     std::vector<MemoryRegion> MappedRegions;
     std::vector<SysModInfo> MappedSysMods;
     std::unordered_map<uint64_t, SysModFuncEntry> SysModFuncCache;
@@ -288,9 +290,13 @@ void UnicornEmu::Shutdown() {
     EdgeCoverage::Reset();
     ExecTrace::Reset();
 
-    SentinelMap.clear();
+    {
+        std::unique_lock<std::shared_mutex> Guard(EngineLock);
+        SentinelMap.clear();
+        SentinelByKey.clear();
+        NextSentinelAddr = SENTINEL_BASE_UC;
+    }
     MappedRegions.clear();
-    NextSentinelAddr = SENTINEL_BASE_UC;
     ClearEngineIrql(nullptr);
     ClearEngineMsrs(nullptr);
     ResetPortIoState();
@@ -313,6 +319,7 @@ void UnicornEmu::Shutdown() {
     IoResetPnpAndDeviceInterfaces();
     IoResetCsqAndReinitState();
     IoResetCancelAndCompletionState();
+    IoManager::ResetAsyncPendingState();
     MmResetPagableSectionState();
     ntoskrnl_provider::ResetProviderSubsystems();
     CloseModReadLog();

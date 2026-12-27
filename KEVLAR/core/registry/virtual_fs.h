@@ -57,5 +57,6 @@ void FreeHandle(HANDLE Handle);
 void TrackHostHandlePath(HANDLE HostHandle, const std::wstring& LocalRegPath);
 std::wstring GetTrackedHostPath(HANDLE HostHandle);
 void UntrackHostHandle(HANDLE HostHandle);
+void ResetAll();
 
 }

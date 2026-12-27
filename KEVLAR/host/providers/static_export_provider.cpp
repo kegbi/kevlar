@@ -90,14 +90,17 @@ namespace ntoskrnl_export {
     }
 
     static void InitializeSeExports() {
+        constexpr size_t kSeExportsAllocSize = 0x2000;
+        constexpr size_t kSeExportsTableEnd = 0x400;
+
         uint64_t SepExportsUc = UnicornMem::AllocateVariable(
-            UnicornEmu::PrimaryEngine, 0x1000, "NTOSKRNL.SepExports");
+            UnicornEmu::PrimaryEngine, kSeExportsAllocSize, "NTOSKRNL.SepExports");
         auto* Base = (uint8_t*)UnicornMem::UcToHost(SepExportsUc);
         if (!SepExportsUc || !Base) {
             Logger::Log("{RED}InitializeSeExports: allocation failed{RESET}\n");
             return;
         }
-        memset(Base, 0, 0x1000);
+        memset(Base, 0, kSeExportsAllocSize);
 
         static constexpr uint64_t kPrivBlock0[] = {
             2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 14, 11,
@@ -116,9 +119,12 @@ namespace ntoskrnl_export {
         }
         *(uint64_t*)(Base + 0x228) = 0x24;
 
-        size_t SidCursor = 0x300;
+        size_t SidCursor = kSeExportsTableEnd;
         auto AllocSid = [&](uint8_t SubCount, uint8_t AuthLastByte, DWORD Sub0, DWORD Sub1) -> uint64_t {
-            if (SidCursor + 0x20 > 0x1000) return 0;
+            if (SidCursor + 0x20 > kSeExportsAllocSize) {
+                Logger::Log("{RED}InitializeSeExports: SID arena exhausted at 0x%zx{RESET}\n", SidCursor);
+                return 0;
+            }
             uint8_t* S = Base + SidCursor;
             uint64_t UcSid = SepExportsUc + SidCursor;
             S[0] = 1; // Revision
@@ -175,6 +181,10 @@ namespace ntoskrnl_export {
         PopulateRange(0x180, 0x188, 200);
         PopulateRange(0x1d0, 0x220, 300);
         PopulateRange(0x230, 0x250, 400);
+        // Note: Exact build-specific _SE_EXPORTS offsets beyond 0x250 vary across Windows 10/11 builds.
+        // Populate 0x258..0x3F8 with valid PSIDs so drivers reading extended SID slots do not dereference NULL;
+        // if a specific build has a non-PSID integer/LUID field in this range, override explicitly once confirmed from its PDB.
+        PopulateRange(0x258, 0x3F8, 500);
 
         SeExportsPtr = SepExportsUc;
         Logger::Log("{CYN}InitializeSeExports: PSE_EXPORTS -> UC 0x%llx (SeDebugPrivilege=0x%llx, LocalSystemSid=0x%llx){RESET}\n",

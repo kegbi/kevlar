@@ -35,3 +35,4 @@ NTSTATUS h_ZwFsControlFile(
     ULONG FsControlCode, PVOID InputBuffer, ULONG InputBufferLength, PVOID OutputBuffer, ULONG OutputBufferLength);
 NTSTATUS h_ZwCancelIoFile(HANDLE FileHandle, PVOID IoStatusBlock);
 NTSTATUS h_ZwCancelIoFileEx(HANDLE FileHandle, PVOID IoRequestToCancel, PVOID IoStatusBlock);
+void NtFileResetCatRootState();

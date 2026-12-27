@@ -470,11 +470,70 @@ NTSTATUS DispatchWdmIrpToWdfQueue(uint64_t DevObjUc, uint64_t IrpUc) {
     if (!Sl) return kStatusInvalidDeviceRequest;
 
     UCHAR Mj = Sl->MajorFunction;
+    uint64_t WdmFoUc = (uint64_t)Sl->FileObject;
     uint64_t BindGlobals = 0, QueueH = 0;
+    uint64_t EvtCreate = 0, EvtClose = 0, EvtCleanup = 0;
     AccessObjectConst(DevHandle, [&](const WdfObjectRecord& R) {
         BindGlobals = R.BindGlobals;
         QueueH = R.DefaultQueueHandle;
+        EvtCreate = R.EvtDeviceFileCreate;
+        EvtClose = R.EvtFileClose;
+        EvtCleanup = R.EvtFileCleanup;
     });
+    const bool HasFoConfig = (EvtCreate != 0 || EvtClose != 0 || EvtCleanup != 0);
+
+    if (HasFoConfig) {
+        if (Mj == 0x00) {
+            uint64_t WdfFo = MapOrCreateWdfFileObject(DevHandle, WdmFoUc);
+            if (EvtCreate) {
+                NTSTATUS ReqSt = STATUS_SUCCESS;
+                uint64_t ReqH = CreateObject(
+                    WdfObjKind::Request, BindGlobals, 0, QueueH ? QueueH : DevHandle, &ReqSt,
+                    [&](WdfObjectRecord& R) {
+                        R.IrpUc = IrpUc;
+                        R.ReqDevHandle = DevHandle;
+                        R.ReqQueueHandle = QueueH;
+                        R.ReqFileObject = WdfFo;
+                        R.ReqMajorFunction = Mj;
+                        R.ReqMinorFunction = Sl->MinorFunction;
+                    });
+                if (!ReqH) return kStatusInsufficientResources;
+                // Invoked strictly outside all mutexes.
+                UnicornEmu::InvokeGuestFunction(EvtCreate, DevHandle, ReqH, WdfFo, 0, 3, nullptr, 0);
+                bool Completed = false;
+                NTSTATUS FinalSt = (NTSTATUS)kStatusPending;
+                AccessObjectConst(ReqH, [&](const WdfObjectRecord& R) {
+                    Completed = (R.ReqCompleted != 0);
+                    if (Completed) FinalSt = R.ReqCompletionStatus;
+                });
+                return Completed ? FinalSt : (NTSTATUS)kStatusPending;
+            }
+        } else if (Mj == 0x12) {
+            uint64_t WdfFo = LookupWdfFileObject(WdmFoUc);
+            if (EvtCleanup && WdfFo) {
+                // Invoked strictly outside all mutexes.
+                UnicornEmu::InvokeGuestFunction(EvtCleanup, WdfFo, 0, 0, 0, 1, nullptr, 0);
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+                Irp->IoStatus.Information = 0;
+                h_IofCompleteRequest((void*)IrpUc, 0);
+                return STATUS_SUCCESS;
+            }
+        } else if (Mj == 0x02) {
+            uint64_t WdfFo = LookupWdfFileObject(WdmFoUc);
+            if (WdfFo) {
+                if (EvtClose) {
+                    // Invoked strictly outside all mutexes.
+                    UnicornEmu::InvokeGuestFunction(EvtClose, WdfFo, 0, 0, 0, 1, nullptr, 0);
+                }
+                UnmapWdfFileObject(WdmFoUc);
+                DeleteObjectTree(WdfFo, true);
+                Irp->IoStatus.Status = STATUS_SUCCESS;
+                Irp->IoStatus.Information = 0;
+                h_IofCompleteRequest((void*)IrpUc, 0);
+                return STATUS_SUCCESS;
+            }
+        }
+    }
 
     if (!QueueH) {
         if (Mj == 0x00 || Mj == 0x02 || Mj == 0x12) {
@@ -499,7 +558,8 @@ NTSTATUS DispatchWdmIrpToWdfQueue(uint64_t DevObjUc, uint64_t IrpUc) {
             R.IrpUc = IrpUc;
             R.ReqDevHandle = DevHandle;
             R.ReqQueueHandle = QueueH;
-            R.ReqFileObject = (uint64_t)Sl->FileObject;
+            uint64_t ExistingWdfFo = HasFoConfig ? LookupWdfFileObject(WdmFoUc) : 0;
+            R.ReqFileObject = ExistingWdfFo ? ExistingWdfFo : WdmFoUc;
             R.ReqMajorFunction = Mj;
             R.ReqMinorFunction = Sl->MinorFunction;
             if (Mj == 0x0E || Mj == 0x0F) {
