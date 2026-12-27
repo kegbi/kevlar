@@ -449,16 +449,6 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
             Logger::Log("{RED}CreateEngine: RDTSCP hook failed: %s{RESET}\n", uc_strerror(RdtscErr));
         }
 
-        if (MsrCodeInterceptEnabled) {
-            uc_err MsrHookErr = uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)Hooks::OnMsrFallback, nullptr,
-                DRIVER_BASE_UC, DRIVER_BASE_UC + 0x10000000ULL - 1);
-            if (MsrHookErr == UC_ERR_OK) {
-                Logger::Log("{GRN}CreateEngine: MSR fallback hook active for driver range{RESET}\n");
-            } else {
-                Logger::Log("{RED}CreateEngine: MSR fallback hook failed: %s{RESET}\n", uc_strerror(MsrHookErr));
-            }
-        }
-
         if (!MappedSysMods.empty()) {
             Logger::Log("{GRN}CreateEngine: installed OnSysModExec for %llu system modules + RDTSC/RDTSCP{RESET}\n",
                 (uint64_t)MappedSysMods.size());

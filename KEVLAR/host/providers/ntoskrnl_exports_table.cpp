@@ -443,6 +443,8 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("ExUnregisterExtension", h_ExUnregisterExtension);
     Provider::AddFuncImpl("KseRegisterShim", h_KseRegisterShim);
     Provider::AddFuncImpl("DbgSetDebugFilterState", h_DbgSetDebugFilterState);
+    Provider::AddFuncImpl("ZwAlertThread", h_ZwAlertThread);
+    Provider::AddFuncImpl("NtAlertThread", h_ZwAlertThread);
     Provider::AddFuncImpl("IoAllocateWorkItem", h_IoAllocateWorkItem);
     Provider::AddFuncImpl("IoFreeWorkItem", h_IoFreeWorkItem);
     Provider::AddFuncImpl("IoQueueWorkItem", h_IoQueueWorkItem);

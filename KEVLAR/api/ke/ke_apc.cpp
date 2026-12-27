@@ -2,6 +2,7 @@
 #include "ke_apc.h"
 #include "ke_misc.h"
 #include "ke_event.h"
+#include "api/ps/ps_process.h"
 #include "core/process/unicorn_threading.h"
 #include <atomic>
 #include <deque>
@@ -616,6 +617,26 @@ BOOLEAN h_KeAlertThread(void* Thread, uint8_t AlertMode) {
     Logger::Log("{MAG}\tKeAlertThread: thread=0x%llx mode=%u -> prev=%u{RESET}\n",
         TargetThreadUc, (unsigned)Mode, (unsigned)PrevAlerted);
     return PrevAlerted;
+}
+
+NTSTATUS h_ZwAlertThread(HANDLE ThreadHandle) {
+    uint64_t TargetThreadUc = 0;
+    const uint64_t RawHandle = (uint64_t)(uintptr_t)ThreadHandle;
+    if (RawHandle == (uint64_t)(int64_t)-2 || RawHandle == 0xFFFFFFFFFFFFFFFEULL) {
+        TargetThreadUc = UnicornThread::GetCurrentEthreadUc();
+    } else if (uint64_t Obj = (uint64_t)HandleManager::GetKernelObject((uintptr_t)ThreadHandle)) {
+        TargetThreadUc = Obj;
+    } else {
+        uint64_t Tid = 0;
+        if (!LookupSyntheticThreadByHandle(ThreadHandle, TargetThreadUc, Tid) || !TargetThreadUc) {
+            return (NTSTATUS)0xC0000008L; // STATUS_INVALID_HANDLE
+        }
+    }
+    if (!TargetThreadUc) {
+        return (NTSTATUS)0xC0000008L;
+    }
+    h_KeAlertThread((void*)TargetThreadUc, 0 /*KernelMode*/);
+    return STATUS_SUCCESS;
 }
 
 HANDLE KeGetCurrentThreadApcWakeEvent() {

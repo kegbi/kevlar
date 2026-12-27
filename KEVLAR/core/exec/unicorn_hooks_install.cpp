@@ -240,16 +240,9 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
 
     if (!UnicornEmu::RdmsrInsnHookSupported || !UnicornEmu::WrmsrInsnHookSupported) {
         UnicornEmu::MsrCodeInterceptEnabled = true;
-        uc_hook MsrFallbackHook;
-        uc_err MsrFallbackErr = uc_hook_add(Uc, &MsrFallbackHook, UC_HOOK_CODE, (void*)Hooks::OnMsrFallback, nullptr,
-            DRIVER_BASE_UC, DRIVER_BASE_UC + 0x10000000ULL - 1);
-        if (MsrFallbackErr == UC_ERR_OK) {
-            Logger::Log("{GRN}MSR fallback code hook installed (rdmsr=%d wrmsr=%d){RESET}\n",
-                UnicornEmu::RdmsrInsnHookSupported ? 1 : 0,
-                UnicornEmu::WrmsrInsnHookSupported ? 1 : 0);
-        } else {
-            Logger::Log("{RED}MSR fallback code hook failed: %s{RESET}\n", uc_strerror(MsrFallbackErr));
-        }
+        Logger::Log("{GRN}Lazy per-site MSR interception enabled via OnBatchBlock (rdmsr=%d wrmsr=%d){RESET}\n",
+            UnicornEmu::RdmsrInsnHookSupported ? 1 : 0,
+            UnicornEmu::WrmsrInsnHookSupported ? 1 : 0);
     }
 
     if (DiagnosticHooksEnabled) {
@@ -549,6 +542,19 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, CodePtr, RawLen, &Instr, Ops)) || Instr.length == 0)
                 return;
+            if ((!UnicornEmu::RdmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR) ||
+                (!UnicornEmu::WrmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR)) {
+                const bool IsRead = (Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR);
+                if (IsRead) Hooks::OnRdmsr(Uc, nullptr);
+                else Hooks::OnWrmsr(Uc, nullptr);
+                if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
+                    return;
+                uint64_t NextRip = Addr + Instr.length;
+                uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
+                UnicornEmu::GetPendingSehResume() = { true, NextRip, false };
+                uc_emu_stop(Uc);
+                return;
+            }
             if (Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
                 Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
                 Instr.mnemonic == ZYDIS_MNEMONIC_CLTS ||
@@ -741,27 +747,19 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             uint32_t ClampedSize = (Size > 0 && Size <= 4096) ? Size : 16;
             static thread_local uc_engine* sLastScanUc = nullptr;
             static thread_local uint64_t sLastResetEpoch = 0;
-            static thread_local std::unordered_set<uint64_t> sScannedTbs;
-            static thread_local std::unordered_map<uint64_t, uint32_t> BbInsnCache;
+            static thread_local std::unordered_map<uint64_t, uint32_t> sBbCache;
             const uint64_t CurResetEpoch = gCr8ResetEpoch.load(std::memory_order_acquire);
             if (sLastScanUc != Uc || sLastResetEpoch != CurResetEpoch) {
                 sLastScanUc = Uc;
                 sLastResetEpoch = CurResetEpoch;
-                sScannedTbs.clear();
-                BbInsnCache.clear();
+                sBbCache.clear();
             }
             const uint64_t ScanKey = Addr ^ ((uint64_t)ClampedSize << 48);
-            const bool NeedCr8Scan = (ClampedSize >= 2) && !sScannedTbs.contains(ScanKey);
-            bool NeedInsnCount = false;
-            uint32_t BlockInsns = 1;
-            if (KevlarGlobal::MaxInsns == 0) {
-                auto It = BbInsnCache.find(ScanKey);
-                if (It != BbInsnCache.end()) {
-                    BlockInsns = It->second;
-                } else {
-                    NeedInsnCount = true;
-                }
-            }
+            auto CacheIt = sBbCache.find(ScanKey);
+            const bool CacheHit = (CacheIt != sBbCache.end());
+            const bool NeedCr8Scan = (ClampedSize >= 2) && !CacheHit;
+            const bool NeedInsnCount = (KevlarGlobal::MaxInsns == 0) && !CacheHit;
+            uint32_t BlockInsns = CacheHit ? CacheIt->second : 1u;
 
             uint8_t LocalBuf[4096];
             uint32_t ResolvedLen = 0;
@@ -770,16 +768,15 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 HostCode = ResolveContiguousCodeSpan(Uc, Addr, ClampedSize, LocalBuf, sizeof(LocalBuf), ResolvedLen);
             }
 
-            // Zero-patch inline CR8, Ring-0 special, and VEX-128/VZERO* instruction discovery (cached per TB).
+            // Zero-patch inline CR8, lazy MSR, Ring-0 special, and VEX-128/VZERO* discovery (cached per TB).
             if (NeedCr8Scan && HostCode && ResolvedLen >= 2) {
-                if (sScannedTbs.size() > 65536) sScannedTbs.clear();
-                sScannedTbs.insert(ScanKey);
                 bool MaybeSpecial = false;
                 for (uint32_t I = 0; I + 1 < ResolvedLen; ++I) {
                     if (HostCode[I] == 0x0Fu) {
                         uint8_t Op2 = HostCode[I + 1];
                         if (Op2 == 0x20u || Op2 == 0x22u || Op2 == 0x01u || Op2 == 0x06u ||
-                            Op2 == 0x08u || Op2 == 0x09u || Op2 == 0x33u || Op2 == 0x38u) {
+                            Op2 == 0x08u || Op2 == 0x09u || Op2 == 0x30u || Op2 == 0x32u ||
+                            Op2 == 0x33u || Op2 == 0x38u) {
                             MaybeSpecial = true;
                             break;
                         }
@@ -800,6 +797,9 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                             ((Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                               (Ops[0].reg.value == ZYDIS_REGISTER_CR8 || Ops[0].reg.value == ZYDIS_REGISTER_CR3)) ||
                              (Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].reg.value == ZYDIS_REGISTER_CR8)));
+                        const bool IsLazyMsr =
+                            (!UnicornEmu::RdmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR) ||
+                            (!UnicornEmu::WrmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR);
                         const bool IsSpecialSysInsn = (
                             Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
                             Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
@@ -810,7 +810,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                             Instr.mnemonic == ZYDIS_MNEMONIC_RDPMC ||
                             Instr.mnemonic == ZYDIS_MNEMONIC_INVPCID ||
                             IsInterceptedVexInsn(Instr, Ops));
-                        if (IsMovCr8 || IsSpecialSysInsn) {
+                        if (IsMovCr8 || IsLazyMsr || IsSpecialSysInsn) {
                             uint64_t Cr8Va = Addr + Off;
                             bool NeedInstall = false;
                             {
@@ -832,6 +832,8 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                         Off += Instr.length;
                     }
                     if (AddedNewCr8Hook) {
+                        if (sBbCache.size() > 65536) sBbCache.clear();
+                        sBbCache[ScanKey] = BlockInsns;
                         uc_ctl_remove_cache(Uc, Addr, Addr + ResolvedLen);
                         UnicornEmu::GetPendingSehResume().Active = true;
                         UnicornEmu::GetPendingSehResume().TargetRip = Addr;
@@ -841,27 +843,27 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 }
             }
 
-            if (KevlarGlobal::MaxInsns == 0) {
-                if (NeedInsnCount) {
-                    if (HostCode && ResolvedLen > 0) {
-                        uint32_t Decoded = 0;
-                        uint32_t Off = 0;
-                        ZydisDecodedInstruction Instr;
-                        ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
-                        while (Off < ResolvedLen) {
-                            if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, HostCode + Off, ResolvedLen - Off, &Instr, Ops)) && Instr.length > 0) {
-                                Decoded++;
-                                Off += Instr.length;
-                            } else {
-                                Decoded++;
-                                break;
-                            }
+            if (!CacheHit) {
+                if (NeedInsnCount && HostCode && ResolvedLen > 0) {
+                    uint32_t Decoded = 0;
+                    uint32_t Off = 0;
+                    ZydisDecodedInstruction Instr;
+                    ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
+                    while (Off < ResolvedLen) {
+                        if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, HostCode + Off, ResolvedLen - Off, &Instr, Ops)) && Instr.length > 0) {
+                            Decoded++;
+                            Off += Instr.length;
+                        } else {
+                            Decoded++;
+                            break;
                         }
-                        if (Decoded > 0) BlockInsns = Decoded;
                     }
-                    if (BbInsnCache.size() > 65536) BbInsnCache.clear();
-                    BbInsnCache[ScanKey] = BlockInsns;
+                    if (Decoded > 0) BlockInsns = Decoded;
                 }
+                if (sBbCache.size() > 65536) sBbCache.clear();
+                sBbCache[ScanKey] = BlockInsns;
+            }
+            if (KevlarGlobal::MaxInsns == 0) {
                 KevlarTelemetry::Get().TotalInsns.fetch_add(BlockInsns, std::memory_order_relaxed);
             }
             if (KevlarGlobal::BbRingCapacity > 0) {

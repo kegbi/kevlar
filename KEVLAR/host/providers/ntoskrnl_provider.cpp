@@ -41,6 +41,14 @@
 #include "api/ps/se_token.h"
 #include "api/ps/se_sddl.h"
 #include "api/ps/se_security_ops.h"
+#include "api/ps/ci_hal_counters.h"
+#include "api/ke/ke_cpu_pmu.h"
+#include "api/ps/ob_se_ext.h"
+#include "api/mm/mm_ex_ext.h"
+#include "api/rtl/rtl_generic_ext.h"
+#include "api/io/io_misc_ext.h"
+#include "api/etw/io_wmi_power.h"
+#include "api/nt/nt_ktm.h"
 #include "api/ob/cm_callback.h"
 #include "core/debug/dbg_misc.h"
 #include "core/debug/dbg_bugcheck.h"
@@ -670,6 +678,14 @@ void ntoskrnl_provider::RegisterExtraStubs() {
     NetNmr::RegisterExports();
     NetWfpWsk::RegisterExports();
     NtRegNotify::RegisterExports();
+    CiHalCounters::RegisterExports();
+    KeCpuPmu::RegisterExports();
+    ObSeExt::RegisterExports();
+    MmExExt::RegisterExports();
+    RtlGenericExt::RegisterExports();
+    IoMiscExt::RegisterExports();
+    IoWmiPower::RegisterExports();
+    NtKtm::RegisterExports();
 }
 
 void ntoskrnl_provider::ResetProviderSubsystems() {
@@ -698,6 +714,14 @@ void ntoskrnl_provider::ResetProviderSubsystems() {
     FltPushLockName::ResetAll();
     PsSiloPrefix::ResetAll();
     SeSecurityOps::ResetAll();
+    CiHalCounters::ResetAll();
+    KeCpuPmu::ResetAll();
+    ObSeExt::ResetAll();
+    MmExExt::ResetAll();
+    RtlGenericExt::ResetAll();
+    IoMiscExt::ResetAll();
+    IoWmiPower::ResetAll();
+    NtKtm::ResetAll();
     IoRemoveLockWdm::ResetAll();
     IoDriverExt::ResetAll();
     IoDmaPoFx::ResetAll();

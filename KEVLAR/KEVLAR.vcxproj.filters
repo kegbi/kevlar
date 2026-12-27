@@ -270,6 +270,9 @@
     <ClCompile Include="api\ke\ke_misc.cpp">
       <Filter>api\ke</Filter>
     </ClCompile>
+    <ClCompile Include="api\ke\ke_cpu_pmu.cpp">
+      <Filter>api\ke</Filter>
+    </ClCompile>
     <ClCompile Include="api\ke\ke_affinity_bound.cpp">
       <Filter>api\ke</Filter>
     </ClCompile>
@@ -306,6 +309,9 @@
     <ClCompile Include="api\etw\wpp_wmi.cpp">
       <Filter>api\etw</Filter>
     </ClCompile>
+    <ClCompile Include="api\etw\io_wmi_power.cpp">
+      <Filter>api\etw</Filter>
+    </ClCompile>
     <ClCompile Include="api\mm\mm_pool.cpp">
       <Filter>api\mm</Filter>
     </ClCompile>
@@ -316,6 +322,9 @@
       <Filter>api\mm</Filter>
     </ClCompile>
     <ClCompile Include="api\mm\mm_pagable_verifier.cpp">
+      <Filter>api\mm</Filter>
+    </ClCompile>
+    <ClCompile Include="api\mm\mm_ex_ext.cpp">
       <Filter>api\mm</Filter>
     </ClCompile>
     <ClCompile Include="api\io\io_device.cpp">
@@ -346,6 +355,9 @@
       <Filter>api\io</Filter>
     </ClCompile>
     <ClCompile Include="api\io\io_workitem.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
+    <ClCompile Include="api\io\io_misc_ext.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
     <ClCompile Include="api\io\flt_filter.cpp">
@@ -387,6 +399,9 @@
     <ClCompile Include="api\nt\nt_section.cpp">
       <Filter>api\nt</Filter>
     </ClCompile>
+    <ClCompile Include="api\nt\nt_ktm.cpp">
+      <Filter>api\nt</Filter>
+    </ClCompile>
     <ClCompile Include="api\ps\ps_process.cpp">
       <Filter>api\ps</Filter>
     </ClCompile>
@@ -403,6 +418,12 @@
       <Filter>api\ps</Filter>
     </ClCompile>
     <ClCompile Include="api\ps\se_security_ops.cpp">
+      <Filter>api\ps</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ps\ci_hal_counters.cpp">
+      <Filter>api\ps</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ps\ob_se_ext.cpp">
       <Filter>api\ps</Filter>
     </ClCompile>
     <ClCompile Include="api\cng\cng_bcrypt.cpp">
@@ -448,6 +469,9 @@
       <Filter>api\rtl</Filter>
     </ClCompile>
     <ClCompile Include="api\rtl\rtl_ver_crt.cpp">
+      <Filter>api\rtl</Filter>
+    </ClCompile>
+    <ClCompile Include="api\rtl\rtl_generic_ext.cpp">
       <Filter>api\rtl</Filter>
     </ClCompile>
     <ClCompile Include="api\rtl\crt_string.cpp">
@@ -635,6 +659,9 @@
     <ClInclude Include="api\ke\ke_misc.h">
       <Filter>api\ke</Filter>
     </ClInclude>
+    <ClInclude Include="api\ke\ke_cpu_pmu.h">
+      <Filter>api\ke</Filter>
+    </ClInclude>
     <ClInclude Include="api\ex\ex_pool.h">
       <Filter>api\ex</Filter>
     </ClInclude>
@@ -665,6 +692,9 @@
     <ClInclude Include="api\etw\wpp_wmi.h">
       <Filter>api\etw</Filter>
     </ClInclude>
+    <ClInclude Include="api\etw\io_wmi_power.h">
+      <Filter>api\etw</Filter>
+    </ClInclude>
     <ClInclude Include="api\mm\mm_pool.h">
       <Filter>api\mm</Filter>
     </ClInclude>
@@ -672,6 +702,9 @@
       <Filter>api\mm</Filter>
     </ClInclude>
     <ClInclude Include="api\mm\mm_virtual.h">
+      <Filter>api\mm</Filter>
+    </ClInclude>
+    <ClInclude Include="api\mm\mm_ex_ext.h">
       <Filter>api\mm</Filter>
     </ClInclude>
     <ClInclude Include="api\io\io_device.h">
@@ -684,6 +717,9 @@
       <Filter>api\io</Filter>
     </ClInclude>
     <ClInclude Include="api\io\io_removelock_wdm.h">
+      <Filter>api\io</Filter>
+    </ClInclude>
+    <ClInclude Include="api\io\io_misc_ext.h">
       <Filter>api\io</Filter>
     </ClInclude>
     <ClInclude Include="api\io\flt_filter.h">
@@ -710,6 +746,9 @@
     <ClInclude Include="api\nt\nt_reg_notify.h">
       <Filter>api\nt</Filter>
     </ClInclude>
+    <ClInclude Include="api\nt\nt_ktm.h">
+      <Filter>api\nt</Filter>
+    </ClInclude>
     <ClInclude Include="api\nt\nt_memory.h">
       <Filter>api\nt</Filter>
     </ClInclude>
@@ -732,6 +771,12 @@
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\ps\se_security_ops.h">
+      <Filter>api\ps</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ps\ci_hal_counters.h">
+      <Filter>api\ps</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ps\ob_se_ext.h">
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\cng\cng_bcrypt.h">
@@ -768,6 +813,9 @@
       <Filter>api\rtl</Filter>
     </ClInclude>
     <ClInclude Include="api\rtl\rtl_ver_crt.h">
+      <Filter>api\rtl</Filter>
+    </ClInclude>
+    <ClInclude Include="api\rtl\rtl_generic_ext.h">
       <Filter>api\rtl</Filter>
     </ClInclude>
     <ClInclude Include="api\rtl\crt_string.h">

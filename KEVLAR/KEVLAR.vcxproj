@@ -177,6 +177,7 @@
     <ClCompile Include="api\ke\ke_timer.cpp" />
     <ClCompile Include="api\ke\ke_sync.cpp" />
     <ClCompile Include="api\ke\ke_misc.cpp" />
+    <ClCompile Include="api\ke\ke_cpu_pmu.cpp" />
     <ClCompile Include="api\ex\ex_pool.cpp" />
     <ClCompile Include="api\ex\ex_sync.cpp" />
     <ClCompile Include="api\ex\ex_pushlock.cpp" />
@@ -188,10 +189,12 @@
     <ClCompile Include="api\etw\etw_trace.cpp" />
     <ClCompile Include="api\etw\pcw_counters.cpp" />
     <ClCompile Include="api\etw\wpp_wmi.cpp" />
+    <ClCompile Include="api\etw\io_wmi_power.cpp" />
     <ClCompile Include="api\mm\mm_pool.cpp" />
     <ClCompile Include="api\mm\mm_mdl.cpp" />
     <ClCompile Include="api\mm\mm_virtual.cpp" />
     <ClCompile Include="api\mm\mm_pagable_verifier.cpp" />
+    <ClCompile Include="api\mm\mm_ex_ext.cpp" />
     <ClCompile Include="api\io\io_device.cpp" />
     <ClCompile Include="api\io\io_dma_pofx.cpp" />
     <ClCompile Include="api\io\io_driver_ext.cpp" />
@@ -202,6 +205,7 @@
     <ClCompile Include="api\io\io_removelock_wdm.cpp" />
     <ClCompile Include="api\io\io_csq_reinit.cpp" />
     <ClCompile Include="api\io\io_workitem.cpp" />
+    <ClCompile Include="api\io\io_misc_ext.cpp" />
     <ClCompile Include="api\io\flt_filter.cpp" />
     <ClCompile Include="api\io\flt_comm_and_context.cpp" />
     <ClCompile Include="api\io\flt_ecp_and_info.cpp" />
@@ -215,12 +219,15 @@
     <ClCompile Include="api\nt\nt_memory.cpp" />
     <ClCompile Include="api\nt\nt_memory_phys.cpp" />
     <ClCompile Include="api\nt\nt_section.cpp" />
+    <ClCompile Include="api\nt\nt_ktm.cpp" />
     <ClCompile Include="api\ps\ps_process.cpp" />
     <ClCompile Include="api\ps\ps_notify.cpp" />
     <ClCompile Include="api\ps\ps_silo_prefix.cpp" />
     <ClCompile Include="api\ps\se_token.cpp" />
     <ClCompile Include="api\ps\se_sddl.cpp" />
     <ClCompile Include="api\ps\se_security_ops.cpp" />
+    <ClCompile Include="api\ps\ci_hal_counters.cpp" />
+    <ClCompile Include="api\ps\ob_se_ext.cpp" />
     <ClCompile Include="api\cng\cng_bcrypt.cpp" />
     <ClCompile Include="api\tbs\tbs_tpm.cpp" />
     <ClCompile Include="api\tbs\tbs_tpm_commands.cpp" />
@@ -236,6 +243,7 @@
     <ClCompile Include="api\rtl\rtl_bitmap_avl.cpp" />
     <ClCompile Include="api\rtl\rtl_rbtree_hash.cpp" />
     <ClCompile Include="api\rtl\rtl_ver_crt.cpp" />
+    <ClCompile Include="api\rtl\rtl_generic_ext.cpp" />
     <ClCompile Include="api\rtl\crt_string.cpp" />
     <ClCompile Include="api\wdf\wdf_loader.cpp" />
     <ClCompile Include="api\wdf\wdf_core.cpp" />
@@ -299,6 +307,7 @@
     <ClInclude Include="api\ke\ke_timer.h" />
     <ClInclude Include="api\ke\ke_sync.h" />
     <ClInclude Include="api\ke\ke_misc.h" />
+    <ClInclude Include="api\ke\ke_cpu_pmu.h" />
     <ClInclude Include="api\ex\ex_pool.h" />
     <ClInclude Include="api\ex\ex_sync.h" />
     <ClInclude Include="api\ex\ex_pushlock.h" />
@@ -309,13 +318,16 @@
     <ClInclude Include="api\etw\etw_trace.h" />
     <ClInclude Include="api\etw\pcw_counters.h" />
     <ClInclude Include="api\etw\wpp_wmi.h" />
+    <ClInclude Include="api\etw\io_wmi_power.h" />
     <ClInclude Include="api\mm\mm_pool.h" />
     <ClInclude Include="api\mm\mm_mdl.h" />
     <ClInclude Include="api\mm\mm_virtual.h" />
+    <ClInclude Include="api\mm\mm_ex_ext.h" />
     <ClInclude Include="api\io\io_device.h" />
     <ClInclude Include="api\io\io_dma_pofx.h" />
     <ClInclude Include="api\io\io_driver_ext.h" />
     <ClInclude Include="api\io\io_removelock_wdm.h" />
+    <ClInclude Include="api\io\io_misc_ext.h" />
     <ClInclude Include="api\io\flt_filter.h" />
     <ClInclude Include="api\io\flt_internal.h" />
     <ClInclude Include="api\io\flt_ecp_and_info.h" />
@@ -324,6 +336,7 @@
     <ClInclude Include="api\nt\nt_file.h" />
     <ClInclude Include="api\nt\nt_registry.h" />
     <ClInclude Include="api\nt\nt_reg_notify.h" />
+    <ClInclude Include="api\nt\nt_ktm.h" />
     <ClInclude Include="api\nt\nt_memory.h" />
     <ClInclude Include="api\nt\nt_memory_internal.h" />
     <ClInclude Include="api\ps\ps_process.h" />
@@ -332,6 +345,8 @@
     <ClInclude Include="api\ps\se_token.h" />
     <ClInclude Include="api\ps\se_sddl.h" />
     <ClInclude Include="api\ps\se_security_ops.h" />
+    <ClInclude Include="api\ps\ci_hal_counters.h" />
+    <ClInclude Include="api\ps\ob_se_ext.h" />
     <ClInclude Include="api\cng\cng_bcrypt.h" />
     <ClInclude Include="api\tbs\tbs_tpm.h" />
     <ClInclude Include="api\tbs\tbs_tpm_internal.h" />
@@ -344,6 +359,7 @@
     <ClInclude Include="api\rtl\rtl_bitmap_avl.h" />
     <ClInclude Include="api\rtl\rtl_rbtree_hash.h" />
     <ClInclude Include="api\rtl\rtl_ver_crt.h" />
+    <ClInclude Include="api\rtl\rtl_generic_ext.h" />
     <ClInclude Include="api\rtl\crt_string.h" />
     <ClInclude Include="api\wdf\wdf_func_enum.h" />
     <ClInclude Include="api\wdf\wdf_loader.h" />

@@ -12,6 +12,19 @@
 #include <Logger/Logger.h>
 #include <algorithm>
 #include <malloc.h>
+#include <unordered_set>
+
+namespace {
+std::mutex gTransientEnginesMu;
+std::unordered_set<uc_engine*> gActiveTransientEngines;
+} // namespace
+
+void UnicornEmu::StopAllActiveTransientEngines() {
+    std::lock_guard<std::mutex> G(gTransientEnginesMu);
+    for (uc_engine* E : gActiveTransientEngines) {
+        if (E) uc_emu_stop(E);
+    }
+}
 
 uint64_t UnicornEmu::MapRegion(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, uint32_t Perms, const char* Name) {
     uint64_t AlignedSize = (Size + 0xFFF) & ~0xFFFULL;
@@ -253,6 +266,18 @@ bool UnicornEmu::InvokeGuestFunction(
     GetPendingSehResume() = {};
     GetPendingSseFault() = {};
     InsnEmulator::GetPendingInsnFault() = {};
+
+    struct ScopedTransientTrack {
+        uc_engine* E;
+        explicit ScopedTransientTrack(uc_engine* Engine) : E(Engine) {
+            std::lock_guard<std::mutex> G(gTransientEnginesMu);
+            gActiveTransientEngines.insert(E);
+        }
+        ~ScopedTransientTrack() {
+            std::lock_guard<std::mutex> G(gTransientEnginesMu);
+            gActiveTransientEngines.erase(E);
+        }
+    } TransientTrack(CallUc);
 
     uint64_t CurRip = RoutineUc;
     bool Ok = true;

@@ -114,6 +114,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ke/ke_timer.cpp
     KEVLAR/api/ke/ke_sync.cpp
     KEVLAR/api/ke/ke_misc.cpp
+    KEVLAR/api/ke/ke_cpu_pmu.cpp
+    KEVLAR/api/ke/ke_cpu_pmu.h
     KEVLAR/api/ex/ex_pool.cpp
     KEVLAR/api/ex/ex_sync.cpp
     KEVLAR/api/ex/ex_pushlock.cpp
@@ -126,10 +128,14 @@ set(KEVLAR_SOURCES
     KEVLAR/api/etw/pcw_counters.cpp
     KEVLAR/api/etw/pcw_counters.h
     KEVLAR/api/etw/wpp_wmi.cpp
+    KEVLAR/api/etw/io_wmi_power.cpp
+    KEVLAR/api/etw/io_wmi_power.h
     KEVLAR/api/mm/mm_pool.cpp
     KEVLAR/api/mm/mm_mdl.cpp
     KEVLAR/api/mm/mm_virtual.cpp
     KEVLAR/api/mm/mm_pagable_verifier.cpp
+    KEVLAR/api/mm/mm_ex_ext.cpp
+    KEVLAR/api/mm/mm_ex_ext.h
     KEVLAR/api/io/io_device.cpp
     KEVLAR/api/io/io_dma_pofx.cpp
     KEVLAR/api/io/io_dma_pofx.h
@@ -142,6 +148,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/io/io_removelock_wdm.cpp
     KEVLAR/api/io/io_csq_reinit.cpp
     KEVLAR/api/io/io_workitem.cpp
+    KEVLAR/api/io/io_misc_ext.cpp
+    KEVLAR/api/io/io_misc_ext.h
     KEVLAR/api/io/flt_filter.cpp
     KEVLAR/api/io/flt_comm_and_context.cpp
     KEVLAR/api/io/flt_ecp_and_info.cpp
@@ -157,12 +165,18 @@ set(KEVLAR_SOURCES
     KEVLAR/api/nt/nt_memory.cpp
     KEVLAR/api/nt/nt_memory_phys.cpp
     KEVLAR/api/nt/nt_section.cpp
+    KEVLAR/api/nt/nt_ktm.cpp
+    KEVLAR/api/nt/nt_ktm.h
     KEVLAR/api/ps/ps_process.cpp
     KEVLAR/api/ps/ps_notify.cpp
     KEVLAR/api/ps/ps_silo_prefix.cpp
     KEVLAR/api/ps/se_token.cpp
     KEVLAR/api/ps/se_sddl.cpp
     KEVLAR/api/ps/se_security_ops.cpp
+    KEVLAR/api/ps/ci_hal_counters.cpp
+    KEVLAR/api/ps/ci_hal_counters.h
+    KEVLAR/api/ps/ob_se_ext.cpp
+    KEVLAR/api/ps/ob_se_ext.h
     KEVLAR/api/cng/cng_bcrypt.cpp
     KEVLAR/api/tbs/tbs_tpm.cpp
     KEVLAR/api/tbs/tbs_tpm_commands.cpp
@@ -180,6 +194,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/rtl/rtl_rbtree_hash.h
     KEVLAR/api/rtl/rtl_ver_crt.cpp
     KEVLAR/api/rtl/rtl_ver_crt.h
+    KEVLAR/api/rtl/rtl_generic_ext.cpp
+    KEVLAR/api/rtl/rtl_generic_ext.h
     KEVLAR/api/rtl/crt_string.cpp
     KEVLAR/api/wdf/wdf_loader.cpp
     KEVLAR/api/wdf/wdf_core.cpp

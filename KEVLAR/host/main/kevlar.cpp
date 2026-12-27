@@ -364,6 +364,7 @@ int main(int Argc, char* Argv[]) {
                             if (Ctx && Ctx->Running && Ctx->Engine) uc_emu_stop(Ctx->Engine);
                         }
                     }
+                    UnicornEmu::StopAllActiveTransientEngines();
                     for (int WaitIdx = 0; WaitIdx < 20 && WatchdogActive.load(std::memory_order_acquire); ++WaitIdx) {
                         Sleep(10);
                     }
@@ -427,10 +428,6 @@ int main(int Argc, char* Argv[]) {
             (uint32_t)EntryStatus < 0x80000000u &&
             !KevlarGlobal::StopRequested;
         IoDispatchDriverReinitializationRoutines(EntrySucceeded);
-    }
-
-    if (EntryDone) {
-        WatchdogActive.store(false, std::memory_order_release);
     }
 
     if ((KevlarGlobal::LoadSnapshotDir.empty() || KevlarGlobal::ResumeSnapshot) && !KevlarGlobal::StopRequested) {

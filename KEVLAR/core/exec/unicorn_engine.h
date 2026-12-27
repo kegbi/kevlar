@@ -158,6 +158,7 @@ void ResolveNtoskrnlIat(uc_engine* Uc = nullptr);
 bool StartEmulation(uc_engine* Uc, uint64_t EntryPoint);
 bool ResumeEmulationFromSnapshot(uc_engine* Uc, uint64_t ResumeRip);
 void StopEmulation(uc_engine* Uc);
+void StopAllActiveTransientEngines();
 std::string DisassembleAt(uc_engine* Uc, uint64_t Addr);
 
 namespace Hooks {

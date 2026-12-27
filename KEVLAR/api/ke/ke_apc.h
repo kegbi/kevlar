@@ -29,6 +29,7 @@ PVOID h_KeFlushQueueApc(_KTHREAD* Thread, uint8_t ApcMode);
 
 BOOLEAN h_KeTestAlertThread(uint8_t AlertMode);
 BOOLEAN h_KeAlertThread(void* Thread, uint8_t AlertMode);
+NTSTATUS h_ZwAlertThread(HANDLE ThreadHandle);
 
 NTSTATUS h_ZwDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval);
 NTSTATUS h_ZwWaitForMultipleObjects(
