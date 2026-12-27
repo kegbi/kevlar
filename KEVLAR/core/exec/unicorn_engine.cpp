@@ -374,6 +374,7 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
         Logger::Log("{RED}CreateEngine uc_open failed: %s{RESET}\n", uc_strerror(Err));
         return nullptr;
     }
+    ClearCr8HookSitesForEngine(Uc);
 
     Err = (uc_err)uc_ctl_tlb_mode(Uc, UC_TLB_VIRTUAL);
     if (Err != UC_ERR_OK) {

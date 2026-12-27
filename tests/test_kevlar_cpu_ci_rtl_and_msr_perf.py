@@ -645,6 +645,106 @@ class TestCpuCiRtlAndMsrPerf(KevlarTestBase):
             self.assertEqual(summary.get("seh_count", 0), 0, f"summary={summary}")
             self.assertEqual(summary.get("unimplemented_stubs", []), [], f"summary={summary}")
 
+    def test_concurrent_worker_and_ipi_broadcast(self) -> None:
+        imports = [
+            "PsCreateSystemThread",
+            "KeIpiGenericCall",
+            "KeDelayExecutionThread",
+            "ZwAlertThread",
+            "ZwWaitForSingleObject",
+            "ZwClose",
+        ]
+        data = bytearray(0x1000)
+        # +0x000: ThreadHandle (8B)
+        # +0x010: StopFlag (8B)
+        # +0x020: IpiCount (8B)
+        # +0x030: DelayInterval = -100000 (10ms)
+        struct.pack_into("<q", data, 0x030, -100000)
+        # +0x040: WaitTimeout = -5000000 (500ms)
+        struct.pack_into("<q", data, 0x040, -5000000)
+        # +0x050: ReadScratch (8B)
+        struct.pack_into("<Q", data, 0x050, 0x1122334455667788)
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            # worker_fn(ctx): loop reading [0x3050], calling KeDelayExecutionThread(0, 1, &delay), until [0x3010] != 0
+            a.label("worker_fn")
+            _prolog(a, 0x40)
+            a.label("_wloop")
+            a.mov_rax_rva64(0x3010)
+            a.test_rax_rax()
+            a.jnz("_wdone")
+            a.mov_rax_rva64(0x3050)
+            a.xor_reg_reg(RCX)  # KernelMode
+            a.mov_reg_imm64(RDX, 1)  # Alertable = TRUE
+            a.lea_reg_rva(R8, 0x3030)
+            a.call_iat(iat["KeDelayExecutionThread"])
+            a.cmp_eax_imm32(0x00000101)  # STATUS_ALERTED
+            a.jz("_wdone")
+            a.jmp_label("_wloop")
+            a.label("_wdone")
+            a.xor_reg_reg(RAX)
+            _epilog(a, "_wepi", 0x40)
+
+            # ipi_cb(ctx): lock inc qword ptr [0x3020]; xor eax, eax; ret
+            a.label("ipi_cb")
+            a.lea_reg_rva(RAX, 0x3020)
+            a.emit(b"\xF0\x48\xFF\x00")  # lock inc qword ptr [rax]
+            a.xor_reg_reg(RAX)
+            a.ret()
+
+            entry = a.label("entry")
+            _prolog(a, 0x50)
+
+            # PsCreateSystemThread(&ThrH, 0x1FFFFF, NULL, NULL, NULL, worker_fn, NULL)
+            a.lea_reg_rva(RCX, 0x3000)
+            a.mov_reg_imm64(RDX, 0x1FFFFF)
+            a.xor_reg_reg(R8)
+            a.xor_reg_reg(R9)
+            _mov_rsp_off_imm64_via_rax(a, 0x20, 0)
+            a.lea_reg_label(RAX, "worker_fn")
+            a.mov_rsp_off_reg(0x28, RAX)
+            _mov_rsp_off_imm64_via_rax(a, 0x30, 0)
+            a.call_iat(iat["PsCreateSystemThread"])
+            a.fail_if_nonzero_eax(1, "epilog")
+            a.mov_rax_rva64(0x3000)
+            a.mov_reg_reg(R12, RAX)  # ThrH
+
+            # Fire KeIpiGenericCall 3 times while worker thread runs concurrently
+            for _ in range(3):
+                a.lea_reg_label(RCX, "ipi_cb")
+                a.xor_reg_reg(RDX)
+                a.call_iat(iat["KeIpiGenericCall"])
+
+            # Verify IPI callback ran across CPUs
+            a.mov_rax_rva64(0x3020)
+            a.fail_if_zero(2, "epilog")
+
+            # Stop and alert worker, wait, close
+            a.mov_reg_imm64(RAX, 1)
+            a.mov_rva64_rax(0x3010)
+            a.mov_reg_reg(RCX, R12)
+            a.call_iat(iat["ZwAlertThread"])
+
+            a.mov_reg_reg(RCX, R12)
+            a.xor_reg_reg(RDX)
+            a.lea_reg_rva(R8, 0x3040)
+            a.call_iat(iat["ZwWaitForSingleObject"])
+
+            a.mov_reg_reg(RCX, R12)
+            a.call_iat(iat["ZwClose"])
+
+            a.xor_reg_reg(RAX)
+            _epilog(a, "epilog", 0x50)
+            return entry
+
+        sys_bytes = build_synthetic_sys(imports, code, bytes(data))
+        with tempfile.TemporaryDirectory(prefix="kevlar_ipi_race_") as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), sys_bytes, extra_args=["--cpus", "4"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + "\n" + cp.stderr)
+            self.assertEqual(summary.get("driver_entry_status"), "0x0", f"summary={summary}")
+            self.assertEqual(summary.get("seh_count", 0), 0, f"summary={summary}")
+            self.assertEqual(summary.get("unimplemented_stubs", []), [], f"summary={summary}")
+
 
 if __name__ == "__main__":
     unittest.main()

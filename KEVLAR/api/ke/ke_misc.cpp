@@ -440,8 +440,8 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                 std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
                 uc_close(PeerUc);
             }
-            _aligned_free(PeerKpcrHost);
-            _aligned_free(PeerStackHost);
+            UnicornMem::QuarantineHostBuffer(nullptr, PeerKpcrHost, 0x10000);
+            UnicornMem::QuarantineHostBuffer(nullptr, PeerStackHost, 0x20000);
             PeersRemaining.fetch_sub(1, std::memory_order_release);
         });
     }
