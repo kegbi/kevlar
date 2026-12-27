@@ -1,0 +1,191 @@
+# KEVLAR — Kernel Export Virtualization Layer And Runtime
+
+KEVLAR is a standalone offline x64 Windows kernel driver emulator powered by Unicorn Engine and Zydis. It maps a `.sys` PE64 driver into a synthetic x64 kernel address space, resolves `ntoskrnl.exe` / `hal.dll` / `fltmgr.sys` / `cng.sys` / `tbs.sys` / `ndis.sys` / `netio.sys` / `fwpkclnt.sys` / `wdfldr.sys` / `clipsp.sys` / `tcpip.sys` imports against configurable host/stub providers, emulates `DriverEntry` and worker threads, and supports hermetic OS profiling, snapshots, GDB debugging, and scripted IRP/IOCTL replay.
+
+## Origin & Credits
+
+This codebase is a heavy modification and expansion of the initial KEVLAR release posted by **lolz5465az** on UnknownCheats: [KEVLAR - x64 Kernel Driver Emulator Source](https://www.unknowncheats.me/forum/anti-cheat-research/765226-kevlar-x64-kernel-driver-emulator-source-eac-vgk.html).
+
+## Comparison: KEVLAR vs Speakeasy vs Qiling vs Real Windows VM
+
+| Dimension | **KEVLAR** (C++23 + Unicorn + Zydis) | **Speakeasy** (Python + Unicorn) | **Qiling** (Python + Unicorn) | **Real Windows VM** (QEMU/KVM/Hyper-V + WinDbg) |
+|---|---|---|---|---|
+| **Primary target** | Windows **x64 kernel drivers (`.sys`)**, incl. heavily protected drivers | Windows **user-mode** PE/DLL/shellcode (basic WDM mode) | Multi-OS/multi-arch user-mode & IoT/UEFI firmware (experimental Win x64 kernel) | Full Windows OS (kernel + user-mode + hardware) |
+| **Execution speed** | **Fast** (native C++; `50M+` insns in ~6–11s) | Slow (Python hooks per API/insn/mem on hot loops) | Slow (Python hook overhead on tight/obfuscated loops) | Real-time (with KVM/Hyper-V) |
+| **Windows x64 kernel depth** | **Deep**: WDM, MDL, `DO_DIRECT_IO`, `SEC_IMAGE`, `ProcVmMap`, KMDF 1.15 (`444`-slot table), FltMgr (ports/contexts/ECPs), `Cm*` Pre+Post, NDIS/WFP/WSK, ETW/WPP/WMI/WNF, Silos, CNG, TBS/TPM2 | Shallow WDM/NDIS stubs; largely stagnant since ~2022 | Minimal/experimental Windows x64 `.sys` support | **100%** real `ntoskrnl.exe` and Windows subsystems |
+| **Protected driver / CPU fidelity** | Self-ref guest paging/soft-TLB, multi-thread DPC/timer virtual clock, CPUID/MSR/RDTSC timing models, large `SCOPE_TABLE` SEH (`65,536`), AVX2/VAES/VEX-128 TCG fixes, hermetic `KUSER_SHARED_DATA` | Basic SEH/TEB/PEB; no self-ref paging, timing spoofing, or TCG bug workarounds | Basic memory/hook layer; limited kernel SEH, paging, and timing modeling | Real CPU/paging/timing (unless hypervisor itself is detected) |
+| **Agent integration & traceability** | **Native**: `--offline --batch`, `--summary-json`, declarative `--replay-ioctl`, Snapshot v4 (`KSV4` + SHA-256), GDB RSP, `DiagCenter`, `zydis_vm_classifier` | Good Python JSON report for user-mode malware; no driver replay scripts, snapshots, or GDB server | Python scriptable + GDB stub + basic snapshot; no WDK replay model or driver telemetry | Powerful with WinDbg/GDB, but slow to reset, hard to keep deterministic, requires VM setup |
+
+*(Wine is strictly user-mode Win32/NT syscall translation for Linux and does not load or emulate Windows x64 kernel drivers.)*
+
+**When to use what:**
+- **KEVLAR**: Fast, offline, deterministic, scriptable, agent-driven x64 Windows kernel driver analysis (WDM, KMDF, minifilters, WFP/NDIS, protected drivers).
+- **Speakeasy**: Quick triage of user-mode Windows malware, shellcode, or DLLs (Win32, COM, WinHTTP/WinINet).
+- **Qiling**: Non-Windows or non-x64 targets (ARM/MIPS/RISC-V Linux, routers, UEFI, embedded firmware).
+- **Real Windows VM**: Full-system fidelity when a task genuinely requires real `ntoskrnl.exe` internals, NTFS/TCP/IP/PnP/hardware stacks, or live user-mode ↔ kernel-mode interaction.
+
+## AI Agent Skill
+
+A standalone skill definition is bundled at [`.agents/skills/kevlar-driver-emulation/SKILL.md`](.agents/skills/kevlar-driver-emulation/SKILL.md). Copy the `.agents/skills/kevlar-driver-emulation/` folder into your own project's `.agents/skills/` (or your agent's global skills directory such as `~/.agents/skills/`, `~/.claude/skills/`, or `~/.codex/skills/`) to teach coding agents how to build, run, debug, and extend KEVLAR safely.
+
+## Features & Subsystems
+
+- **Hermetic x64 Kernel Environment**: `KPCR`, `KPRCB`, `ETHREAD`, `EPROCESS`, `DRIVER_OBJECT`, hermetic `KUSER_SHARED_DATA` (zero host `0x7FFE0000` copy), `IDT`/`GDT`, 4-level guest page tables (4 KiB / 2 MiB / 1 GiB + TLB shootdown), virtual filesystem (`vfs/`), and virtual registry (`vreg/`).
+- **Executive, Kernel, Memory & Synchronization**: Events, timers (`KeSetTimerEx`, `ExSetTimer`), DPCs, APCs & alertable waits, spinlocks, queued spinlocks, mutants, semaphores, guarded mutexes, `ERESOURCE`, push locks, lookaside lists, MDLs, scatter/gather DMA, sections, virtual memory, and huge/large pages.
+- **I/O, Filter Manager & WDF/KMDF**: Device stacks, async/pending IRPs, cancel-safe queues (`IoCsq*`), remove locks, PnP/device interfaces, `FltMgr` minifilter callbacks & communication ports, and WDF/KMDF loader/runtime hooks.
+- **Security, Crypto, TPM, Networking & Diagnostics**: Security descriptors/SIDs/tokens, `CmRegisterCallbackEx`, `ObRegisterCallbacks`, process/thread/image notify routines, CNG (`BCrypt*`), soft-TPM2/TBS (`--no-tpm` or provisioned), NDIS/WFP/WSK, ETW/WPP/WNF/WMI, and bugcheck/SEH dispatch.
+- **Multi-Frame x64 SEH Dispatch**: Exception directory lookup, chained `RUNTIME_FUNCTION` unwinding with non-volatile GPR/XMM restoration, and `__except` filter trampoline execution.
+- **Configurable OS/CPU/Timing Emulation**: RFC-8259 JSON profiles (`--profile`) with CPUID leaves/subleaves, SMBIOS/BIOS metadata, and hermetic OS version overrides (`os_major`, `os_minor`, `os_build`, `os_ubr`, `product_type`, `suite_mask`, or nested `"os": { ... }`); calibrated CPUID/RDTSC timing models (`--timing-model`); `--no-tpm`.
+- **Snapshot v4 & Scripted Replay**: Save/restore Unicorn memory, system/GPR/XMM/DR/MSR registers, VFS/VReg, pool/handle/object-directory sidecar metadata, and SHA-256 driver binding (`--save-snapshot`, `--load-snapshot`, `--resume-snapshot`). Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context operations (`--replay-ioctl`), including configurable Method-NEITHER XXTEA framing.
+- **Debugging, Telemetry & Classification**: x86-64 GDB Remote Serial Protocol stub (`--gdb`), structured JSON summaries (`--summary-json` / `--json-report`), basic-block ring capture (`--bb-ring`), kernel-struct access profiling (`--profile-kstruct`), system-info dump (`--dump-sysinfo`), and companion `zydis_vm_classifier` static section analyzer.
+
+## Building
+
+### Prerequisites
+
+- Visual Studio 2022 (MSVC v143 toolset, Windows 10/11 SDK)
+- [vcpkg](https://github.com/microsoft/vcpkg) with `unicorn` and `zydis` (`vcpkg.json` manifest)
+- CMake 3.20+ (optional, for CMake / `CMakePresets.json` builds)
+- Python 3 (optional, for regression tests / `ctest`)
+
+### Option 1: MSBuild (`KEVLAR.sln`)
+
+Run from this directory (resolves `vcpkg.exe` from `%VCPKG_ROOT%`, `PATH`, `%SystemDrive%\vcpkg\vcpkg.exe`, or the VS2022 bundled `VC\vcpkg\vcpkg.exe`):
+
+```bat
+build_kevlar_x64_release.bat
+```
+
+Output: `x64\Release\KEVLAR.exe` and `x64\Release\zydis_vm_classifier.exe` (with runtime DLLs copied from `vcpkg_installed\x64-windows\bin\`).
+
+Both `Release|x64` (`/MD`, `/GS`) and `Debug|x64` (`/MDd`, linked against `vcpkg_installed\x64-windows\debug\lib\`) can also be built directly via MSBuild:
+
+```powershell
+msbuild KEVLAR.sln /p:Configuration=Release /p:Platform=x64 /m
+msbuild KEVLAR.sln /p:Configuration=Debug /p:Platform=x64 /m
+```
+
+### Option 2: CMake & `CMakePresets.json`
+
+```powershell
+vcpkg install --x-manifest-root=. --x-install-root=vcpkg_installed --triplet=x64-windows
+cmake --preset vs2022-x64
+cmake --build --preset vs2022-release
+```
+
+Available configure presets: `vs2022-x64`, `ninja-release`, `ninja-debug`.
+Available build presets: `vs2022-release`, `vs2022-debug`, `ninja-release`, `ninja-debug`.
+
+This builds `Logger`, `PEMapper`, `SymParser`, `KEVLAR`, and `zydis_vm_classifier`.
+
+## Running Tests
+
+Via CTest (runs the Python suite against the CMake-built `KEVLAR.exe`):
+
+```powershell
+ctest --preset vs2022-release --output-on-failure
+```
+
+Or directly via `unittest`:
+
+```powershell
+$env:PYTHONPATH = "tests"
+python -m unittest discover -s tests -p "test_kevlar_*.py"
+```
+
+## CLI Reference
+
+```text
+KEVLAR.exe <driver.sys> [options]
+```
+
+| Option | Description |
+|---|---|
+| `--help`, `-h` | Print usage and exit `0` without creating directories or log files |
+| `--version` | Print `KEVLAR 1.0.0` and exit `0` without creating directories or log files |
+| `--batch` | Run non-interactively without pausing on exit |
+| `--out-dir <dir>` | Output directory for `kevlar.log`, `threads/`, `vfs/`, `vreg/`, and `modreads.tsv` (defaults to executable directory) |
+| `--summary-json <path>` | Write JSON telemetry summary (`--json-report <path>` accepted as alias) |
+| `--offline` | Offline symbol mode (default; also implies `--batch` and a 2.5s IOCTL wait timeout) |
+| `--download-symbols` | Opt in to downloading missing PDBs from symbol servers (offline is the default) |
+| `--pdb-cache <dir>` | Custom local PDB cache directory |
+| `--cpus <N>` | Override virtual logical CPU count (`1..64`) |
+| `--no-tpm` | Emulate a non-TPM host (`TBS_E_TPM_NOT_FOUND`, clears TPM VReg keys) |
+| `--max-seconds <N>` | Bound emulation wall-clock time in seconds (`0..86400`) |
+| `--max-insns <N>` | Bound executed instruction count (`uint64`) |
+| `--profile <path>` | Apply RFC-8259 JSON hardware/CPUID/SMBIOS/OS version profile |
+| `--timing-model <path>` | Apply calibrated CPUID/RDTSC timing model JSON |
+| `--profile-kstruct <path>` | Record `KPCR`/`ETHREAD`/`EPROCESS`/`IDT`/`KUSD` accesses to JSON |
+| `--dump-sysinfo <path>` | Dump mapped system module bases and loaded module list to JSON |
+| `--bb-ring <N>` | Record trailing `N` basic blocks in summary JSON (`0..1000000`) |
+| `--save-snapshot <dir>` | Save Snapshot v4 (memory, registers, MSRs, VFS, VReg, metadata sidecars, SHA-256) |
+| `--save-snapshot-on-symlink <dir>` | Save live snapshot when `IoCreateSymbolicLink` is invoked |
+| `--load-snapshot <dir>` | Restore snapshot instead of running `DriverEntry` |
+| `--resume-snapshot` | Continue execution from restored snapshot RIP |
+| `--replay-ioctl <json>` | Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context ops |
+| `--watch-drv-writes <lo>:<hi>` | Watch driver state writes within explicit hex/dec RVA range (`hi > lo`) |
+| `--test-unload` | Invoke `DriverObject->DriverUnload` after `DriverEntry` / replay |
+| `--gdb <port>` | Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`1..65535`) |
+| `--host-proc-name <name>` | Override synthetic host process `ImageFileName` used by `fire_process_notify` (default: `client_app.exe`) |
+| `--host-proc-path <nt_path>` | Override synthetic host process NT image path (default: `\??\C:\Program Files\App\client_app.exe`) |
+| `--diag` | Enable verbose diagnostic memory/read hooks |
+| `--no-seh` | Disable SEH dispatch |
+| `--modreads` | Log driver reads into system modules (`<out-dir>\modreads.tsv`) |
+| `--intel` | Apply generic Intel CPUID spoof |
+| `--pause` | Pause before starting emulation |
+
+## Profiles (`--profile`)
+
+Profiles are strictly parsed as RFC-8259 JSON (`MiniJson`) and customize OS version, CPUID leaves/subleaves, CPU vendor/brand strings, hypervisor visibility, and SMBIOS/firmware metadata:
+
+```json
+{
+  "name": "physical_workstation",
+  "os": {
+    "major": 10,
+    "minor": 0,
+    "build": 26100,
+    "ubr": 0,
+    "product_type": 1,
+    "suite_mask": 256
+  },
+  "cpu_vendor": "AuthenticAMD",
+  "cpu_brand": "Generic x64 8-Core Processor",
+  "hypervisor_present": false,
+  "smbios_manufacturer": "Example Vendor",
+  "smbios_product": "Example Board",
+  "bios_vendor": "Example UEFI BIOS",
+  "bios_version": "1.00",
+  "bios_date": "01/01/2025",
+  "smbios_version": "1.0",
+  "smbios_serial": "SN-000001",
+  "baseboard_product": "Example Baseboard",
+  "baseboard_serial": "BB-000001",
+  "cpuid_leaves": {
+    "0x1": [10744336, 16777216, 2147024895, 395049983]
+  }
+}
+```
+
+Flat OS keys (`os_major`, `os_minor`, `os_build`, `os_ubr`, `product_type`, `suite_mask`) are also accepted and default hermetically to Windows 10/11 `10.0.26100` (workstation, `VER_SUITE_SINGLEUSERTS`).
+
+## Scripted Replay (`--replay-ioctl`)
+
+Pass a strict RFC-8259 JSON file containing an `"ops"` array (or a top-level array of op objects) executed after `DriverEntry` or `--load-snapshot`:
+
+- IRP dispatch: `create`, `close`, `cleanup`, `read`, `write`, `ioctl` (supports `in_hex`, `in_file`, `out_len`, `in_place`, `offset`, `timeout_ms`, `handle_access`, `dump_full_output`, `dump_output_file`, and full explicit Method-NEITHER XXTEA framing via `xxtea_bytes`, `xxtea_rounds`, `xxtea_buf_xor`, `xxtea_pid_xor`, `xxtea_key_word3`).
+- Lifecycle & callbacks: `shutdown`, `unload`, `fire_process_notify`, `fire_thread_notify`, `fire_image_notify`, `fire_wdf_device_add`, `fire_ex_callback`, `fire_power_state`, `fire_processor_add`, `fire_set_system_time`.
+- Filter Manager: `fire_flt_op`, `flt_connect_port`, `flt_send_message`, `flt_disconnect_port`.
+- Networking (WFP): `fire_wfp_classify`.
+- Context, memory & diagnostics: `seed_process_context`, `patch_ctx`, `patch_drv`, `watch_drv_writes`, `snapshot_drv_data`, `diff_drv_data`, `trace_mem`, `alloc_usermode`, `dump_mem`, `set_debug_port`, `sleep_ms`.
+
+## Adding NT Kernel Stubs
+
+1. Implement the handler (`h_MyApi(...)`) in the appropriate subsystem under `KEVLAR/api/<subsystem>/` (or `KEVLAR/host/providers/ntoskrnl_provider.cpp` for small self-contained stubs).
+2. Declare the handler in the subsystem header (for `api/*/`).
+3. Register the export name via `Provider::AddFuncImpl("MyApi", h_MyApi);` in `KEVLAR/host/providers/ntoskrnl_exports_table.cpp` (or expose `RegisterExports()` / `ResetAll()` from your module and wire them into `KEVLAR/host/providers/ntoskrnl_provider.cpp` for larger API families).
+4. Add any new `.cpp`/`.h` files to `KEVLAR/KEVLAR.vcxproj`, `KEVLAR/KEVLAR.vcxproj.filters`, and `CMakeLists.txt`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

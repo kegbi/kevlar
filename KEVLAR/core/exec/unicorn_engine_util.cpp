@@ -1,0 +1,389 @@
+#include "core/exec/unicorn_engine.h"
+#include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/instruction_emulator.h"
+#include "core/exception/seh_dispatch.h"
+#include "core/memory/unicorn_memory.h"
+#include "core/memory/guest_page_tables.h"
+#include "core/process/unicorn_threading.h"
+#include "core/debug/gdb_stub.h"
+#include "api/nt/nt_memory.h"
+#include "host/config/config.h"
+#include "host/providers/ntoskrnl_provider.h"
+#include <Logger/Logger.h>
+#include <algorithm>
+#include <malloc.h>
+
+uint64_t UnicornEmu::MapRegion(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, uint32_t Perms, const char* Name) {
+    uint64_t AlignedSize = (Size + 0xFFF) & ~0xFFFULL;
+
+    uc_err Err = uc_mem_map(Uc, UcAddr, AlignedSize, Perms);
+    if (Err != UC_ERR_OK) {
+        Logger::Log("{RED}MapRegion '%s' failed at 0x%llx size 0x%llx: %s{RESET}\n", Name, UcAddr, AlignedSize, uc_strerror(Err));
+        return 0;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> Guard(RegionsLock);
+        MappedRegions.push_back({ UcAddr, AlignedSize, nullptr, std::string(Name), Perms });
+    }
+    Logger::Log("{BLU}MapRegion '%s': 0x%llx (size=0x%llx){RESET}\n", Name, UcAddr, AlignedSize);
+    return UcAddr;
+}
+
+uint64_t UnicornEmu::MapRegionPtr(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, uint32_t Perms, void* HostPtr, const char* Name) {
+    uint64_t AlignedSize = (Size + 0xFFF) & ~0xFFFULL;
+
+    uc_err Err = uc_mem_map_ptr(Uc, UcAddr, AlignedSize, Perms, HostPtr);
+    if (Err != UC_ERR_OK) {
+        Logger::Log("{RED}MapRegionPtr '%s' failed at 0x%llx size 0x%llx: %s{RESET}\n", Name, UcAddr, AlignedSize, uc_strerror(Err));
+        return 0;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> Guard(RegionsLock);
+        MappedRegions.push_back({ UcAddr, AlignedSize, HostPtr, std::string(Name), Perms });
+    }
+    Logger::Log("{BLU}MapRegionPtr '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n", Name, UcAddr, HostPtr, AlignedSize);
+    return UcAddr;
+}
+
+void UnicornEmu::StopEmulation(uc_engine* Uc) {
+    uc_emu_stop(Uc);
+}
+
+std::string UnicornEmu::DisassembleAt(uc_engine* Uc, uint64_t Addr) {
+    uint8_t Buf[15] = { 0 };
+    uc_err Err = uc_mem_read(Uc, Addr, Buf, 15);
+    if (Err != UC_ERR_OK)
+        return "<unreadable>";
+
+    ZydisDecodedInstruction Instr;
+    ZydisDecodedOperand Operands[ZYDIS_MAX_OPERAND_COUNT];
+    ZyanStatus Status = ZydisDecoderDecodeFull(&Decoder, Buf, 15, &Instr, Operands);
+    if (!ZYAN_SUCCESS(Status))
+        return "<decode failed>";
+
+    char FormattedBuf[256] = { 0 };
+    ZydisFormatterFormatInstruction(&GlobalFormatter, &Instr, Operands,
+        Instr.operand_count_visible, FormattedBuf, sizeof(FormattedBuf), Addr, ZYAN_NULL);
+
+    return std::string(FormattedBuf);
+}
+
+bool UnicornEmu::InvokeGuestFunction(
+    uint64_t RoutineUc,
+    uint64_t Arg1,
+    uint64_t Arg2,
+    uint64_t Arg3,
+    uint64_t Arg4,
+    int NumArgs,
+    uint64_t* OutRax,
+    uint8_t TargetIrql,
+    uint32_t TargetCpu,
+    uint64_t StackSize,
+    uint64_t Arg5,
+    uint64_t Arg6,
+    uint8_t* OutExitIrql,
+    uint64_t Arg7)
+{
+    if (!RoutineUc || KevlarGlobal::StopRequested)
+        return false;
+
+    uc_engine* CallerEngine = UnicornThread::GetCurrentEngine();
+    if (!CallerEngine) CallerEngine = PrimaryEngine;
+
+    uint8_t EffectiveIrql = (TargetIrql == 0xFFu)
+        ? GetEngineIrql(CallerEngine)
+        : (uint8_t)(TargetIrql & 0xFu);
+
+    uint64_t CallerGsBase = KPCR_BASE_UC;
+    if (CallerEngine) {
+        uint64_t TmpGs = 0;
+        if (uc_reg_read(CallerEngine, UC_X86_REG_GS_BASE, &TmpGs) == UC_ERR_OK && TmpGs != 0)
+            CallerGsBase = TmpGs;
+    }
+
+    uint32_t CallerCpu = 0;
+    if (const auto* HostCpu = (const uint32_t*)UnicornMem::UcToHost(CallerGsBase + 0x1A4ULL)) {
+        CallerCpu = *HostCpu;
+    }
+    uint32_t EffectiveCpu = (TargetCpu != 0xFFFFFFFFu) ? TargetCpu : CallerCpu;
+    uc_engine* DrSyncEngine = nullptr;
+    if (CallerEngine && EffectiveCpu == CallerCpu) {
+        DrSyncEngine = CallerEngine;
+    } else if (EffectiveCpu == 0u && PrimaryEngine && IsPrimaryEngineSafeOnCurrentThread()) {
+        DrSyncEngine = PrimaryEngine;
+    }
+
+    uint64_t CallerEthreadUc = UnicornThread::GetCurrentEthreadUc();
+    uint64_t AlignedStackSize = ((StackSize < 0x10000ULL ? 0x10000ULL : StackSize) + 0xFFFULL) & ~0xFFFULL;
+
+    void* StackHost = _aligned_malloc((size_t)AlignedStackSize, 0x1000);
+    uint8_t* CallKpcr = (uint8_t*)_aligned_malloc(0x10000, 0x1000);
+    if (!StackHost || !CallKpcr) {
+        if (StackHost) _aligned_free(StackHost);
+        if (CallKpcr) _aligned_free(CallKpcr);
+        return false;
+    }
+    memset(StackHost, 0, (size_t)AlignedStackSize);
+    memset(CallKpcr, 0, 0x10000);
+
+    if (const void* SrcKpcr = UnicornMem::UcToHost(CallerGsBase)) {
+        memcpy(CallKpcr, SrcKpcr, 0x10000);
+    } else if (KpcrBlock) {
+        memcpy(CallKpcr, KpcrBlock, 0x10000);
+    } else {
+        memcpy(CallKpcr, &FakeKPCR, sizeof(_KPCR));
+        size_t KprcbCopySize = (std::min)(sizeof(_KPRCB), (size_t)(0x10000 - 0x180));
+        memcpy(CallKpcr + 0x180, &FakeCPU, KprcbCopySize);
+    }
+
+    uint64_t StackBaseUc = 0;
+    uint64_t CallKpcrUc = 0;
+    {
+        std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
+        StackBaseUc = UnicornThread::NextStackAddr;
+        UnicornThread::NextStackAddr += AlignedStackSize + 0x1000ULL;
+        CallKpcrUc = UnicornThread::NextEthreadAddr;
+        UnicornThread::NextEthreadAddr += 0x10000ULL;
+    }
+
+    const uint64_t StackTopLimitUc = StackBaseUc + AlignedStackSize;
+    *(uint64_t*)(CallKpcr + 0x00) = GDT_BASE_UC;
+    *(uint64_t*)(CallKpcr + 0x08) = StackTopLimitUc;
+    *(uint64_t*)(CallKpcr + 0x10) = StackBaseUc;
+    *(uint64_t*)(CallKpcr + 0x18) = CallKpcrUc;
+    *(uint64_t*)(CallKpcr + 0x20) = CallKpcrUc + 0x180ULL;
+    *(uint64_t*)(CallKpcr + 0x38) = IDT_BASE_UC;
+    CallKpcr[0x50] = EffectiveIrql;
+    CallKpcr[0x52] = (uint8_t)EffectiveCpu;
+    CallKpcr[0x184] = (uint8_t)EffectiveCpu;
+    *(uint64_t*)(CallKpcr + 0x188) = CallerEthreadUc;
+    *(uint64_t*)(CallKpcr + 0x198) = CallerEthreadUc;
+    *(uint32_t*)(CallKpcr + 0x1A4) = EffectiveCpu;
+    *(uint64_t*)(CallKpcr + 0x1A8) = StackTopLimitUc;
+    *(uint64_t*)(CallKpcr + 0x248) = (1ULL << (EffectiveCpu & 63u));
+    CallKpcr[0x251] = (uint8_t)EffectiveCpu;
+    *(uint32_t*)(CallKpcr + 0x254) = EffectiveCpu;
+
+    UnicornMem::TrackExisting(StackBaseUc, StackHost, AlignedStackSize, "CallStack");
+    UnicornMem::TrackExisting(CallKpcrUc, CallKpcr, 0x10000, "CallKPCR");
+    {
+        std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
+        MappedRegions.push_back({ StackBaseUc, AlignedStackSize, StackHost, "CallStack", UC_PROT_ALL });
+        MappedRegions.push_back({ CallKpcrUc, 0x10000, CallKpcr, "CallKPCR", UC_PROT_ALL });
+    }
+
+    auto UntrackCallRegions = [&]() {
+        {
+            std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
+            MappedRegions.erase(
+                std::remove_if(MappedRegions.begin(), MappedRegions.end(),
+                    [&](const MemoryRegion& R) {
+                        return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
+                    }),
+                MappedRegions.end());
+        }
+        UnicornMem::Untrack(StackBaseUc);
+        UnicornMem::Untrack(CallKpcrUc);
+    };
+
+    uc_engine* CallUc = CreateEngine(kTransientTcgBufferSize);
+    if (!CallUc) {
+        UntrackCallRegions();
+        UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
+        UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+        return false;
+    }
+
+    uc_reg_write(CallUc, UC_X86_REG_GS_BASE, &CallKpcrUc);
+    SetEngineIrql(CallUc, EffectiveIrql);
+    SetEngineMsrValue(CallUc, 0xC0000103u, (uint64_t)EffectiveCpu);
+    SetEngineMsrValue(CallUc, 0x1Bu, (EffectiveCpu == 0) ? 0xFEE00D00ULL : 0xFEE00C00ULL);
+    if (CallerEngine) {
+        uint32_t CallerMxCsr = 0x1F80u;
+        if (uc_reg_read(CallerEngine, UC_X86_REG_MXCSR, &CallerMxCsr) == UC_ERR_OK) {
+            uc_reg_write(CallUc, UC_X86_REG_MXCSR, &CallerMxCsr);
+        }
+        uint64_t CallerCr3 = 0;
+        if (uc_reg_read(CallerEngine, UC_X86_REG_CR3, &CallerCr3) == UC_ERR_OK && CallerCr3 != 0) {
+            uc_reg_write(CallUc, UC_X86_REG_CR3, &CallerCr3);
+            if ((CallerCr3 & GuestPageTables::kPtePfnMask) != 0x1AD000ULL) {
+                GuestPageTables::ApplyCr3OverridesToEngine(CallUc);
+            }
+        }
+    }
+    ProcessVmManager::MapActiveProcessVmToEngine(CallUc, ProcessVmManager::GetCurrentProcessSpaceUc());
+    const uint64_t PreCallPteEpoch = GuestPageTables::GetCr3OverrideEpoch();
+    const int DrRegIds[8] = {
+        UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
+        UC_X86_REG_DR4, UC_X86_REG_DR5, UC_X86_REG_DR6, UC_X86_REG_DR7
+    };
+    if (DrSyncEngine) {
+        for (int I = 0; I < 8; ++I) {
+            uint64_t DrVal = 0;
+            if (uc_reg_read(DrSyncEngine, DrRegIds[I], &DrVal) == UC_ERR_OK) {
+                uc_reg_write(CallUc, DrRegIds[I], &DrVal);
+            }
+        }
+    }
+
+    uint64_t Rsp = StackTopLimitUc - 0x100ULL;
+    uint64_t RetAddr = SENTINEL_RET_ADDR;
+    Rsp -= 8;
+    uc_mem_write(CallUc, Rsp, &RetAddr, 8);
+    uc_reg_write(CallUc, UC_X86_REG_RSP, &Rsp);
+    uint64_t Rflags = 0x10286ULL;
+    uc_reg_write(CallUc, UC_X86_REG_RFLAGS, &Rflags);
+
+    if (NumArgs >= 1) uc_reg_write(CallUc, UC_X86_REG_RCX, &Arg1);
+    if (NumArgs >= 2) uc_reg_write(CallUc, UC_X86_REG_RDX, &Arg2);
+    if (NumArgs >= 3) uc_reg_write(CallUc, UC_X86_REG_R8, &Arg3);
+    if (NumArgs >= 4) uc_reg_write(CallUc, UC_X86_REG_R9, &Arg4);
+    if (NumArgs >= 5) uc_mem_write(CallUc, Rsp + 0x28ULL, &Arg5, 8);
+    if (NumArgs >= 6) uc_mem_write(CallUc, Rsp + 0x30ULL, &Arg6, 8);
+    if (NumArgs >= 7) uc_mem_write(CallUc, Rsp + 0x38ULL, &Arg7, 8);
+
+    PendingSehResume SavedResume = GetPendingSehResume();
+    PendingSseFault SavedSse = GetPendingSseFault();
+    InsnEmulator::PendingInsnFault SavedInsnFault = InsnEmulator::GetPendingInsnFault();
+    SehDispatch::ScopedNestedContext NestedSeh;
+    UnicornThread::ScopedEngineOverride EngineOverride(CallUc);
+
+    GetPendingSehResume() = {};
+    GetPendingSseFault() = {};
+    InsnEmulator::GetPendingInsnFault() = {};
+
+    uint64_t CurRip = RoutineUc;
+    bool Ok = true;
+    for (;;) {
+        if (KevlarGlobal::StopRequested) {
+            Ok = false;
+            break;
+        }
+        uc_err Err = UC_ERR_OK;
+        {
+            GdbStub::ScopedGuestExec GuestGuard(CallUc);
+            Err = uc_emu_start(CallUc, CurRip, SENTINEL_RET_ADDR, 0, 0);
+        }
+        if (KevlarGlobal::StopRequested) {
+            Ok = false;
+            break;
+        }
+        if (ConsumePendingSehResume(CallUc, CurRip)) {
+            continue;
+        }
+        auto& SseFault = GetPendingSseFault();
+        if (SseFault.Active) {
+            SseFault.Active = false;
+            uc_reg_write(CallUc, UC_X86_REG_RIP, &SseFault.FaultRip);
+            if (SehDispatch::DispatchException(CallUc, SseFault.ExceptionCode, SseFault.MemAddr)) {
+                uc_reg_read(CallUc, UC_X86_REG_RIP, &CurRip);
+                continue;
+            }
+            if (GdbStub::IsActive()) {
+                bool Redirected = false;
+                uint64_t NewRip = 0;
+                GdbStub::NotifyTrap(CallUc, SseFault.FaultRip, 11 /*SIGSEGV*/, &Redirected, &NewRip);
+                if (Redirected && !KevlarGlobal::StopRequested) {
+                    ConsumePendingSehResume(CallUc, CurRip);
+                    CurRip = NewRip;
+                    continue;
+                }
+            }
+            Ok = false;
+            break;
+        }
+        if (Err == UC_ERR_INSN_INVALID) {
+            uint64_t FaultRip = 0;
+            uc_reg_read(CallUc, UC_X86_REG_RIP, &FaultRip);
+            InsnEmulator::GetPendingInsnFault() = {};
+            if (InsnEmulator::TryEmulate(CallUc, FaultRip)) {
+                uc_reg_read(CallUc, UC_X86_REG_RIP, &CurRip);
+                continue;
+            }
+            auto& InsnFault = InsnEmulator::GetPendingInsnFault();
+            if (InsnFault.Active) {
+                uint32_t Code = InsnFault.ExceptionCode;
+                uint64_t Addr = InsnFault.FaultAddress;
+                uint64_t Acc = InsnFault.AccessType;
+                InsnFault = {};
+                if (SehDispatch::DispatchException(CallUc, Code, Addr, Acc)) {
+                    uc_reg_read(CallUc, UC_X86_REG_RIP, &CurRip);
+                    continue;
+                }
+                if (GdbStub::IsActive()) {
+                    uint8_t Sig = (Code == STATUS_SINGLE_STEP_EX || Code == STATUS_BREAKPOINT_EX)
+                        ? 5u
+                        : ((Code == STATUS_ILLEGAL_INSTRUCTION_EX || Code == STATUS_PRIVILEGED_INSTRUCTION) ? 4u : 11u);
+                    bool Redirected = false;
+                    uint64_t NewRip = 0;
+                    GdbStub::NotifyTrap(CallUc, FaultRip, Sig, &Redirected, &NewRip);
+                    if (Redirected && !KevlarGlobal::StopRequested) {
+                        ConsumePendingSehResume(CallUc, CurRip);
+                        CurRip = NewRip;
+                        continue;
+                    }
+                }
+                Ok = false;
+                break;
+            }
+            if (SehDispatch::DispatchException(CallUc, STATUS_ILLEGAL_INSTRUCTION_EX, 0)) {
+                uc_reg_read(CallUc, UC_X86_REG_RIP, &CurRip);
+                continue;
+            }
+            if (GdbStub::IsActive()) {
+                bool Redirected = false;
+                uint64_t NewRip = 0;
+                GdbStub::NotifyTrap(CallUc, FaultRip, 4 /*SIGILL*/, &Redirected, &NewRip);
+                if (Redirected && !KevlarGlobal::StopRequested) {
+                    ConsumePendingSehResume(CallUc, CurRip);
+                    CurRip = NewRip;
+                    continue;
+                }
+            }
+        }
+        if (Err != UC_ERR_OK) {
+            Ok = false;
+        }
+        break;
+    }
+
+    if (DrSyncEngine) {
+        for (int I = 0; I < 8; ++I) {
+            uint64_t DrVal = 0;
+            if (uc_reg_read(CallUc, DrRegIds[I], &DrVal) == UC_ERR_OK) {
+                uc_reg_write(DrSyncEngine, DrRegIds[I], &DrVal);
+            }
+        }
+    }
+    if (OutRax) {
+        uint64_t RaxVal = 0;
+        uc_reg_read(CallUc, UC_X86_REG_RAX, &RaxVal);
+        *OutRax = RaxVal;
+    }
+    if (OutExitIrql) {
+        *OutExitIrql = GetEngineIrql(CallUc);
+    }
+
+    GetPendingSehResume() = SavedResume;
+    GetPendingSseFault() = SavedSse;
+    InsnEmulator::GetPendingInsnFault() = SavedInsnFault;
+    if (CallerEngine && GuestPageTables::GetCr3OverrideEpoch() != PreCallPteEpoch) {
+        GuestPageTables::ApplyCr3OverridesToEngine(CallerEngine);
+    }
+
+    GdbStub::DetachEngine(CallUc);
+    ClearEngineIrql(CallUc);
+    ClearEngineMsrs(CallUc);
+    GuestPageTables::InvalidateEngineSelfRefMappings(CallUc, false);
+    ProcessVmManager::DetachEngine(CallUc);
+    UntrackCallRegions();
+    {
+        std::lock_guard<std::mutex> MapGuard(UcMapLock);
+        uc_close(CallUc);
+    }
+    UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
+    UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+    return Ok;
+}

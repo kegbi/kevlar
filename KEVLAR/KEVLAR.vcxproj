@@ -1,0 +1,337 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>16.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{56dad92e-748c-4a80-aa99-29accdafa36c}</ProjectGuid>
+    <RootNamespace>KEVLAR</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <VcpkgTriplet>x64-windows</VcpkgTriplet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+    <SpectreMitigation>false</SpectreMitigation>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <OutDir>..\x64\Debug\</OutDir>
+    <IntDir>..\builds\$(Platform)\$(Configuration)\</IntDir>
+    <IncludePath>..\libs;..\vcpkg_installed\x64-windows\include;$(IncludePath)</IncludePath>
+    <LibraryPath>..\vcpkg_installed\x64-windows\debug\lib;$(LibraryPath)</LibraryPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <OutDir>..\x64\Release\</OutDir>
+    <IntDir>..\builds\$(Platform)\$(Configuration)\</IntDir>
+    <LibraryPath>..\vcpkg_installed\x64-windows\lib;$(LibraryPath)</LibraryPath>
+    <IncludePath>..\libs;..\vcpkg_installed\x64-windows\include;$(IncludePath)</IncludePath>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <VcpkgUseStatic>false</VcpkgUseStatic>
+  </PropertyGroup>
+  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <VcpkgUseStatic>false</VcpkgUseStatic>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS;_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+      <BasicRuntimeChecks>Default</BasicRuntimeChecks>
+      <ExceptionHandling>Async</ExceptionHandling>
+      <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <AdditionalIncludeDirectories>$(ProjectDir);..\vcpkg_installed\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>SymParser.lib;PEFile.lib;Logger.lib;Zydis.lib;Zycore.lib;unicorn.lib;bcrypt.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>..\x64\Debug\;..\vcpkg_installed\x64-windows\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <SDLCheck>false</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions);_CRT_SECURE_NO_WARNINGS;_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
+      <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
+      <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
+      <OmitFramePointers>true</OmitFramePointers>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+      <FloatingPointModel>Fast</FloatingPointModel>
+      <ExceptionHandling>Async</ExceptionHandling>
+      <ControlFlowGuard>false</ControlFlowGuard>
+      <DebugInformationFormat>None</DebugInformationFormat>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <FloatingPointExceptions>false</FloatingPointExceptions>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <GuardEHContMetadata>false</GuardEHContMetadata>
+      <AdditionalIncludeDirectories>$(ProjectDir);..\vcpkg_installed\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>SymParser.lib;PEFile.lib;Logger.lib;Zydis.lib;Zycore.lib;unicorn.lib;bcrypt.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>..\x64\Release\;..\vcpkg_installed\x64-windows\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <ProgramDatabaseFile />
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="core\exec\unicorn_engine.cpp" />
+    <ClCompile Include="core\exec\unicorn_engine_util.cpp" />
+    <ClCompile Include="core\exec\emulation_loop.cpp" />
+    <ClCompile Include="core\exec\timing_spoof.cpp" />
+    <ClCompile Include="core\exec\module_mapper.cpp" />
+    <ClCompile Include="core\exec\module_mapper_loader.cpp" />
+    <ClCompile Include="core\exec\module_mapper_system.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_memfault.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_exception.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_portio.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_insn.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_cpuid_msr.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_msr.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_monitor.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_install.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks_diag_watch.cpp" />
+    <ClCompile Include="core\exec\instruction_emulator.cpp" />
+    <ClCompile Include="core\exec\insn_crypto.cpp" />
+    <ClCompile Include="core\exec\insn_avx.cpp" />
+    <ClCompile Include="core\exec\insn_avx_ext.cpp" />
+    <ClCompile Include="core\exception\seh_dispatch.cpp" />
+    <ClCompile Include="core\exception\seh_handler_classify.cpp" />
+    <ClCompile Include="core\exception\seh_unwind_helpers.cpp" />
+    <ClCompile Include="core\diagnostics\diag_center.cpp" />
+    <ClCompile Include="core\diagnostics\diag_center_resolver.cpp" />
+    <ClCompile Include="core\io\io_manager.cpp" />
+    <ClCompile Include="core\io\ioctl_framing_xxtea.cpp" />
+    <ClCompile Include="core\io\irp_ioctl.cpp" />
+    <ClCompile Include="core\io\irp_readwrite.cpp" />
+    <ClCompile Include="core\io\irp_async_pending.cpp" />
+    <ClCompile Include="core\loader\environment.cpp" />
+    <ClCompile Include="core\loader\kernel_structs.cpp" />
+    <ClCompile Include="core\memory\unicorn_memory.cpp" />
+    <ClCompile Include="core\memory\guest_page_tables.cpp" />
+    <ClCompile Include="core\memory\guest_page_tables_huge.cpp" />
+    <ClCompile Include="core\object\handle_manager.cpp" />
+    <ClCompile Include="core\process\unicorn_threading.cpp" />
+    <ClCompile Include="core\registry\virtual_fs.cpp" />
+    <ClCompile Include="core\debug\dbg_print.cpp" />
+    <ClCompile Include="core\debug\dbg_misc.cpp" />
+    <ClCompile Include="core\debug\dbg_render.cpp" />
+    <ClCompile Include="core\debug\dbg_bugcheck.cpp" />
+    <ClCompile Include="core\debug\gdb_stub.cpp" />
+    <ClCompile Include="core\debug\gdb_stub_rsp.cpp" />
+    <ClCompile Include="core\debug\gdb_stub_commands.cpp" />
+    <ClCompile Include="api\ke\ke_apc.cpp" />
+    <ClCompile Include="api\ke\ke_affinity_bound.cpp" />
+    <ClCompile Include="api\ke\ke_event.cpp" />
+    <ClCompile Include="api\ke\ke_timer.cpp" />
+    <ClCompile Include="api\ke\ke_sync.cpp" />
+    <ClCompile Include="api\ke\ke_misc.cpp" />
+    <ClCompile Include="api\ex\ex_pool.cpp" />
+    <ClCompile Include="api\ex\ex_sync.cpp" />
+    <ClCompile Include="api\ex\ex_pushlock.cpp" />
+    <ClCompile Include="api\ex\ex_misc.cpp" />
+    <ClCompile Include="api\ex\ex_timer.cpp" />
+    <ClCompile Include="api\ex\ex_wnf_feature.cpp" />
+    <ClCompile Include="api\etw\etw_trace.cpp" />
+    <ClCompile Include="api\etw\wpp_wmi.cpp" />
+    <ClCompile Include="api\mm\mm_pool.cpp" />
+    <ClCompile Include="api\mm\mm_mdl.cpp" />
+    <ClCompile Include="api\mm\mm_virtual.cpp" />
+    <ClCompile Include="api\mm\mm_pagable_verifier.cpp" />
+    <ClCompile Include="api\io\io_device.cpp" />
+    <ClCompile Include="api\io\io_pnp_ifc.cpp" />
+    <ClCompile Include="api\io\io_controller.cpp" />
+    <ClCompile Include="api\io\io_irp_builders.cpp" />
+    <ClCompile Include="api\io\io_removelock_wdm.cpp" />
+    <ClCompile Include="api\io\io_csq_reinit.cpp" />
+    <ClCompile Include="api\io\io_workitem.cpp" />
+    <ClCompile Include="api\io\flt_filter.cpp" />
+    <ClCompile Include="api\io\flt_comm_and_context.cpp" />
+    <ClCompile Include="api\io\flt_ecp_and_info.cpp" />
+    <ClCompile Include="api\nt\nt_query.cpp" />
+    <ClCompile Include="api\nt\nt_query_firmware.cpp" />
+    <ClCompile Include="api\nt\nt_query_process.cpp" />
+    <ClCompile Include="api\nt\nt_file.cpp" />
+    <ClCompile Include="api\nt\nt_registry.cpp" />
+    <ClCompile Include="api\nt\nt_memory.cpp" />
+    <ClCompile Include="api\nt\nt_memory_phys.cpp" />
+    <ClCompile Include="api\nt\nt_section.cpp" />
+    <ClCompile Include="api\ps\ps_process.cpp" />
+    <ClCompile Include="api\ps\ps_notify.cpp" />
+    <ClCompile Include="api\ps\ps_silo_prefix.cpp" />
+    <ClCompile Include="api\ps\se_token.cpp" />
+    <ClCompile Include="api\cng\cng_bcrypt.cpp" />
+    <ClCompile Include="api\tbs\tbs_tpm.cpp" />
+    <ClCompile Include="api\tbs\tbs_tpm_commands.cpp" />
+    <ClCompile Include="api\ob\ob_object.cpp" />
+    <ClCompile Include="api\ob\ob_callbacks.cpp" />
+    <ClCompile Include="api\ob\ob_directory.cpp" />
+    <ClCompile Include="api\ob\cm_callback.cpp" />
+    <ClCompile Include="api\ob\cm_key_objects.cpp" />
+    <ClCompile Include="api\rtl\rtl_string.cpp" />
+    <ClCompile Include="api\rtl\rtl_misc.cpp" />
+    <ClCompile Include="api\rtl\rtl_compress.cpp" />
+    <ClCompile Include="api\rtl\rtl_registry.cpp" />
+    <ClCompile Include="api\rtl\rtl_bitmap_avl.cpp" />
+    <ClCompile Include="api\rtl\crt_string.cpp" />
+    <ClCompile Include="api\wdf\wdf_loader.cpp" />
+    <ClCompile Include="api\wdf\wdf_core.cpp" />
+    <ClCompile Include="api\wdf\wdf_device.cpp" />
+    <ClCompile Include="api\wdf\wdf_core_util.cpp" />
+    <ClCompile Include="api\wdf\wdf_io_sync.cpp" />
+    <ClCompile Include="api\net\net_ndis.cpp" />
+    <ClCompile Include="api\net\net_wfp_wsk.cpp" />
+    <ClCompile Include="host\main\kevlar.cpp" />
+    <ClCompile Include="host\main\kevlar_cli.cpp" />
+    <ClCompile Include="host\main\kevlar_vreg_seed.cpp" />
+    <ClCompile Include="host\config\mini_json.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_snapshot.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_snapshot_v4.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_snapshot_trace.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_ioctl_replay.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_replay_flt.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_replay_net.cpp" />
+    <ClCompile Include="host\telemetry\kevlar_telemetry.cpp" />
+    <ClCompile Include="host\providers\provider.cpp" />
+    <ClCompile Include="host\providers\ntoskrnl_provider.cpp" />
+    <ClCompile Include="host\providers\ntoskrnl_exports_table.cpp" />
+    <ClCompile Include="host\providers\static_export_provider.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="core\exec\unicorn_engine.h" />
+    <ClInclude Include="core\exec\unicorn_engine_internal.h" />
+    <ClInclude Include="core\exec\instruction_emulator.h" />
+    <ClInclude Include="core\exec\insn_emulator_internal.h" />
+    <ClInclude Include="core\exec\timing_spoof.h" />
+    <ClInclude Include="core\exception\seh_dispatch.h" />
+    <ClInclude Include="core\exception\seh_unwind_helpers.h" />
+    <ClInclude Include="core\diagnostics\diag_center.h" />
+    <ClInclude Include="core\io\io_manager.h" />
+    <ClInclude Include="core\io\ioctl_framing_xxtea.h" />
+    <ClInclude Include="core\io\irp_dispatch.h" />
+    <ClInclude Include="core\loader\environment.h" />
+    <ClInclude Include="core\loader\kernel_structs.h" />
+    <ClInclude Include="core\memory\unicorn_memory.h" />
+    <ClInclude Include="core\memory\guest_page_tables.h" />
+    <ClInclude Include="core\memory\guest_page_tables_internal.h" />
+    <ClInclude Include="core\object\handle_manager.h" />
+    <ClInclude Include="core\process\unicorn_threading.h" />
+    <ClInclude Include="core\registry\virtual_fs.h" />
+    <ClInclude Include="core\debug\dbg_print.h" />
+    <ClInclude Include="core\debug\dbg_misc.h" />
+    <ClInclude Include="core\debug\dbg_render.h" />
+    <ClInclude Include="core\debug\dbg_bugcheck.h" />
+    <ClInclude Include="core\debug\dbg_bugcheck_table.h" />
+    <ClInclude Include="core\debug\gdb_stub.h" />
+    <ClInclude Include="core\debug\gdb_stub_internal.h" />
+    <ClInclude Include="core\debug\gdb_stub_regs.h" />
+    <ClInclude Include="core\debug\gdb_stub_commands.h" />
+    <ClInclude Include="api\ke\ke_apc.h" />
+    <ClInclude Include="api\ke\ke_event.h" />
+    <ClInclude Include="api\ke\ke_timer.h" />
+    <ClInclude Include="api\ke\ke_sync.h" />
+    <ClInclude Include="api\ke\ke_misc.h" />
+    <ClInclude Include="api\ex\ex_pool.h" />
+    <ClInclude Include="api\ex\ex_sync.h" />
+    <ClInclude Include="api\ex\ex_pushlock.h" />
+    <ClInclude Include="api\ex\ex_misc.h" />
+    <ClInclude Include="api\ex\ex_wnf_feature.h" />
+    <ClInclude Include="api\etw\etw_trace.h" />
+    <ClInclude Include="api\etw\wpp_wmi.h" />
+    <ClInclude Include="api\mm\mm_pool.h" />
+    <ClInclude Include="api\mm\mm_mdl.h" />
+    <ClInclude Include="api\mm\mm_virtual.h" />
+    <ClInclude Include="api\io\io_device.h" />
+    <ClInclude Include="api\io\io_removelock_wdm.h" />
+    <ClInclude Include="api\io\flt_filter.h" />
+    <ClInclude Include="api\io\flt_internal.h" />
+    <ClInclude Include="api\io\flt_ecp_and_info.h" />
+    <ClInclude Include="api\nt\nt_query.h" />
+    <ClInclude Include="api\nt\nt_file.h" />
+    <ClInclude Include="api\nt\nt_registry.h" />
+    <ClInclude Include="api\nt\nt_memory.h" />
+    <ClInclude Include="api\nt\nt_memory_internal.h" />
+    <ClInclude Include="api\ps\ps_process.h" />
+    <ClInclude Include="api\ps\ps_notify.h" />
+    <ClInclude Include="api\ps\ps_silo_prefix.h" />
+    <ClInclude Include="api\ps\se_token.h" />
+    <ClInclude Include="api\cng\cng_bcrypt.h" />
+    <ClInclude Include="api\tbs\tbs_tpm.h" />
+    <ClInclude Include="api\tbs\tbs_tpm_internal.h" />
+    <ClInclude Include="api\ob\ob_object.h" />
+    <ClInclude Include="api\ob\ob_directory.h" />
+    <ClInclude Include="api\ob\cm_callback.h" />
+    <ClInclude Include="api\rtl\rtl_string.h" />
+    <ClInclude Include="api\rtl\rtl_misc.h" />
+    <ClInclude Include="api\rtl\rtl_registry.h" />
+    <ClInclude Include="api\rtl\rtl_bitmap_avl.h" />
+    <ClInclude Include="api\rtl\crt_string.h" />
+    <ClInclude Include="api\wdf\wdf_func_enum.h" />
+    <ClInclude Include="api\wdf\wdf_loader.h" />
+    <ClInclude Include="api\net\net_ndis.h" />
+    <ClInclude Include="api\net\net_wfp_wsk.h" />
+    <ClInclude Include="include\common.h" />
+    <ClInclude Include="include\nt_define.h" />
+    <ClInclude Include="include\ntoskrnl_struct.h" />
+    <ClInclude Include="include\utils.h" />
+    <ClInclude Include="host\config\config.h" />
+    <ClInclude Include="host\config\kevlar_snapshot.h" />
+    <ClInclude Include="host\config\kevlar_telemetry.h" />
+    <ClInclude Include="host\config\mini_json.h" />
+    <ClInclude Include="host\main\kevlar_cli.h" />
+    <ClInclude Include="host\main\kevlar_vreg_seed.h" />
+    <ClInclude Include="host\snapshot\kevlar_snapshot_internal.h" />
+    <ClInclude Include="host\providers\provider.h" />
+    <ClInclude Include="host\providers\ntoskrnl_provider.h" />
+    <ClInclude Include="host\providers\static_export_provider.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

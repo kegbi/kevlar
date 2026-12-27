@@ -1,0 +1,847 @@
+#include "core/memory/unicorn_memory.h"
+#include "core/memory/guest_page_tables.h"
+#include "core/exec/unicorn_engine.h"
+#include "core/process/unicorn_threading.h"
+#include "api/nt/nt_memory.h"
+#include <Logger/Logger.h>
+#include <malloc.h>
+#include <algorithm>
+#include <unordered_set>
+#include <vector>
+
+namespace UnicornMem {
+    uint64_t NextPoolAddr = 0xFFFFB00000000000ULL;
+    uint64_t NextUsermodeAddr = USERMODE_MAPPING_BASE;
+    std::map<uint64_t, AllocInfo> Allocations;
+    std::unordered_map<void*, uint64_t> HostToUcMap;
+    std::shared_mutex PoolLock;
+
+    namespace {
+        std::map<uint64_t, AllocInfo>::iterator FindContainingLocked(uint64_t UcAddr) {
+            if (Allocations.empty()) return Allocations.end();
+            auto It = Allocations.upper_bound(UcAddr);
+            if (It == Allocations.begin()) return Allocations.end();
+            --It;
+            if (UcAddr >= It->first && UcAddr < It->first + It->second.Size) {
+                return It;
+            }
+            return Allocations.end();
+        }
+
+        std::vector<uc_engine*> CollectSafeLocalEngines(uc_engine* CallerUc) {
+            std::vector<uc_engine*> Engines;
+            if (CallerUc && (CallerUc != UnicornEmu::PrimaryEngine || UnicornEmu::IsPrimaryEngineSafeOnCurrentThread())) {
+                Engines.push_back(CallerUc);
+            }
+            if (UnicornEmu::PrimaryEngine && UnicornEmu::IsPrimaryEngineSafeOnCurrentThread()) {
+                if (Engines.empty() || Engines.front() != UnicornEmu::PrimaryEngine) {
+                    Engines.push_back(UnicornEmu::PrimaryEngine);
+                }
+            }
+            return Engines;
+        }
+
+        bool HasPeerRunningEngines(uc_engine* CallerUc) {
+            if (UnicornEmu::PrimaryEngine &&
+                CallerUc != UnicornEmu::PrimaryEngine &&
+                !UnicornEmu::IsPrimaryEngineSafeOnCurrentThread()) {
+                return true;
+            }
+            DWORD SelfOsTid = GetCurrentThreadId();
+            std::lock_guard<std::mutex> TLock(UnicornThread::ThreadLock);
+            for (const auto& [OsTid, Ctx] : UnicornThread::ThreadMap) {
+                if (Ctx && Ctx->Running && OsTid != SelfOsTid && Ctx->Engine && Ctx->Engine != CallerUc) {
+                    return true;
+                }
+            }
+            for (const auto& [GuestTid, Ctx] : UnicornThread::ThreadByIdMap) {
+                (void)GuestTid;
+                if (Ctx && Ctx->Running && !Ctx->Finished.load(std::memory_order_acquire) &&
+                    Ctx->Engine && Ctx->Engine != CallerUc) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        struct QuarantinedBuf {
+            void* HostPtr = nullptr;
+            uint64_t Size = 0;
+        };
+        std::mutex QuarantineLock;
+        std::vector<QuarantinedBuf> QuarantinedBuffers;
+
+        struct ProtRange {
+            uint64_t Size = 0;
+            uint32_t Perms = UC_PROT_ALL;
+            uint64_t Epoch = 0;
+        };
+        std::shared_mutex gProtLock;
+        std::map<uint64_t, ProtRange> gProtRanges;
+        std::map<uint64_t, ProtRange> gLogicalProtRanges;
+        std::atomic<uint64_t> gProtEpoch{ 1 };
+
+        bool EraseOrTrimProtMapLocked(std::map<uint64_t, ProtRange>& Map, uint64_t Start, uint64_t End) {
+            if (Map.empty() || End <= Start)
+                return false;
+            bool Modified = false;
+            auto It = Map.upper_bound(Start);
+            if (It != Map.begin())
+                --It;
+            while (It != Map.end() && It->first < End) {
+                uint64_t RStart = It->first;
+                uint64_t REnd = RStart + It->second.Size;
+                if (REnd <= Start) {
+                    ++It;
+                    continue;
+                }
+                ProtRange Old = It->second;
+                It = Map.erase(It);
+                Modified = true;
+                if (RStart < Start) {
+                    Map[RStart] = ProtRange{ Start - RStart, Old.Perms, Old.Epoch };
+                }
+                if (REnd > End) {
+                    auto Ins = Map.emplace(End, ProtRange{ REnd - End, Old.Perms, Old.Epoch });
+                    It = Ins.first;
+                    ++It;
+                }
+            }
+            return Modified;
+        }
+
+        bool EraseOrTrimProtOverlapLocked(uint64_t Start, uint64_t End) {
+            return EraseOrTrimProtMapLocked(gProtRanges, Start, End);
+        }
+
+        void AddToMappedRegions(uint64_t Base, uint64_t Size, void* HostPtr, const std::string& Name, uint32_t Perms) {
+            std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
+            for (auto& R : UnicornEmu::MappedRegions) {
+                if (R.UcBase == Base) {
+                    R.Size = Size;
+                    R.HostPtr = HostPtr;
+                    R.Name = Name;
+                    R.Perms = Perms;
+                    return;
+                }
+            }
+            UnicornEmu::MappedRegions.push_back({ Base, Size, HostPtr, Name, Perms });
+        }
+
+        void RemoveFromMappedRegions(uint64_t Base) {
+            std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
+            UnicornEmu::MappedRegions.erase(
+                std::remove_if(UnicornEmu::MappedRegions.begin(), UnicornEmu::MappedRegions.end(),
+                    [Base](const MemoryRegion& R) { return R.UcBase == Base; }),
+                UnicornEmu::MappedRegions.end());
+        }
+
+        uint64_t AllocatePoolInternal(uc_engine* Uc, uint64_t Size, const char* Name, const char* LogKind) {
+            if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+            if (Size == 0) Size = 0x1000;
+            uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+
+            void* HostBuf = _aligned_malloc(AlignedSize, 0x1000);
+            if (!HostBuf) {
+                Logger::Log("{RED}%s '%s' FAILED: size=0x%llx{RESET}\n", LogKind, Name ? Name : "", AlignedSize);
+                return 0;
+            }
+            memset(HostBuf, 0, AlignedSize);
+
+            uint64_t CurrentAddr = 0;
+            std::string NameStr = Name ? std::string(Name) : std::string("Pool");
+            {
+                std::unique_lock<std::shared_mutex> Guard(PoolLock);
+                CurrentAddr = NextPoolAddr;
+                NextPoolAddr += AlignedSize;
+                Allocations[CurrentAddr] = AllocInfo{ HostBuf, AlignedSize, NameStr, true };
+                HostToUcMap[HostBuf] = CurrentAddr;
+            }
+
+            auto Engines = CollectSafeLocalEngines(Uc);
+            bool PrimaryMappedOk = Engines.empty();
+            {
+                std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                for (uc_engine* TargetUc : Engines) {
+                    uc_err Err = uc_mem_map_ptr(TargetUc, CurrentAddr, AlignedSize, UC_PROT_ALL, HostBuf);
+                    if (TargetUc == Uc || TargetUc == UnicornEmu::PrimaryEngine) {
+                        if (Err == UC_ERR_OK) PrimaryMappedOk = true;
+                    }
+                }
+            }
+
+            if (!PrimaryMappedOk && Uc) {
+                Logger::Log("{RED}%s '%s' uc_mem_map_ptr FAILED: 0x%llx size=0x%llx{RESET}\n",
+                    LogKind, Name ? Name : "", CurrentAddr, AlignedSize);
+                {
+                    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+                    HostToUcMap.erase(HostBuf);
+                    Allocations.erase(CurrentAddr);
+                }
+                _aligned_free(HostBuf);
+                return 0;
+            }
+
+            AddToMappedRegions(CurrentAddr, AlignedSize, HostBuf, NameStr, UC_PROT_ALL);
+            GuestPageTables::NotifyVaRangeChanged(CurrentAddr, CurrentAddr + AlignedSize);
+
+            if (UnicornEmu::DiagnosticHooksEnabled) {
+                Logger::Log("{BLU}%s '%s': 0x%llx (size=0x%llx){RESET}\n",
+                    LogKind, Name ? Name : "", CurrentAddr, AlignedSize);
+            }
+
+            return CurrentAddr;
+        }
+    } // namespace
+} // namespace UnicornMem
+
+uint64_t UnicornMem::AllocatePool(uc_engine* Uc, uint64_t Size) {
+    return AllocatePoolInternal(Uc, Size, nullptr, "Pool alloc");
+}
+
+uint64_t UnicornMem::AllocatePoolWithTag(uc_engine* Uc, uint64_t Size, uint32_t Tag) {
+    char TagStr[5] = {};
+    memcpy(TagStr, &Tag, 4);
+    return AllocatePoolInternal(Uc, Size, TagStr, "Pool alloc tag");
+}
+
+void UnicornMem::FreePool(uc_engine* Uc, uint64_t UcAddr) {
+    void* HostBuf = nullptr;
+    uint64_t Size = 0;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        auto It = Allocations.find(UcAddr);
+        if (It == Allocations.end()) {
+            Logger::Log("{RED}Pool free: 0x%llx not found{RESET}\n", UcAddr);
+            return;
+        }
+        HostBuf = It->second.HostPtr;
+        Size = It->second.Size;
+        HostToUcMap.erase(HostBuf);
+        Allocations.erase(It);
+    }
+
+    RemoveFromMappedRegions(UcAddr);
+    ClearPageProtection(UcAddr, Size);
+    if (HostBuf) {
+        ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
+    }
+
+    if (Size > 0) {
+        GuestPageTables::NotifyVaRangeChanged(UcAddr, UcAddr + Size);
+        auto Engines = CollectSafeLocalEngines(Uc);
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        for (uc_engine* TargetUc : Engines) {
+            uc_mem_unmap(TargetUc, UcAddr, Size);
+        }
+    }
+
+    if (HostBuf) {
+        if (HasPeerRunningEngines(Uc)) {
+            std::lock_guard<std::mutex> QGuard(QuarantineLock);
+            QuarantinedBuffers.push_back({ HostBuf, Size });
+        } else {
+            if (Size > 0) {
+                memset(HostBuf, 0xDD, (size_t)Size);
+            }
+            _aligned_free(HostBuf);
+            DrainQuarantine();
+        }
+    }
+
+    if (UnicornEmu::DiagnosticHooksEnabled)
+        Logger::Log("{BLU}Pool free: 0x%llx{RESET}\n", UcAddr);
+}
+
+uint64_t UnicornMem::AllocateVariable(uc_engine* Uc, uint64_t Size, const char* Name) {
+    if (UnicornEmu::DiagnosticHooksEnabled)
+        Logger::Log("{BLU}Allocate Request raw size: %llu{RESET}\n", (unsigned long long)Size);
+    return AllocatePoolInternal(Uc, Size, Name, "Variable alloc");
+}
+
+void* UnicornMem::UcToHost(uint64_t UcAddr) {
+    std::shared_lock<std::shared_mutex> Guard(PoolLock);
+    auto It = FindContainingLocked(UcAddr);
+    if (It == Allocations.end()) return nullptr;
+    return static_cast<uint8_t*>(It->second.HostPtr) + (UcAddr - It->first);
+}
+
+void* UnicornMem::ResolveGuestToHost(uint64_t UcAddr) {
+    if (!UcAddr) return nullptr;
+    bool Blocked = false;
+    if (void* Ov = GuestPageTables::ResolveEnginePteOverrideHostPtr(nullptr, UcAddr, Blocked))
+        return Ov;
+    if (Blocked)
+        return nullptr;
+    if (void* P = UcToHost(UcAddr)) return P;
+    if (GuestPageTables::IsSelfRefVa(UcAddr)) return GuestPageTables::ResolveSelfRefVa(nullptr, UcAddr);
+    return ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(UcAddr);
+}
+
+bool UnicornMem::ReadGuestBytes(uc_engine* Uc, uint64_t Va, void* OutBuf, size_t Size) {
+    if (Size == 0) return true;
+    if (!Va || !OutBuf) return false;
+    if (Va + Size < Va) return false;
+    if (!Uc) {
+        Uc = UnicornThread::GetCurrentEngine();
+        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    }
+    uint8_t* Dst = static_cast<uint8_t*>(OutBuf);
+    uint64_t Cur = Va;
+    size_t Rem = Size;
+    while (Rem > 0) {
+        size_t PageOff = (size_t)(Cur & 0xFFFULL);
+        size_t Chunk = (std::min)(Rem, (size_t)0x1000u - PageOff);
+        if (const void* HostPtr = ResolveGuestToHost(Cur)) {
+            memcpy(Dst, HostPtr, Chunk);
+        } else if (Uc && uc_mem_read(Uc, Cur, Dst, Chunk) == UC_ERR_OK) {
+            // copied via Unicorn
+        } else {
+            return false;
+        }
+        Dst += Chunk;
+        Cur += Chunk;
+        Rem -= Chunk;
+    }
+    return true;
+}
+
+bool UnicornMem::WriteGuestBytes(uc_engine* Uc, uint64_t Va, const void* InBuf, size_t Size) {
+    if (Size == 0) return true;
+    if (!Va || !InBuf) return false;
+    if (Va + Size < Va) return false;
+    if (!Uc) {
+        Uc = UnicornThread::GetCurrentEngine();
+        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    }
+    const uint8_t* Src = static_cast<const uint8_t*>(InBuf);
+    uint64_t Cur = Va;
+    size_t Rem = Size;
+    while (Rem > 0) {
+        size_t PageOff = (size_t)(Cur & 0xFFFULL);
+        size_t Chunk = (std::min)(Rem, (size_t)0x1000u - PageOff);
+        if (void* HostPtr = ResolveGuestToHost(Cur)) {
+            memcpy(HostPtr, Src, Chunk);
+        } else if (Uc && uc_mem_write(Uc, Cur, Src, Chunk) == UC_ERR_OK) {
+            // written via Unicorn
+        } else {
+            return false;
+        }
+        Src += Chunk;
+        Cur += Chunk;
+        Rem -= Chunk;
+    }
+    return true;
+}
+
+bool UnicornMem::ReadGuestUnicodeString(uc_engine* Uc, uint64_t UsVa, std::wstring& Out, size_t MaxChars) {
+    Out.clear();
+    if (!UsVa) return false;
+    struct RawUnicodeString {
+        uint16_t Length;
+        uint16_t MaximumLength;
+        uint32_t Pad;
+        uint64_t Buffer;
+    } Us{};
+    if (!ReadGuestBytes(Uc, UsVa, &Us, sizeof(Us)))
+        return false;
+    if (Us.Length == 0 || !Us.Buffer)
+        return true;
+    size_t Chars = Us.Length / sizeof(wchar_t);
+    if (Chars > MaxChars) Chars = MaxChars;
+    if (Chars == 0) return true;
+    Out.assign(Chars, L'\0');
+    if (!ReadGuestBytes(Uc, Us.Buffer, Out.data(), Chars * sizeof(wchar_t))) {
+        Out.clear();
+        return false;
+    }
+    return true;
+}
+
+uint64_t UnicornMem::HostToUc(void* HostPtr) {
+    std::shared_lock<std::shared_mutex> Guard(PoolLock);
+    auto It = HostToUcMap.find(HostPtr);
+    return (It != HostToUcMap.end()) ? It->second : 0;
+}
+
+bool UnicornMem::IsTracked(uint64_t UcAddr) {
+    std::shared_lock<std::shared_mutex> Guard(PoolLock);
+    return FindContainingLocked(UcAddr) != Allocations.end();
+}
+
+void UnicornMem::TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
+    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+
+    uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+    Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), false };
+    auto MapIt = HostToUcMap.find(HostPtr);
+    if (MapIt == HostToUcMap.end() ||
+        UcAddr >= 0xFFFF000000000000ULL ||
+        MapIt->second < 0xFFFF000000000000ULL) {
+        HostToUcMap[HostPtr] = UcAddr;
+    }
+
+    Logger::Log("{BLU}Track existing '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
+        Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
+}
+
+void UnicornMem::TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
+    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+
+    uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+    Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true };
+    auto MapIt = HostToUcMap.find(HostPtr);
+    if (MapIt == HostToUcMap.end() ||
+        UcAddr >= 0xFFFF000000000000ULL ||
+        MapIt->second < 0xFFFF000000000000ULL) {
+        HostToUcMap[HostPtr] = UcAddr;
+    }
+
+    Logger::Log("{BLU}Track existing owned '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
+        Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
+}
+
+void UnicornMem::TrackExistingRegion(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name, uint32_t Perms) {
+    uint64_t AlignedSize = PAGE_ALIGN_UP(Size ? Size : 0x1000ULL);
+    TrackExisting(UcAddr, HostPtr, AlignedSize, Name);
+    AddToMappedRegions(UcAddr, AlignedSize, HostPtr, Name ? std::string(Name) : std::string("Region"), Perms ? Perms : UC_PROT_ALL);
+}
+
+void UnicornMem::Untrack(uint64_t UcAddr) {
+    uint64_t Size = 0;
+    void* HostBuf = nullptr;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        auto It = Allocations.find(UcAddr);
+        if (It != Allocations.end()) {
+            Size = It->second.Size;
+            HostBuf = It->second.HostPtr;
+            if (It->second.HostPtr) {
+                auto MapIt = HostToUcMap.find(It->second.HostPtr);
+                if (MapIt != HostToUcMap.end() && MapIt->second == UcAddr) {
+                    HostToUcMap.erase(MapIt);
+                }
+            }
+            Allocations.erase(It);
+        }
+    }
+    RemoveFromMappedRegions(UcAddr);
+    if (HostBuf) {
+        ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
+    }
+    if (Size > 0) {
+        ClearPageProtection(UcAddr, Size);
+    }
+}
+
+void UnicornMem::ReleaseAllOwnedBuffers() {
+    std::unordered_set<void*> ToFree;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        for (const auto& [Addr, Info] : Allocations) {
+            (void)Addr;
+            if (Info.OwnsHostPtr && Info.HostPtr) {
+                ToFree.insert(Info.HostPtr);
+            }
+        }
+        Allocations.clear();
+        HostToUcMap.clear();
+        NextPoolAddr = POOL_BASE_UC;
+        NextUsermodeAddr = USERMODE_MAPPING_BASE;
+    }
+    for (void* Ptr : ToFree) {
+        _aligned_free(Ptr);
+    }
+    DrainQuarantine();
+}
+
+void UnicornMem::QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64_t Size) {
+    if (!HostPtr) return;
+    if (HasPeerRunningEngines(CallerUc)) {
+        std::lock_guard<std::mutex> QGuard(QuarantineLock);
+        QuarantinedBuffers.push_back({ HostPtr, Size });
+    } else {
+        if (Size > 0) {
+            memset(HostPtr, 0xDD, (size_t)Size);
+        }
+        _aligned_free(HostPtr);
+        DrainQuarantine();
+    }
+}
+
+void UnicornMem::DrainQuarantine() {
+    if (HasPeerRunningEngines(nullptr)) {
+        return;
+    }
+    std::vector<QuarantinedBuf> ToFree;
+    {
+        std::lock_guard<std::mutex> QGuard(QuarantineLock);
+        ToFree.swap(QuarantinedBuffers);
+    }
+    for (const auto& Q : ToFree) {
+        if (Q.HostPtr) {
+            if (Q.Size > 0) {
+                memset(Q.HostPtr, 0xDD, (size_t)Q.Size);
+            }
+            _aligned_free(Q.HostPtr);
+        }
+    }
+}
+
+bool UnicornMem::FindAllocation(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t& OutSize) {
+    std::shared_lock<std::shared_mutex> Guard(PoolLock);
+    auto It = FindContainingLocked(UcAddr);
+    if (It == Allocations.end()) return false;
+    OutBase = It->first;
+    OutHost = It->second.HostPtr;
+    OutSize = It->second.Size ? It->second.Size : 0x1000;
+    return true;
+}
+
+uint64_t UnicornMem::AllocateUsermode(uc_engine* Uc, uint64_t Size, void* HostBuf) {
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (Size == 0) Size = 0x1000;
+    uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+
+    uint64_t CurrentAddr = 0;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        CurrentAddr = NextUsermodeAddr;
+        if (CurrentAddr < 0x7FFF0000ULL && CurrentAddr + AlignedSize > 0x7FFE0000ULL) {
+            CurrentAddr = 0x7FFF0000ULL;
+        }
+        if (CurrentAddr + AlignedSize >= 0x7FFFFFFEFFFFULL) {
+            Logger::Log("{RED}AllocateUsermode: exhausted usermode address space{RESET}\n");
+            return 0;
+        }
+        NextUsermodeAddr = CurrentAddr + AlignedSize;
+        Allocations[CurrentAddr] = AllocInfo{ HostBuf, AlignedSize, "UsermodeMapping", false };
+        auto MapIt = HostToUcMap.find(HostBuf);
+        if (MapIt == HostToUcMap.end() || MapIt->second < 0xFFFF000000000000ULL) {
+            HostToUcMap[HostBuf] = CurrentAddr;
+        }
+    }
+
+    auto Engines = CollectSafeLocalEngines(Uc);
+    bool MappedOk = Engines.empty();
+    {
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        for (uc_engine* TargetUc : Engines) {
+            uc_err Err = uc_mem_map_ptr(TargetUc, CurrentAddr, AlignedSize, UC_PROT_ALL, HostBuf);
+            if (TargetUc == Uc || TargetUc == UnicornEmu::PrimaryEngine) {
+                if (Err == UC_ERR_OK) MappedOk = true;
+            }
+        }
+    }
+
+    if (!MappedOk && Uc) {
+        Logger::Log("{RED}AllocateUsermode uc_mem_map_ptr FAILED: 0x%llx size=0x%llx{RESET}\n",
+            CurrentAddr, AlignedSize);
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        HostToUcMap.erase(HostBuf);
+        Allocations.erase(CurrentAddr);
+        return 0;
+    }
+
+    AddToMappedRegions(CurrentAddr, AlignedSize, HostBuf, "UsermodeMapping", UC_PROT_ALL);
+    GuestPageTables::NotifyVaRangeChanged(CurrentAddr, CurrentAddr + AlignedSize);
+
+    Logger::Log("{BLU}AllocateUsermode: 0x%llx -> host %p (size=0x%llx){RESET}\n", CurrentAddr, HostBuf, AlignedSize);
+    return CurrentAddr;
+}
+
+void UnicornMem::FreeUsermode(uc_engine* Uc, uint64_t UcAddr) {
+    uint64_t Base = 0;
+    void* HostBuf = nullptr;
+    uint64_t AllocSize = 0;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        auto It = FindContainingLocked(UcAddr);
+        if (It == Allocations.end()) {
+            Logger::Log("{YEL}FreeUsermode: 0x%llx not found{RESET}\n", UcAddr);
+            return;
+        }
+        Base = It->first;
+        HostBuf = It->second.HostPtr;
+        AllocSize = It->second.Size;
+        auto MapIt = HostToUcMap.find(HostBuf);
+        if (MapIt != HostToUcMap.end() && MapIt->second == Base) {
+            HostToUcMap.erase(MapIt);
+        }
+        Allocations.erase(It);
+    }
+
+    RemoveFromMappedRegions(Base);
+    ClearPageProtection(Base, AllocSize);
+
+    if (AllocSize > 0) {
+        GuestPageTables::NotifyVaRangeChanged(Base, Base + AllocSize);
+        auto Engines = CollectSafeLocalEngines(Uc);
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        for (uc_engine* TargetUc : Engines) {
+            uc_mem_unmap(TargetUc, Base, AllocSize);
+        }
+    }
+
+    Logger::Log("{BLU}FreeUsermode: 0x%llx (size=0x%llx){RESET}\n", Base, AllocSize);
+}
+
+void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_t Size, uint32_t Perms) {
+    if (Size == 0)
+        return;
+    uint64_t Start = UcAddr & ~0xFFFULL;
+    uint64_t End = PAGE_ALIGN_UP(UcAddr + Size);
+    if (End <= Start)
+        End = Start + 0x1000ULL;
+
+    {
+        std::unique_lock<std::shared_mutex> PLock(gProtLock);
+        EraseOrTrimProtOverlapLocked(Start, End);
+        uint64_t NewEpoch = gProtEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+        gProtRanges[Start] = ProtRange{ End - Start, Perms, NewEpoch };
+    }
+    {
+        std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
+        for (auto& R : UnicornEmu::MappedRegions) {
+            if (R.UcBase >= Start && (R.UcBase + R.Size) <= End) {
+                R.Perms = Perms;
+            }
+        }
+    }
+
+    auto Engines = CollectSafeLocalEngines(CallerUc);
+    if (!Engines.empty()) {
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        for (uc_engine* TargetUc : Engines) {
+            uc_mem_region* Regions = nullptr;
+            uint32_t Count = 0;
+            if (uc_mem_regions(TargetUc, &Regions, &Count) == UC_ERR_OK && Regions) {
+                for (uint32_t I = 0; I < Count; ++I) {
+                    uint64_t RBegin = Regions[I].begin;
+                    uint64_t REnd = Regions[I].end + 1ULL;
+                    uint64_t OvStart = (std::max)(Start, RBegin);
+                    uint64_t OvEnd = (std::min)(End, REnd);
+                    if (OvEnd > OvStart) {
+                        uc_mem_protect(TargetUc, OvStart, OvEnd - OvStart, Perms);
+                    }
+                }
+                uc_free(Regions);
+            } else {
+                uc_mem_protect(TargetUc, Start, End - Start, Perms);
+            }
+        }
+    }
+    GuestPageTables::NotifyVaRangeChanged(Start, End);
+}
+
+void UnicornMem::SetLogicalPageProtection(uint64_t UcAddr, uint64_t Size, uint32_t Perms) {
+    if (Size == 0)
+        return;
+    uint64_t Start = UcAddr & ~0xFFFULL;
+    uint64_t End = PAGE_ALIGN_UP(UcAddr + Size);
+    if (End <= Start)
+        End = Start + 0x1000ULL;
+
+    std::unique_lock<std::shared_mutex> PLock(gProtLock);
+    EraseOrTrimProtMapLocked(gLogicalProtRanges, Start, End);
+    gLogicalProtRanges[Start] = ProtRange{ End - Start, Perms, 0 };
+}
+
+uint32_t UnicornMem::GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms) {
+    std::shared_lock<std::shared_mutex> PLock(gProtLock);
+    if (!gProtRanges.empty()) {
+        auto It = gProtRanges.upper_bound(UcAddr);
+        if (It != gProtRanges.begin()) {
+            --It;
+            if (UcAddr >= It->first && UcAddr < It->first + It->second.Size) {
+                return It->second.Perms;
+            }
+        }
+    }
+    if (!gLogicalProtRanges.empty()) {
+        auto It = gLogicalProtRanges.upper_bound(UcAddr);
+        if (It != gLogicalProtRanges.begin()) {
+            --It;
+            if (UcAddr >= It->first && UcAddr < It->first + It->second.Size) {
+                return It->second.Perms;
+            }
+        }
+    }
+    return DefaultPerms;
+}
+
+void UnicornMem::ClearPageProtection(uint64_t UcAddr, uint64_t Size) {
+    if (Size == 0)
+        return;
+    uint64_t Start = UcAddr & ~0xFFFULL;
+    uint64_t End = PAGE_ALIGN_UP(UcAddr + Size);
+    {
+        std::unique_lock<std::shared_mutex> PLock(gProtLock);
+        EraseOrTrimProtOverlapLocked(Start, End);
+        EraseOrTrimProtMapLocked(gLogicalProtRanges, Start, End);
+    }
+    GuestPageTables::NotifyVaRangeChanged(Start, End);
+}
+
+void UnicornMem::ResetAllPageProtections() {
+    {
+        std::unique_lock<std::shared_mutex> PLock(gProtLock);
+        gProtRanges.clear();
+        gLogicalProtRanges.clear();
+        gProtEpoch.store(1, std::memory_order_release);
+    }
+    GuestPageTables::ResetAll();
+}
+
+uint64_t UnicornMem::GetProtectionEpoch() {
+    return gProtEpoch.load(std::memory_order_acquire);
+}
+
+bool UnicornMem::SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, uint64_t CurrentPc) {
+    if (!Uc)
+        return false;
+    struct PendingSpan {
+        uint64_t Start;
+        uint64_t End;
+        uint32_t Perms;
+    };
+    std::vector<PendingSpan> Spans;
+    uint64_t TargetEpoch = 0;
+    {
+        std::shared_lock<std::shared_mutex> PLock(gProtLock);
+        TargetEpoch = gProtEpoch.load(std::memory_order_acquire);
+        if (InOutSeenEpoch == TargetEpoch)
+            return false;
+        for (const auto& [Base, Info] : gProtRanges) {
+            if (Info.Epoch > InOutSeenEpoch) {
+                Spans.push_back({ Base, Base + Info.Size, Info.Perms });
+            }
+        }
+    }
+    InOutSeenEpoch = TargetEpoch;
+    if (Spans.empty())
+        return false;
+
+    bool CurrentPcLostExec = false;
+    bool AnyProtChanged = false;
+    std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+    uc_mem_region* Regions = nullptr;
+    uint32_t Count = 0;
+    if (uc_mem_regions(Uc, &Regions, &Count) == UC_ERR_OK && Regions) {
+        for (const auto& S : Spans) {
+            if (CurrentPc >= S.Start && CurrentPc < S.End && (S.Perms & UC_PROT_EXEC) == 0) {
+                CurrentPcLostExec = true;
+            }
+            for (uint32_t I = 0; I < Count; ++I) {
+                uint64_t RBegin = Regions[I].begin;
+                uint64_t REnd = Regions[I].end + 1ULL;
+                uint64_t OvStart = (std::max)(S.Start, RBegin);
+                uint64_t OvEnd = (std::min)(S.End, REnd);
+                if (OvEnd > OvStart && Regions[I].perms != S.Perms) {
+                    if (uc_mem_protect(Uc, OvStart, OvEnd - OvStart, S.Perms) == UC_ERR_OK) {
+                        AnyProtChanged = true;
+                    }
+                }
+            }
+        }
+        uc_free(Regions);
+    }
+    return AnyProtChanged || CurrentPcLostExec;
+}
+
+void UnicornMem::ApplyProtectionOverridesToNewEngine(uc_engine* Uc, uint64_t RegionBase, uint64_t RegionSize) {
+    if (!Uc || RegionSize == 0)
+        return;
+    uint64_t RegionEnd = RegionBase + RegionSize;
+    std::shared_lock<std::shared_mutex> PLock(gProtLock);
+    if (gProtRanges.empty())
+        return;
+    auto It = gProtRanges.upper_bound(RegionBase);
+    if (It != gProtRanges.begin())
+        --It;
+    while (It != gProtRanges.end() && It->first < RegionEnd) {
+        uint64_t OvStart = (std::max)(RegionBase, It->first);
+        uint64_t OvEnd = (std::min)(RegionEnd, It->first + It->second.Size);
+        if (OvEnd > OvStart) {
+            uc_mem_protect(Uc, OvStart, OvEnd - OvStart, It->second.Perms);
+        }
+        ++It;
+    }
+}
+
+namespace {
+std::string HexEncodeAscii(const std::string& S) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string Out;
+    Out.reserve(S.size() * 2);
+    for (unsigned char C : S) {
+        Out.push_back(kHex[(C >> 4) & 0xFu]);
+        Out.push_back(kHex[C & 0xFu]);
+    }
+    return Out.empty() ? std::string("-") : Out;
+}
+
+bool HexDecodeAscii(const std::string& Hex, std::string& Out) {
+    Out.clear();
+    if (Hex == "-") return true;
+    if ((Hex.size() & 1u) != 0) return false;
+    Out.reserve(Hex.size() / 2);
+    auto Nib = [](char C) -> int {
+        if (C >= '0' && C <= '9') return C - '0';
+        if (C >= 'a' && C <= 'f') return 10 + (C - 'a');
+        if (C >= 'A' && C <= 'F') return 10 + (C - 'A');
+        return -1;
+    };
+    for (size_t I = 0; I < Hex.size(); I += 2) {
+        int Hi = Nib(Hex[I]), Lo = Nib(Hex[I + 1]);
+        if (Hi < 0 || Lo < 0) return false;
+        Out.push_back((char)((Hi << 4) | Lo));
+    }
+    return true;
+}
+} // namespace
+
+void UnicornMem::ExportPoolMetadata(std::ostream& Out, uint32_t& OutCount) {
+    OutCount = 0;
+    std::shared_lock<std::shared_mutex> Lock(PoolLock);
+    char Buf[128] = {};
+    for (const auto& [Base, Info] : Allocations) {
+        if (Base < POOL_BASE_UC || Base >= POOL_BASE_UC + 0x200000000ULL)
+            continue;
+        std::string Enc = HexEncodeAscii(Info.Name);
+        snprintf(Buf, sizeof(Buf), "0x%llx\t0x%llx\t%u\t",
+            (unsigned long long)Base, (unsigned long long)Info.Size, Info.OwnsHostPtr ? 1u : 0u);
+        Out << Buf << Enc << "\n";
+        OutCount++;
+    }
+}
+
+bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
+    std::string Line;
+    uint32_t Loaded = 0;
+    while (std::getline(In, Line)) {
+        if (!Line.empty() && Line.back() == '\r') Line.pop_back();
+        if (Line.empty() || Line[0] == '#') continue;
+        std::string SBase, SSize, SOwns, SEnc;
+        size_t T1 = Line.find('\t');
+        size_t T2 = (T1 == std::string::npos) ? std::string::npos : Line.find('\t', T1 + 1);
+        size_t T3 = (T2 == std::string::npos) ? std::string::npos : Line.find('\t', T2 + 1);
+        if (T1 == std::string::npos || T2 == std::string::npos || T3 == std::string::npos) return false;
+        SBase = Line.substr(0, T1);
+        SSize = Line.substr(T1 + 1, T2 - T1 - 1);
+        SOwns = Line.substr(T2 + 1, T3 - T2 - 1);
+        SEnc = Line.substr(T3 + 1);
+        std::string DecName;
+        if (!HexDecodeAscii(SEnc, DecName)) return false;
+        uint64_t Base = _strtoui64(SBase.c_str(), nullptr, 16);
+        uint64_t Size = _strtoui64(SSize.c_str(), nullptr, 16);
+        if (!Base || !Size || Size > (64ULL * 1024ULL * 1024ULL)) return false;
+        std::unique_lock<std::shared_mutex> Lock(PoolLock);
+        auto It = Allocations.find(Base);
+        if (It != Allocations.end()) {
+            if (!DecName.empty()) It->second.Name = DecName;
+        }
+        Loaded++;
+    }
+    return Loaded == ExpectedCount;
+}

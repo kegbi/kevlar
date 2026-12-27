@@ -1,0 +1,397 @@
+#include "include/common.h"
+#include "ex_misc.h"
+#include "api/rtl/crt_string.h"
+#include "core/exec/timing_spoof.h"
+#include <algorithm>
+#include <cstdio>
+#include <cwctype>
+#include <mutex>
+#include <objbase.h>
+#include <ostream>
+#include <unordered_map>
+#include <vector>
+
+static uc_engine* GetActiveEngineForExMisc() {
+    auto* Uc = UnicornThread::GetCurrentEngine();
+    return Uc ? Uc : UnicornEmu::PrimaryEngine;
+}
+
+namespace {
+struct KevlarCallbackRegistration {
+    LIST_ENTRY ListEntry;
+    uint64_t CallbackObjectUc;
+    uint64_t CallbackFunctionUc;
+    uint64_t CallbackContextUc;
+};
+
+std::mutex gCallbackLock;
+std::unordered_map<std::wstring, uint64_t> gNamedCallbacks;
+std::unordered_map<uint64_t, std::vector<uint64_t>> gObjectRegistrations;
+
+std::wstring NormalizeCallbackName(const wchar_t* Raw, size_t CharLen) {
+    std::wstring Out;
+    Out.reserve(CharLen);
+    for (size_t I = 0; I < CharLen && Raw[I] != L'\0'; ++I) {
+        Out.push_back((wchar_t)std::towlower(Raw[I]));
+    }
+    return Out;
+}
+
+bool IsPrecreatedSystemCallback(const std::wstring& LowerName) {
+    static const std::wstring kInitCompleteCb = std::wstring(L"\\callback\\pha") + L"se1initcomplete";
+    return LowerName == L"\\callback\\powerstate" ||
+           LowerName == L"\\callback\\setsystemtime" ||
+           LowerName == L"\\callback\\processoradd" ||
+           LowerName == L"\\callback\\licensingdata" ||
+           LowerName == kInitCompleteCb ||
+           LowerName == L"\\callback\\wdebnotificationcallback" ||
+           LowerName == L"\\callback\\softrestart";
+}
+} // namespace
+
+NTSTATUS h_ExCreateCallback(void* CallbackObject, void* ObjectAttributes, bool Create, bool AllowMultipleCallbacks) {
+    auto HostCo = CallbackObject ? UcPtr((_CALLBACK_OBJECT**)CallbackObject) : nullptr;
+    if (!HostCo)
+        return STATUS_INVALID_PARAMETER;
+    auto HostOa = ObjectAttributes ? UcPtr((OBJECT_ATTRIBUTES*)ObjectAttributes) : nullptr;
+    auto HostObjName = (HostOa && HostOa->ObjectName) ? UcPtr(HostOa->ObjectName) : nullptr;
+    auto HostBuf = (HostObjName && HostObjName->Buffer) ? UcPtr(HostObjName->Buffer) : nullptr;
+    std::wstring LowerName;
+    if (HostBuf && HostObjName->Length > 0) {
+        LowerName = NormalizeCallbackName(HostBuf, HostObjName->Length / sizeof(wchar_t));
+    }
+    Logger::Log("{CYN}\tExCreateCallback: name=%ls create=%d multi=%d{RESET}\n",
+        HostBuf ? HostBuf : L"(unnamed)", Create ? 1 : 0, AllowMultipleCallbacks ? 1 : 0);
+
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        if (!LowerName.empty()) {
+            auto It = gNamedCallbacks.find(LowerName);
+            if (It != gNamedCallbacks.end() && UnicornMem::UcToHost(It->second) != nullptr) {
+                *HostCo = (_CALLBACK_OBJECT*)It->second;
+                return STATUS_SUCCESS;
+            }
+            if (!Create && !IsPrecreatedSystemCallback(LowerName)) {
+                *HostCo = nullptr;
+                return (NTSTATUS)0xC0000034; // STATUS_OBJECT_NAME_NOT_FOUND
+            }
+            if (!Create && IsPrecreatedSystemCallback(LowerName)) {
+                AllowMultipleCallbacks = true;
+            }
+        }
+    }
+
+    uc_engine* Uc = GetActiveEngineForExMisc();
+    uint64_t CoUc = UnicornMem::AllocatePoolWithTag(Uc, sizeof(CALLBACK_OBJECT), 'bCxE');
+    auto* CoHost = (CALLBACK_OBJECT*)UnicornMem::UcToHost(CoUc);
+    if (!CoUc || !CoHost)
+        return (NTSTATUS)0xC000009A;
+
+    memset(CoHost, 0, sizeof(CALLBACK_OBJECT));
+    CoHost->Signature = 'llaC';
+    uint64_t ListHeadUc = CoUc + offsetof(CALLBACK_OBJECT, RegisteredCallbacks);
+    CoHost->RegisteredCallbacks.Flink = (PLIST_ENTRY)ListHeadUc;
+    CoHost->RegisteredCallbacks.Blink = (PLIST_ENTRY)ListHeadUc;
+    CoHost->AllowMultipleCallbacks = AllowMultipleCallbacks ? TRUE : FALSE;
+
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        if (!LowerName.empty()) {
+            gNamedCallbacks[LowerName] = CoUc;
+        }
+    }
+    *HostCo = (_CALLBACK_OBJECT*)CoUc;
+    return STATUS_SUCCESS;
+}
+
+PVOID h_ExRegisterCallback(PVOID CallbackObject, PVOID CallbackFunction, PVOID CallbackContext) {
+    if (!CallbackObject || !CallbackFunction)
+        return nullptr;
+    uint64_t CoUc = (uint64_t)CallbackObject;
+    auto* CoHost = (CALLBACK_OBJECT*)UnicornMem::UcToHost(CoUc);
+    if (!CoHost)
+        return nullptr;
+
+    std::lock_guard<std::mutex> G(gCallbackLock);
+    auto& Vec = gObjectRegistrations[CoUc];
+    if (!CoHost->AllowMultipleCallbacks && !Vec.empty()) {
+        return nullptr;
+    }
+
+    uc_engine* Uc = GetActiveEngineForExMisc();
+    uint64_t RegUc = UnicornMem::AllocatePoolWithTag(Uc, sizeof(KevlarCallbackRegistration), 'rCxE');
+    auto* RegHost = (KevlarCallbackRegistration*)UnicornMem::UcToHost(RegUc);
+    if (!RegUc || !RegHost)
+        return nullptr;
+
+    memset(RegHost, 0, sizeof(*RegHost));
+    RegHost->CallbackObjectUc = CoUc;
+    RegHost->CallbackFunctionUc = (uint64_t)CallbackFunction;
+    RegHost->CallbackContextUc = (uint64_t)CallbackContext;
+
+    uint64_t ListHeadUc = CoUc + offsetof(CALLBACK_OBJECT, RegisteredCallbacks);
+    uint64_t TailUc = (uint64_t)CoHost->RegisteredCallbacks.Blink;
+    RegHost->ListEntry.Flink = (PLIST_ENTRY)ListHeadUc;
+    RegHost->ListEntry.Blink = (PLIST_ENTRY)(TailUc ? TailUc : ListHeadUc);
+    if (TailUc && TailUc != ListHeadUc) {
+        if (auto* TailHost = (LIST_ENTRY*)UnicornMem::UcToHost(TailUc)) {
+            TailHost->Flink = (PLIST_ENTRY)RegUc;
+        }
+    } else {
+        CoHost->RegisteredCallbacks.Flink = (PLIST_ENTRY)RegUc;
+    }
+    CoHost->RegisteredCallbacks.Blink = (PLIST_ENTRY)RegUc;
+
+    Vec.push_back(RegUc);
+    return (PVOID)RegUc;
+}
+
+void h_ExUnregisterCallback(PVOID CallbackRegistration) {
+    if (!CallbackRegistration) return;
+    uint64_t RegUc = (uint64_t)CallbackRegistration;
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        if (auto* RegHost = (KevlarCallbackRegistration*)UnicornMem::UcToHost(RegUc)) {
+            uint64_t CoUc = RegHost->CallbackObjectUc;
+            auto It = gObjectRegistrations.find(CoUc);
+            if (It != gObjectRegistrations.end()) {
+                auto& Vec = It->second;
+                Vec.erase(std::remove(Vec.begin(), Vec.end(), RegUc), Vec.end());
+            }
+            uint64_t FlinkUc = (uint64_t)RegHost->ListEntry.Flink;
+            uint64_t BlinkUc = (uint64_t)RegHost->ListEntry.Blink;
+            if (auto* FHost = (LIST_ENTRY*)UnicornMem::UcToHost(FlinkUc))
+                FHost->Blink = (PLIST_ENTRY)BlinkUc;
+            if (auto* BHost = (LIST_ENTRY*)UnicornMem::UcToHost(BlinkUc))
+                BHost->Flink = (PLIST_ENTRY)FlinkUc;
+        }
+    }
+    if (UnicornMem::IsTracked(RegUc)) {
+        UnicornMem::FreePool(GetActiveEngineForExMisc(), RegUc);
+    }
+}
+
+void h_ExNotifyCallback(PVOID CallbackObject, PVOID Argument1, PVOID Argument2) {
+    Logger::Log("{GRY}\tExNotifyCallback: obj=%p arg1=%p arg2=%p{RESET}\n", CallbackObject, Argument1, Argument2);
+    if (!CallbackObject)
+        return;
+
+    struct PendingCall {
+        uint64_t FnUc;
+        uint64_t CtxUc;
+    };
+    std::vector<PendingCall> ToInvoke;
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        auto It = gObjectRegistrations.find((uint64_t)CallbackObject);
+        if (It != gObjectRegistrations.end()) {
+            for (uint64_t RegUc : It->second) {
+                if (const auto* RegHost = (const KevlarCallbackRegistration*)UnicornMem::UcToHost(RegUc)) {
+                    if (RegHost->CallbackFunctionUc != 0) {
+                        ToInvoke.push_back({ RegHost->CallbackFunctionUc, RegHost->CallbackContextUc });
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& Item : ToInvoke) {
+        UnicornEmu::InvokeGuestFunction(
+            Item.FnUc,
+            Item.CtxUc,
+            (uint64_t)Argument1,
+            (uint64_t)Argument2,
+            0,
+            3);
+    }
+}
+
+NTSTATUS h_ExUuidCreate(GUID* Uuid) {
+    if (!Uuid)
+        return STATUS_INVALID_PARAMETER;
+    GUID Local = {};
+    if (FAILED(CoCreateGuid(&Local)))
+        return STATUS_UNSUCCESSFUL;
+    if (auto* HostUuid = (GUID*)UnicornMem::UcToHost((uint64_t)Uuid)) {
+        *HostUuid = Local;
+    } else if (auto* Uc = GetActiveEngineForExMisc()) {
+        uc_mem_write(Uc, (uint64_t)Uuid, &Local, sizeof(Local));
+    }
+    return STATUS_SUCCESS;
+}
+
+void h_ExRaiseStatus(NTSTATUS Status) {
+    RaiseGuestExceptionFromHook((uint32_t)Status, 0);
+}
+
+void h_ExRaiseAccessViolation() {
+    RaiseGuestExceptionFromHook(0xC0000005u, 0);
+}
+
+void h_ExRaiseDatatypeMisalignment() {
+    RaiseGuestExceptionFromHook(0x80000002u, 0);
+}
+
+void h_ExSystemTimeToLocalTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER LocalTime) {
+    auto HostSys = SystemTime ? UcPtr(SystemTime) : nullptr;
+    auto HostLocal = LocalTime ? UcPtr(LocalTime) : nullptr;
+    if (!HostSys || !HostLocal) return;
+    int64_t BiasIn100Ns = GetVirtualTimeZoneBias100Ns();
+    HostLocal->QuadPart = HostSys->QuadPart - BiasIn100Ns;
+}
+
+void h_ExLocalTimeToSystemTime(PLARGE_INTEGER LocalTime, PLARGE_INTEGER SystemTime) {
+    auto HostLocal = LocalTime ? UcPtr(LocalTime) : nullptr;
+    auto HostSys = SystemTime ? UcPtr(SystemTime) : nullptr;
+    if (!HostLocal || !HostSys) return;
+    int64_t BiasIn100Ns = GetVirtualTimeZoneBias100Ns();
+    HostSys->QuadPart = HostLocal->QuadPart + BiasIn100Ns;
+}
+
+NTSTATUS h_ExGetFirmwareEnvironmentVariable(
+    PUNICODE_STRING VariableName,
+    LPGUID          VendorGuid,
+    PVOID           Value,
+    PULONG          ValueLength,
+    PULONG          Attributes
+) {
+    auto HostVarName = VariableName ? UcPtr(VariableName) : nullptr;
+    auto HostValLen = ValueLength ? UcPtr(ValueLength) : nullptr;
+    auto HostVal = Value ? UcPtr(Value) : nullptr;
+    auto HostAttr = Attributes ? UcPtr(Attributes) : nullptr;
+    if (!HostVarName || !HostValLen)
+        return STATUS_INVALID_PARAMETER;
+
+    GUID LocalGuid = {};
+    (void)UcPtrSafe(VendorGuid, LocalGuid);
+
+    std::wstring VarStr;
+    if (HostVarName->Buffer && HostVarName->Length > 0) {
+        if (auto* Buf = UcPtr(HostVarName->Buffer)) {
+            VarStr.assign(Buf, HostVarName->Length / sizeof(wchar_t));
+        }
+    }
+    Logger::Log("{CYN}\tExGetFirmwareEnvironmentVariable: %ls (reqLen=%u){RESET}\n",
+        VarStr.empty() ? L"(empty)" : VarStr.c_str(), *HostValLen);
+
+    auto WriteByteVar = [&](uint8_t ByteVal) -> NTSTATUS {
+        ULONG InLen = *HostValLen;
+        *HostValLen = 1;
+        if (HostAttr) *HostAttr = 0x7;
+        if (InLen < 1 || !HostVal)
+            return (NTSTATUS)0xC0000023; // STATUS_BUFFER_TOO_SMALL
+        *(uint8_t*)HostVal = ByteVal;
+        return STATUS_SUCCESS;
+    };
+
+    if (_wcsicmp(VarStr.c_str(), L"SecureBoot") == 0 || _wcsicmp(VarStr.c_str(), L"DeployedMode") == 0)
+        return WriteByteVar(1);
+    if (_wcsicmp(VarStr.c_str(), L"SetupMode") == 0 || _wcsicmp(VarStr.c_str(), L"AuditMode") == 0)
+        return WriteByteVar(0);
+    if (_wcsicmp(VarStr.c_str(), L"BootOrder") == 0) {
+        ULONG InLen = *HostValLen;
+        *HostValLen = 2;
+        if (HostAttr) *HostAttr = 0x7;
+        if (InLen < 2 || !HostVal)
+            return (NTSTATUS)0xC0000023;
+        *(uint16_t*)HostVal = 0;
+        return STATUS_SUCCESS;
+    }
+
+    *HostValLen = 0;
+    return (NTSTATUS)0xC0000100; // STATUS_VARIABLE_NOT_FOUND
+}
+
+ULONG h_ExGetFirmwareType() {
+    return 2;
+}
+
+void ExCallbackExportSnapshot(std::ostream& Out) {
+    static const char kHex[] = "0123456789abcdef";
+    std::lock_guard<std::mutex> G(gCallbackLock);
+    char Buf[160] = {};
+    for (const auto& [LowerName, CoUc] : gNamedCallbacks) {
+        std::string HexName;
+        if (LowerName.empty()) {
+            HexName = "-";
+        } else {
+            HexName.reserve(LowerName.size() * 4);
+            for (wchar_t Ch : LowerName) {
+                uint16_t V = (uint16_t)Ch;
+                HexName.push_back(kHex[(V >> 12) & 0xFu]);
+                HexName.push_back(kHex[(V >> 8) & 0xFu]);
+                HexName.push_back(kHex[(V >> 4) & 0xFu]);
+                HexName.push_back(kHex[V & 0xFu]);
+            }
+        }
+        snprintf(Buf, sizeof(Buf), "ex_named\t0x%llx\t", (unsigned long long)CoUc);
+        Out << Buf << HexName << "\n";
+    }
+    for (const auto& [CoUc, RegVec] : gObjectRegistrations) {
+        for (uint64_t RegUc : RegVec) {
+            snprintf(Buf, sizeof(Buf), "ex_reg\t0x%llx\t0x%llx\n",
+                (unsigned long long)CoUc, (unsigned long long)RegUc);
+            Out << Buf;
+        }
+    }
+}
+
+void ExCallbackImportNamedRow(uint64_t CallbackObjectUc, const std::string& HexLowerName) {
+    if (!CallbackObjectUc || HexLowerName.empty() || HexLowerName == "-") return;
+    auto Nib = [](char C) -> int {
+        if (C >= '0' && C <= '9') return C - '0';
+        if (C >= 'a' && C <= 'f') return C - 'a' + 10;
+        if (C >= 'A' && C <= 'F') return C - 'A' + 10;
+        return -1;
+    };
+    std::wstring LowerName;
+    LowerName.reserve(HexLowerName.size() / 4);
+    for (size_t I = 0; I + 3 < HexLowerName.size(); I += 4) {
+        int N0 = Nib(HexLowerName[I]), N1 = Nib(HexLowerName[I + 1]), N2 = Nib(HexLowerName[I + 2]), N3 = Nib(HexLowerName[I + 3]);
+        if (N0 < 0 || N1 < 0 || N2 < 0 || N3 < 0) break;
+        LowerName.push_back((wchar_t)((N0 << 12) | (N1 << 8) | (N2 << 4) | N3));
+    }
+    if (LowerName.empty()) return;
+    std::lock_guard<std::mutex> G(gCallbackLock);
+    gNamedCallbacks[LowerName] = CallbackObjectUc;
+}
+
+void ExCallbackImportRegistrationRow(uint64_t CallbackObjectUc, uint64_t RegistrationUc) {
+    if (!CallbackObjectUc || !RegistrationUc) return;
+    std::lock_guard<std::mutex> G(gCallbackLock);
+    auto& Vec = gObjectRegistrations[CallbackObjectUc];
+    if (std::find(Vec.begin(), Vec.end(), RegistrationUc) == Vec.end()) {
+        Vec.push_back(RegistrationUc);
+    }
+}
+
+void ExCallbackResetSnapshotState() {
+    std::lock_guard<std::mutex> G(gCallbackLock);
+    gNamedCallbacks.clear();
+    gObjectRegistrations.clear();
+}
+
+uint32_t ExFireNamedSystemCallback(const std::wstring& Name, PVOID Argument1, PVOID Argument2) {
+    if (Name.empty())
+        return 0;
+    std::wstring Lower = NormalizeCallbackName(Name.c_str(), Name.size());
+    uint64_t CoUc = 0;
+    uint32_t RegCount = 0;
+    {
+        std::lock_guard<std::mutex> G(gCallbackLock);
+        auto It = gNamedCallbacks.find(Lower);
+        if (It == gNamedCallbacks.end() || !It->second)
+            return 0;
+        CoUc = It->second;
+        auto RegIt = gObjectRegistrations.find(CoUc);
+        if (RegIt != gObjectRegistrations.end()) {
+            RegCount = (uint32_t)RegIt->second.size();
+        }
+    }
+    if (RegCount == 0)
+        return 0;
+    Logger::Log("{CYN}\tExFireNamedSystemCallback: %ls (obj=0x%llx count=%u arg1=%p arg2=%p){RESET}\n",
+        Lower.c_str(), CoUc, RegCount, Argument1, Argument2);
+    h_ExNotifyCallback((PVOID)CoUc, Argument1, Argument2);
+    return RegCount;
+}

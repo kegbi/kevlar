@@ -1,0 +1,334 @@
+#include "host/main/kevlar_cli.h"
+
+#include "core/exec/unicorn_engine.h"
+#include "host/config/config.h"
+
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <string>
+#include <windows.h>
+
+namespace KevlarCli {
+
+namespace {
+
+bool ParseStrictU64(const char* Str, uint64_t& Out, bool AllowHex) {
+    if (!Str || Str[0] == '\0') return false;
+    if (std::isspace((unsigned char)Str[0]) || Str[0] == '-' || Str[0] == '+') return false;
+
+    int Base = 10;
+    const char* Digits = Str;
+    if (AllowHex && Str[0] == '0' && (Str[1] == 'x' || Str[1] == 'X')) {
+        Base = 16;
+        Digits = Str + 2;
+        if (Digits[0] == '\0') return false;
+        for (const char* P = Digits; *P != '\0'; ++P) {
+            if (!std::isxdigit((unsigned char)*P)) return false;
+        }
+    } else {
+        for (const char* P = Digits; *P != '\0'; ++P) {
+            if (!std::isdigit((unsigned char)*P)) return false;
+        }
+    }
+
+    errno = 0;
+    char* EndPtr = nullptr;
+    unsigned long long Val = std::strtoull(Str, &EndPtr, Base);
+    if (errno == ERANGE || EndPtr == Str || EndPtr == nullptr || *EndPtr != '\0') {
+        return false;
+    }
+    Out = (uint64_t)Val;
+    return true;
+}
+
+bool ParseBoundedU64(const char* Opt, const char* Raw, uint64_t MinVal, uint64_t MaxVal, uint64_t& Out) {
+    if (!ParseStrictU64(Raw, Out, false) || Out < MinVal || Out > MaxVal) {
+        fprintf(stderr, "Invalid value for %s: '%s' (expected integer in [%llu, %llu])\n",
+            Opt, Raw ? Raw : "", (unsigned long long)MinVal, (unsigned long long)MaxVal);
+        return false;
+    }
+    return true;
+}
+
+bool RequireValue(const std::string& Arg, int& Index, int Argc, char* Argv[], const char*& OutVal, ParseResult& Res) {
+    if (Index + 1 >= Argc) {
+        fprintf(stderr, "Missing argument for %s\n", Arg.c_str());
+        Res.Status = ParseStatus::ExitError;
+        Res.ExitCode = 1;
+        return false;
+    }
+    OutVal = Argv[++Index];
+    return true;
+}
+
+bool ParseWatchRange(const char* Raw, uint64_t& OutLo, uint64_t& OutHi) {
+    if (!Raw || Raw[0] == '\0') return false;
+    std::string S(Raw);
+    size_t Colon = S.find(':');
+    if (Colon == std::string::npos || S.find(':', Colon + 1) != std::string::npos) return false;
+    std::string LoStr = S.substr(0, Colon);
+    std::string HiStr = S.substr(Colon + 1);
+    uint64_t Lo = 0, Hi = 0;
+    if (!ParseStrictU64(LoStr.c_str(), Lo, true) || !ParseStrictU64(HiStr.c_str(), Hi, true)) return false;
+    if (Hi <= Lo) return false;
+    OutLo = Lo;
+    OutHi = Hi;
+    return true;
+}
+
+} // namespace
+
+void PrintVersion() {
+    fprintf(stdout, "KEVLAR 1.0.0\n");
+}
+
+void PrintUsage(const char* Exe) {
+    fprintf(stdout, "Usage: %s <driver.sys> [options]\n", Exe ? Exe : "KEVLAR.exe");
+    fprintf(stdout, "Options:\n");
+    fprintf(stdout, "  --help, -h                        Show this help text and exit\n");
+    fprintf(stdout, "  --version                         Print version string and exit\n");
+    fprintf(stdout, "  --batch                           Run non-interactively without pausing on exit\n");
+    fprintf(stdout, "  --diag                            Enable diagnostic hooks (slow)\n");
+    fprintf(stdout, "  --no-seh                          Disable SEH dispatch\n");
+    fprintf(stdout, "  --modreads                        Enable module read logging (<out-dir>\\modreads.tsv)\n");
+    fprintf(stdout, "  --intel                           Enable Intel CPU spoof\n");
+    fprintf(stdout, "  --watch-drv-writes <lo>:<hi>      Watch driver state writes in hex/dec RVA range (hi > lo)\n");
+    fprintf(stdout, "  --offline                         Never download PDBs from network (default)\n");
+    fprintf(stdout, "  --download-symbols                Opt in to downloading missing PDBs from Microsoft symbol servers\n");
+    fprintf(stdout, "  --no-tpm                          Emulate a non-TPM host (TBS_E_TPM_NOT_FOUND, clears TPM VReg)\n");
+    fprintf(stdout, "  --pdb-cache <dir>                 Custom local PDB cache directory\n");
+    fprintf(stdout, "  --cpus <N>                        Override virtual logical CPU count (1..64)\n");
+    fprintf(stdout, "  --max-seconds <N>                 Bound emulation wall time in seconds (0..86400)\n");
+    fprintf(stdout, "  --max-insns <N>                   Bound executed instructions (uint64)\n");
+    fprintf(stdout, "  --out-dir <dir>                   Output directory for logs, threads, and VFS/VReg\n");
+    fprintf(stdout, "  --summary-json <path>             Write JSON telemetry summary\n");
+    fprintf(stdout, "  --json-report <path>              Alias for --summary-json\n");
+    fprintf(stdout, "  --host-proc-name <name>           Synthetic host process name (default: client_app.exe)\n");
+    fprintf(stdout, "  --host-proc-path <path>           Synthetic host process NT path\n");
+    fprintf(stdout, "  --profile <path>                  Apply hardware/CPUID/SMBIOS JSON profile\n");
+    fprintf(stdout, "  --timing-model <path>             Apply calibrated CPUID/RDTSC timing model JSON\n");
+    fprintf(stdout, "  --profile-kstruct <path>          Record KPCR/ETHREAD/EPROCESS/IDT/KUSD accesses to JSON\n");
+    fprintf(stdout, "  --dump-sysinfo <path>             Write mapped system module bases and loader list to JSON\n");
+    fprintf(stdout, "  --save-snapshot <dir>             Save Unicorn memory/register/VFS snapshot\n");
+    fprintf(stdout, "  --save-snapshot-on-symlink <dir>  Save live snapshot upon IoCreateSymbolicLink\n");
+    fprintf(stdout, "  --load-snapshot <dir>             Restore snapshot instead of running DriverEntry\n");
+    fprintf(stdout, "  --resume-snapshot                 Continue DriverEntry execution after --load-snapshot\n");
+    fprintf(stdout, "  --bb-ring <N>                     Record trailing N basic blocks in summary JSON (0..1000000)\n");
+    fprintf(stdout, "  --replay-ioctl <json>             Dispatch scripted CREATE/IOCTL/CLOSE IRPs\n");
+    fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
+    fprintf(stdout, "  --gdb <port>                      Start x86-64 GDB RSP server on 127.0.0.1:<port> (1..65535)\n");
+    fprintf(stdout, "  --pause                           Pause before starting emulation\n");
+}
+
+ParseResult ParseArgs(int Argc, char* Argv[]) {
+    ParseResult Res;
+    const char* Exe = (Argc > 0 && Argv[0]) ? Argv[0] : "KEVLAR.exe";
+
+    for (int I = 1; I < Argc; ++I) {
+        std::string Arg = Argv[I];
+        if (Arg == "--help" || Arg == "-h") {
+            PrintUsage(Exe);
+            Res.Status = ParseStatus::ExitOk;
+            Res.ExitCode = 0;
+            return Res;
+        }
+        if (Arg == "--version") {
+            PrintVersion();
+            Res.Status = ParseStatus::ExitOk;
+            Res.ExitCode = 0;
+            return Res;
+        }
+        if (Arg.rfind("--", 0) == 0) {
+            const char* Val = nullptr;
+            if (Arg == "--batch") {
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--diag") {
+                UnicornEmu::DiagnosticHooksEnabled = true;
+            } else if (Arg == "--no-seh") {
+                UnicornEmu::SehDispatchEnabled = false;
+            } else if (Arg == "--modreads") {
+                UnicornEmu::ModuleReadLoggingEnabled = true;
+            } else if (Arg == "--intel") {
+                UnicornEmu::IntelCpuSpoofEnabled = true;
+            } else if (Arg == "--watch-drv-writes") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Lo = 0, Hi = 0;
+                if (!ParseWatchRange(Val, Lo, Hi)) {
+                    fprintf(stderr, "Invalid --watch-drv-writes range: '%s' (expected <lo>:<hi> with hi > lo)\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::WatchDrvWrites = true;
+                KevlarGlobal::WatchDrvLoRva = Lo;
+                KevlarGlobal::WatchDrvHiRva = Hi;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--offline") {
+                KevlarGlobal::OfflineMode = true;
+                KevlarGlobal::BatchMode = true;
+                KevlarGlobal::IoctlWaitTimeoutMs = 2500;
+            } else if (Arg == "--download-symbols") {
+                KevlarGlobal::OfflineMode = false;
+            } else if (Arg == "--no-tpm") {
+                KevlarGlobal::DisableTpm = true;
+            } else if (Arg == "--cpus") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Cpus = 0;
+                if (!ParseBoundedU64("--cpus", Val, 1, 64, Cpus)) {
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::OverrideCpuCount = (uint32_t)Cpus;
+            } else if (Arg == "--pdb-cache") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::CustomPdbCacheDir = Val;
+            } else if (Arg == "--max-seconds") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Secs = 0;
+                if (!ParseBoundedU64("--max-seconds", Val, 0, 86400, Secs)) {
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::MaxSeconds = (unsigned int)Secs;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--max-insns") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Insns = 0;
+                if (!ParseBoundedU64("--max-insns", Val, 0, (std::numeric_limits<uint64_t>::max)(), Insns)) {
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::MaxInsns = (unsigned long long)Insns;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--out-dir") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                std::string OutArg = Val;
+                if (!OutArg.empty() && OutArg.back() != '\\' && OutArg.back() != '/') {
+                    OutArg.push_back('\\');
+                }
+                KevlarGlobal::OutDir = OutArg;
+            } else if (Arg == "--summary-json" || Arg == "--json-report") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::SummaryJsonPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--host-proc-name") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::HostProcName = Val;
+            } else if (Arg == "--host-proc-path") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                std::string RawPath = Val;
+                if (RawPath.empty()) {
+                    fprintf(stderr, "Invalid --host-proc-path value: must not be empty\n");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                int Need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, RawPath.c_str(), -1, nullptr, 0);
+                if (Need <= 1) {
+                    fprintf(stderr, "Invalid --host-proc-path value: must be valid UTF-8\n");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                std::wstring WPath((size_t)(Need - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, RawPath.c_str(), -1, &WPath[0], Need);
+                KevlarGlobal::HostProcPathW = std::move(WPath);
+            } else if (Arg == "--profile") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::ProfileJsonPath = Val;
+            } else if (Arg == "--timing-model") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::TimingModelJsonPath = Val;
+            } else if (Arg == "--profile-kstruct") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::ProfileKstructPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--dump-sysinfo") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::DumpSysinfoPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--save-snapshot") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::SaveSnapshotDir = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--save-snapshot-on-symlink") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::SaveSnapshotOnSymlinkDir = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--load-snapshot") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::LoadSnapshotDir = Val;
+                KevlarGlobal::BatchMode = true;
+                KevlarGlobal::IoctlWaitTimeoutMs = 2500;
+            } else if (Arg == "--resume-snapshot") {
+                KevlarGlobal::ResumeSnapshot = true;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--bb-ring") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Cap = 0;
+                if (!ParseBoundedU64("--bb-ring", Val, 0, 1000000, Cap)) {
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::BbRingCapacity = (uint32_t)Cap;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--replay-ioctl") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::ReplayIoctlJsonPath = Val;
+                KevlarGlobal::BatchMode = true;
+                KevlarGlobal::IoctlWaitTimeoutMs = 2500;
+            } else if (Arg == "--test-unload") {
+                KevlarGlobal::TestDriverUnload = true;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--gdb") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Port = 0;
+                if (!ParseBoundedU64("--gdb", Val, 1, 65535, Port)) {
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::GdbPort = (uint16_t)Port;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--pause") {
+                Res.PauseBeforeRun = true;
+            } else {
+                fprintf(stderr, "Unknown option: %s\n", Arg.c_str());
+                PrintUsage(Exe);
+                Res.Status = ParseStatus::ExitError;
+                Res.ExitCode = 1;
+                return Res;
+            }
+        } else {
+            if (Res.DriverPath.empty()) {
+                Res.DriverPath = Arg;
+            } else {
+                fprintf(stderr, "Multiple driver paths specified: %s and %s\n", Res.DriverPath.c_str(), Arg.c_str());
+                PrintUsage(Exe);
+                Res.Status = ParseStatus::ExitError;
+                Res.ExitCode = 1;
+                return Res;
+            }
+        }
+    }
+
+    if (Res.DriverPath.empty()) {
+        fprintf(stderr, "Missing required driver path.\n");
+        PrintUsage(Exe);
+        Res.Status = ParseStatus::ExitError;
+        Res.ExitCode = 1;
+        return Res;
+    }
+
+    return Res;
+}
+
+} // namespace KevlarCli
