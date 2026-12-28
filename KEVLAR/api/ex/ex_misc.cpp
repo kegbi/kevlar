@@ -47,11 +47,19 @@ bool IsPrecreatedSystemCallback(const std::wstring& LowerName) {
     static const std::wstring kInitCompleteCb = std::wstring(L"\\callback\\pha") + L"se1initcomplete";
     return LowerName == L"\\callback\\powerstate" ||
            LowerName == L"\\callback\\setsystemtime" ||
+           LowerName == L"\\callback\\setsystemstate" ||
            LowerName == L"\\callback\\processoradd" ||
            LowerName == L"\\callback\\licensingdata" ||
            LowerName == kInitCompleteCb ||
            LowerName == L"\\callback\\wdebnotificationcallback" ||
-           LowerName == L"\\callback\\softrestart";
+           LowerName == L"\\callback\\softrestart" ||
+           LowerName == L"\\callback\\bootdriver" ||
+           LowerName == L"\\callback\\enlightenmentstate" ||
+           LowerName == L"\\callback\\ioexternaldmaunblock" ||
+           LowerName == L"\\callback\\iosessionnotifications" ||
+           LowerName == L"\\callback\\seimageverificationblockinfo" ||
+           LowerName == L"\\callback\\seimageverificationdriverinfo" ||
+           LowerName == L"\\callback\\542875f90f9b47f497b64ba219cacf69";
 }
 } // namespace
 
@@ -228,6 +236,26 @@ NTSTATUS h_ExUuidCreate(GUID* Uuid) {
 
 void h_ExRaiseStatus(NTSTATUS Status) {
     RaiseGuestExceptionFromHook((uint32_t)Status, 0);
+}
+
+void h_RtlRaiseException(PVOID ExceptionRecord) {
+    uint32_t ExceptionCode = 0xC0000001u; // STATUS_UNSUCCESSFUL fallback
+    uint64_t FaultAddr = 0;
+    uint64_t AccessType = 0;
+    if (ExceptionRecord) {
+        if (const auto* HostRec = (const EXCEPTION_RECORD*)UcPtr((uint8_t*)ExceptionRecord)) {
+            ExceptionCode = (uint32_t)HostRec->ExceptionCode;
+            if (ExceptionCode == 0xC0000005u && HostRec->NumberParameters >= 2) {
+                AccessType = (uint64_t)HostRec->ExceptionInformation[0];
+                FaultAddr = (uint64_t)HostRec->ExceptionInformation[1];
+            } else if (HostRec->ExceptionAddress) {
+                FaultAddr = (uint64_t)HostRec->ExceptionAddress;
+            }
+        }
+    }
+    Logger::Log("{MAG}\tRtlRaiseException: rec=%p code=0x%08x fault=0x%llx{RESET}\n",
+        ExceptionRecord, ExceptionCode, (unsigned long long)FaultAddr);
+    RaiseGuestExceptionFromHook(ExceptionCode, FaultAddr, AccessType);
 }
 
 void h_ExRaiseAccessViolation() {

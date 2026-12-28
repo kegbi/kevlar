@@ -233,6 +233,47 @@ void h_KeReleaseInStackQueuedSpinLock(PVOID LockHandle) {
     h_KeLowerIrql(OldIrql);
 }
 
+namespace {
+constexpr size_t kMaxQueuedSpinLocks = 64u;
+std::mutex gQueuedSpinLockStateMu;
+bool gQueuedSpinLockHeld[kMaxQueuedSpinLocks] = {};
+} // namespace
+
+UCHAR h_KeAcquireQueuedSpinLock(ULONG Number) {
+    UCHAR OldIrql = (UCHAR)h_KfRaiseIrql(2);
+    if (Number < kMaxQueuedSpinLocks) {
+        std::lock_guard<std::mutex> Lk(gQueuedSpinLockStateMu);
+        gQueuedSpinLockHeld[Number] = true;
+    }
+    return OldIrql;
+}
+
+void h_KeReleaseQueuedSpinLock(ULONG Number, UCHAR OldIrql) {
+    if (Number < kMaxQueuedSpinLocks) {
+        std::lock_guard<std::mutex> Lk(gQueuedSpinLockStateMu);
+        gQueuedSpinLockHeld[Number] = false;
+    }
+    h_KeLowerIrql(OldIrql);
+}
+
+BOOLEAN h_KeTryToAcquireQueuedSpinLock(ULONG Number, UCHAR* OldIrql) {
+    UCHAR PrevIrql = (UCHAR)h_KfRaiseIrql(2);
+    if (OldIrql) {
+        if (auto* HostIrql = UcPtr(OldIrql)) {
+            *HostIrql = PrevIrql;
+        }
+    }
+    if (Number < kMaxQueuedSpinLocks) {
+        std::lock_guard<std::mutex> Lk(gQueuedSpinLockStateMu);
+        if (gQueuedSpinLockHeld[Number]) {
+            h_KeLowerIrql(PrevIrql);
+            return FALSE;
+        }
+        gQueuedSpinLockHeld[Number] = true;
+    }
+    return TRUE;
+}
+
 void h_KeInitializeMutex(PVOID Mutex, ULONG Level) {
     Logger::Log("{MAG}\tKeInitializeMutex: mutex=%p level=%u{RESET}\n", Mutex, Level);
     InitializeMutantCommon(Mutex, FALSE, 1u);

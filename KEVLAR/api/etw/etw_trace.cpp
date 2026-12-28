@@ -488,6 +488,30 @@ NTSTATUS h_EtwActivityIdControl(uint32_t ControlCode, GUID* ActivityId) {
     }
 }
 
+NTSTATUS h_NtTraceControl(
+    ULONG FunctionCode,
+    PVOID InBuffer,
+    ULONG InBufferLen,
+    PVOID OutBuffer,
+    ULONG OutBufferLen,
+    PULONG ReturnLength) {
+    (void)InBuffer;
+    (void)InBufferLen;
+    uc_engine* Uc = CurrentUc();
+    auto* HostRetLen = ReturnLength ? UcPtr(ReturnLength) : nullptr;
+    if (HostRetLen) {
+        *HostRetLen = 0;
+    }
+    if (OutBuffer && OutBufferLen > 0 && Uc) {
+        if (auto* HostOut = (uint8_t*)UcPtr((uint8_t*)OutBuffer)) {
+            memset(HostOut, 0, OutBufferLen);
+        }
+    }
+    Logger::Log("{GRY}\tNtTraceControl: func=%u inLen=%u outLen=%u{RESET}\n",
+        FunctionCode, InBufferLen, OutBufferLen);
+    return STATUS_SUCCESS;
+}
+
 } // namespace
 
 namespace EtwTrace {
@@ -505,6 +529,8 @@ void RegisterEtwTraceExports() {
     Provider::AddFuncImpl("EtwActivityIdControl", h_EtwActivityIdControl);
     Provider::AddFuncImpl("EtwRegisterClassicProvider", h_EtwRegisterClassicProvider);
     Provider::AddFuncImpl("EtwUnregisterClassicProvider", h_EtwUnregisterClassicProvider);
+    Provider::AddFuncImpl("NtTraceControl", h_NtTraceControl);
+    Provider::AddFuncImpl("ZwTraceControl", h_NtTraceControl);
 }
 
 void ResetAll() {

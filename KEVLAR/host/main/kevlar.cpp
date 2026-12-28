@@ -33,6 +33,7 @@
 #include "core/diagnostics/exec_trace.h"
 #include "core/exec/timing_spoof.h"
 #include "api/io/io_device.h"
+#include "api/ob/ob_directory.h"
 #include "api/io/flt_filter.h"
 #include "api/ke/ke_timer.h"
 #include "api/ps/ci_policy.h"
@@ -318,6 +319,10 @@ int main(int Argc, char* Argv[]) {
 
     UnicornEmu::MapKernelStructs();
     UnicornEmu::MapKuserSharedData();
+
+    for (const auto& EvPath : KevlarGlobal::PrecreateEvents) {
+        ObjectDirectoryManager::PrecreateNamedEvent(EvPath, true);
+    }
 
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);
     if (!EdgeCoverage::Initialize(KevlarGlobal::AflBitmapPath, KevlarGlobal::CoverageOutPath, KevlarGlobal::CoverageBasePath)) {

@@ -532,6 +532,10 @@ NTSTATUS h_FltSetStreamContext(PVOID Inst, PVOID Fo, uint32_t Op, PVOID NewCtx, 
 NTSTATUS h_FltGetStreamContext(PVOID Inst, PVOID Fo, PVOID* Ctx) { (void)Inst; return GetCtxExport((uint64_t)Fo, kFltContextStream, Ctx); }
 NTSTATUS h_FltSetStreamHandleContext(PVOID Inst, PVOID Fo, uint32_t Op, PVOID NewCtx, PVOID* OldCtx) { (void)Inst; return SetCtxExport((uint64_t)Fo, kFltContextStreamHandle, Op, NewCtx, OldCtx); }
 NTSTATUS h_FltGetStreamHandleContext(PVOID Inst, PVOID Fo, PVOID* Ctx) { (void)Inst; return GetCtxExport((uint64_t)Fo, kFltContextStreamHandle, Ctx); }
+uint64_t h_FltSupportsFileContexts(PVOID FileObject) { return FileObject ? 1ULL : 0ULL; }
+uint64_t h_FltSupportsFileContextsEx(PVOID FileObject, PVOID Instance) { (void)Instance; return FileObject ? 1ULL : 0ULL; }
+uint64_t h_FltSupportsStreamContexts(PVOID FileObject) { return FileObject ? 1ULL : 0ULL; }
+uint64_t h_FltSupportsStreamHandleContexts(PVOID FileObject) { return FileObject ? 1ULL : 0ULL; }
 
 // ===== Filter File I/O =====
 
@@ -868,6 +872,10 @@ void RegisterCommAndContextExports() {
     RegisterFltExport("FltGetStreamContext", (PVOID)h_FltGetStreamContext);
     RegisterFltExport("FltSetStreamHandleContext", (PVOID)h_FltSetStreamHandleContext);
     RegisterFltExport("FltGetStreamHandleContext", (PVOID)h_FltGetStreamHandleContext);
+    RegisterFltExport("FltSupportsFileContexts", (PVOID)h_FltSupportsFileContexts);
+    RegisterFltExport("FltSupportsFileContextsEx", (PVOID)h_FltSupportsFileContextsEx);
+    RegisterFltExport("FltSupportsStreamContexts", (PVOID)h_FltSupportsStreamContexts);
+    RegisterFltExport("FltSupportsStreamHandleContexts", (PVOID)h_FltSupportsStreamHandleContexts);
 }
 
 void RegisterFileAndWorkItemExports() {

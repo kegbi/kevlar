@@ -16,6 +16,14 @@
 #include "host/config/kevlar_telemetry.h"
 #include <malloc.h>
 
+namespace {
+uint64_t gEffectiveLockQueueBaseUc = KPCR_LOCK_QUEUE_UC;
+} // namespace
+
+uint64_t UnicornEmu::GetEffectiveLockQueueBaseUc() {
+    return gEffectiveLockQueueBaseUc;
+}
+
 uint64_t UnicornEmu::MapStubModule(const char* Name, uint64_t ClaimedImageSize) {
     uint64_t EffectiveSpan = (ClaimedImageSize > 0x2000ULL)
         ? ((ClaimedImageSize + 0xFFFULL) & ~0xFFFULL)
@@ -137,10 +145,11 @@ uint64_t UnicornEmu::MapKernelStructs() {
         uint64_t Next;
         uint64_t Lock;
     };
+    const uint64_t LockQueueWordsBase = gEffectiveLockQueueBaseUc ? gEffectiveLockQueueBaseUc : KPCR_LOCK_QUEUE_UC;
     auto* LockSlots = (GuestSpinLockQueue*)LockArrayPage;
     for (uint64_t I = 0; I < kLockPageSize / sizeof(GuestSpinLockQueue); ++I) {
         LockSlots[I].Next = 0;
-        LockSlots[I].Lock = KPCR_LOCK_QUEUE_UC + I * sizeof(uint64_t);
+        LockSlots[I].Lock = LockQueueWordsBase + I * sizeof(uint64_t);
     }
     MapRegionPtr(PrimaryEngine, KPCR_LOCK_ARRAY_UC, kLockPageSize, UC_PROT_ALL, LockArrayPage, "KPCR.LockArray");
     MapRegionPtr(PrimaryEngine, KPCR_LOCK_QUEUE_UC, kLockPageSize, UC_PROT_ALL, LockQueuePage, "KPRCB.LockQueue");
@@ -148,7 +157,7 @@ uint64_t UnicornEmu::MapKernelStructs() {
     uc_mem_write(PrimaryEngine, KPCR_BASE_UC + 0x28, &LockArrayAddr, 8);
     UnicornMem::TrackExistingOwned(KPCR_LOCK_ARRAY_UC, LockArrayPage, kLockPageSize, "KPCR.LockArray");
     UnicornMem::TrackExistingOwned(KPCR_LOCK_QUEUE_UC, LockQueuePage, kLockPageSize, "KPRCB.LockQueue");
-    OsLayout::InitKprcbLockQueue(KpcrBlock, KPCR_LOCK_QUEUE_UC);
+    OsLayout::InitKprcbLockQueue(KpcrBlock, LockQueueWordsBase);
 
     uint64_t EthreadSize = 0x10000;
     EthreadBlock = _aligned_malloc((size_t)EthreadSize, 0x1000);
@@ -658,6 +667,35 @@ void UnicornEmu::PatchSystemModuleExports() {
                         break;
                     }
                 }
+            }
+            // Anchor KPCR.LockArray / KPRCB.LockQueue lock pointers inside ntoskrnl.exe's writable
+            // non-executable .data slack so RtlPcToFileHeader(KPCR.LockArray[i].Lock) resolves ntoskrnl.
+            for (WORD S = 0; S < Nt->FileHeader.NumberOfSections; ++S) {
+                if (memcmp(Section[S].Name, ".data\0\0\0", 8) != 0)
+                    continue;
+                if ((Section[S].Characteristics & IMAGE_SCN_MEM_WRITE) == 0 ||
+                    (Section[S].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0)
+                    continue;
+                const uint64_t RawEnd = (uint64_t)Section[S].VirtualAddress + (uint64_t)Section[S].Misc.VirtualSize;
+                const uint64_t AlignedEnd = (RawEnd + 0xFFFULL) & ~0xFFFULL;
+                const uint64_t AlignedSlotStart = (RawEnd + 0xFULL) & ~0xFULL;
+                constexpr uint64_t kLockSlotBytes = 0x100ULL; // 32 * sizeof(uint64_t)
+                if (AlignedEnd <= Mod.Size && AlignedSlotStart + kLockSlotBytes <= AlignedEnd) {
+                    const uint64_t NewLockQueueUc = Mod.UcBase + AlignedSlotStart;
+                    memset(HostBase + AlignedSlotStart, 0, (size_t)kLockSlotBytes);
+                    gEffectiveLockQueueBaseUc = NewLockQueueUc;
+                    if (auto* LockArrayHost = (uint64_t*)UnicornMem::UcToHost(KPCR_LOCK_ARRAY_UC)) {
+                        for (uint64_t I = 0; I < 32ULL; ++I) {
+                            LockArrayHost[I * 2 + 1] = NewLockQueueUc + I * sizeof(uint64_t);
+                        }
+                    }
+                    if (KpcrBlock) {
+                        OsLayout::InitKprcbLockQueue(KpcrBlock, NewLockQueueUc);
+                    }
+                    Logger::Log("{CYN}  Rebased KPCR.LockArray/KPRCB.LockQueue targets into ntoskrnl.exe .data slack (UC 0x%llx){RESET}\n",
+                        (unsigned long long)NewLockQueueUc);
+                }
+                break;
             }
         }
     }

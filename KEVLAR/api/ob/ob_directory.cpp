@@ -570,7 +570,33 @@ NTSTATUS OpenNamedEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_A
         return STATUS_SUCCESS;
     }
 
+    Logger::Log("{YEL}\tNtOpenEvent: hermetic miss %ls -> STATUS_OBJECT_NAME_NOT_FOUND{RESET}\n", Disp.c_str());
     return (NTSTATUS)0xC0000034L; // STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+void PrecreateNamedEvent(const std::wstring& NtPath, bool InitialState) {
+    if (NtPath.empty()) return;
+    std::wstring Disp;
+    std::wstring Key = NormalizeEventKey(NtPath, Disp);
+    if (Key.empty()) return;
+    {
+        std::lock_guard<std::mutex> Guard(gNamedEventMu);
+        if (gNamedEvents.find(Key) != gNamedEvents.end()) return;
+    }
+    auto* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (!Uc) return;
+    uint64_t EvUc = UnicornMem::AllocateVariable(Uc, sizeof(_KEVENT), "PrecreatedNamedEvent");
+    if (!EvUc) return;
+    h_KeInitializeEvent((_KEVENT*)EvUc, NotificationEvent, InitialState ? TRUE : FALSE);
+    HANDLE WinEv = (HANDLE)HandleManager::GetHandle((uintptr_t)EvUc);
+    {
+        std::lock_guard<std::mutex> Guard(gNamedEventMu);
+        gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp };
+    }
+    RegisterNamedObjectPath(EvUc, Disp);
+    Logger::Log("{CYN}\tPrecreated named event: %ls (signaled=%d handle=0x%llx){RESET}\n",
+        Disp.c_str(), InitialState ? 1 : 0, (unsigned long long)(uintptr_t)WinEv);
 }
 
 bool LookupEventNameByHandleOrUc(uint64_t HandleOrUc, std::wstring& OutName) {

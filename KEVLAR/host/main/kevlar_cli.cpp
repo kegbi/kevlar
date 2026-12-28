@@ -158,6 +158,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --check <file>                    Verify execution against baseline trace TSV\n");
     fprintf(stdout, "  --poke <rva>=<val>[:<1|2|4|8>]    Patch driver image bytes before execution (repeatable)\n");
     fprintf(stdout, "  --watch-rva <rva>                 Log hits and GPRs at driver RVA (repeatable)\n");
+    fprintf(stdout, "  --precreate-event <nt-path>       Pre-create a signaled named kernel event (repeatable)\n");
     fprintf(stdout, "  --gdb <port>                      Start x86-64 GDB RSP server on 127.0.0.1:<port> (1..65535)\n");
     fprintf(stdout, "  --pause                           Pause before starting emulation\n");
 }
@@ -369,6 +370,24 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                     return Res;
                 }
                 KevlarGlobal::WatchRvas.push_back(Rva);
+            } else if (Arg == "--precreate-event") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                if (!Val || Val[0] == '\0') {
+                    fprintf(stderr, "Invalid --precreate-event value: empty path\n");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                int WideLen = MultiByteToWideChar(CP_UTF8, 0, Val, -1, nullptr, 0);
+                if (WideLen <= 1) {
+                    fprintf(stderr, "Invalid --precreate-event value: '%s'\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                std::wstring WPath((size_t)(WideLen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, Val, -1, WPath.data(), WideLen);
+                KevlarGlobal::PrecreateEvents.push_back(std::move(WPath));
             } else if (Arg == "--gdb") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 uint64_t Port = 0;

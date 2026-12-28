@@ -23,6 +23,7 @@ int h_sprintf_s(char* buffer, size_t sizeOfBuffer, const char* format, ...);
 int h__vsnprintf(char* buffer, size_t count, const char* format, va_list argptr);
 int h__vsnprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, va_list argptr);
 int h__snprintf(char* buffer, size_t count, const char* format, ...);
+int h__snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...);
 int h_sprintf(char* buffer, const char* format, ...);
 
 errno_t h_wcscpy_s(wchar_t* dest, rsize_t dest_size, const wchar_t* src);

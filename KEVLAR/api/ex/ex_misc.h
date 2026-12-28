@@ -17,6 +17,7 @@ void h_ExUnregisterCallback(PVOID CallbackRegistration);
 void h_ExNotifyCallback(PVOID CallbackObject, PVOID Argument1, PVOID Argument2);
 NTSTATUS h_ExUuidCreate(GUID* Uuid);
 void h_ExRaiseStatus(NTSTATUS Status);
+void h_RtlRaiseException(PVOID ExceptionRecord);
 void h_ExRaiseAccessViolation();
 void h_ExRaiseDatatypeMisalignment();
 void h_ExSystemTimeToLocalTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER LocalTime);

@@ -513,6 +513,7 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("ExUuidCreate", h_ExUuidCreate);
     Provider::AddFuncImpl("ExRaiseStatus", h_ExRaiseStatus);
     Provider::AddFuncImpl("RtlRaiseStatus", h_ExRaiseStatus);
+    Provider::AddFuncImpl("RtlRaiseException", h_RtlRaiseException);
     Provider::AddFuncImpl("ExRaiseAccessViolation", h_ExRaiseAccessViolation);
     Provider::AddFuncImpl("ExRaiseDatatypeMisalignment", h_ExRaiseDatatypeMisalignment);
     Provider::AddFuncImpl("ExLocalTimeToSystemTime", h_ExLocalTimeToSystemTime);
@@ -521,6 +522,10 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("KeAcquireInStackQueuedSpinLockAtDpcLevel", h_KeAcquireInStackQueuedSpinLockAtDpcLevel);
     Provider::AddFuncImpl("KeReleaseInStackQueuedSpinLock", h_KeReleaseInStackQueuedSpinLock);
     Provider::AddFuncImpl("KeReleaseInStackQueuedSpinLockFromDpcLevel", h_KeReleaseInStackQueuedSpinLockFromDpcLevel);
+    Provider::AddFuncImpl("KeAcquireQueuedSpinLock", h_KeAcquireQueuedSpinLock);
+    Provider::AddFuncImpl("KeReleaseQueuedSpinLock", h_KeReleaseQueuedSpinLock);
+    Provider::AddFuncImpl("KeTryToAcquireQueuedSpinLock", h_KeTryToAcquireQueuedSpinLock);
+    Provider::AddFuncImpl("_snprintf_s", h__snprintf_s);
     Provider::AddFuncImpl("KeResetEvent", h_KeResetEvent);
     Provider::AddFuncImpl("KeRemoveQueueDpc", h_KeRemoveQueueDpc);
     Provider::AddFuncImpl("KeSetImportanceDpc", h_KeSetImportanceDpc);

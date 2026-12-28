@@ -352,7 +352,7 @@ static ThreadContext* CreateThreadInternal(
     *(uint64_t*)(PerThreadKpcr + 0x248) = (1ULL << (WorkerCpuNum & 63u));// Prcb.GroupSetMember
     PerThreadKpcr[0x251] = (uint8_t)WorkerCpuNum;                        // Prcb.GroupIndex
     *(uint32_t*)(PerThreadKpcr + 0x254) = WorkerCpuNum;                  // Prcb.InitialApicId
-    OsLayout::InitKprcbLockQueue(PerThreadKpcr, KPCR_LOCK_QUEUE_UC);
+    OsLayout::InitKprcbLockQueue(PerThreadKpcr, UnicornEmu::GetEffectiveLockQueueBaseUc());
 
     UnicornMem::TrackExisting(Ctx->StackBase, StackHost, THREAD_STACK_SIZE_UC, "ThreadStack");
     UnicornMem::TrackExisting(ThreadKpcrAddr, PerThreadKpcr, 0x10000, "ThreadKPCR");

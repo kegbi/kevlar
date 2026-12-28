@@ -141,6 +141,7 @@ void SetupControlRegisters(uc_engine* Uc);
 void SetupMsrs(uc_engine* Uc);
 uint64_t AllocateSentinel(const char* FuncName, PVOID HostFunc, bool IsPassthrough = false);
 void BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc = DRIVER_BASE_UC);
+uint64_t GetEffectiveLockQueueBaseUc();
 void ResolveDelayImports(PEFile* Module, uint64_t TargetBaseUc = DRIVER_BASE_UC);
 void InitImageLoadConfig(uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, bool UpdateSecurityCookieProvider);
 void ApplyPeSectionProtections(uc_engine* Uc, uint64_t UcBase, uint64_t AlignedImageSize, const uint8_t* HostBase, bool EnforceInUnicorn = true);

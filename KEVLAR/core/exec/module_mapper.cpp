@@ -73,9 +73,11 @@ void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {
 
     int CountProvider = 0;
     int CountPassthrough = 0;
+    int CountNativeFallback = 0;
     int CountUnimplemented = 0;
     int CountTotal = 0;
 
+    std::vector<std::string> NativeFallbackList;
     std::vector<std::string> UnimplList;
 
     for (size_t DescIdx = 0;
@@ -184,7 +186,8 @@ void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {
                     CountPassthrough++;
                 } else if (TargetUcAddr != 0) {
                     SentinelAddr = TargetUcAddr;
-                    CountProvider++;
+                    CountNativeFallback++;
+                    NativeFallbackList.push_back(DllNameStr + "!" + FuncNameStr);
                 } else {
                     const std::string StubKey = QualifiedKey;
                     SentinelAddr = AllocateOrReuseSentinel(StubKey.c_str(), (PVOID)Provider::unimplemented_stub, false);
@@ -200,8 +203,15 @@ void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {
         }
     }
 
-    Logger::Log("{CYN}BuildSentinelIat: %d total imports, %d provider, %d passthrough, %d unimplemented{RESET}\n",
-        CountTotal, CountProvider, CountPassthrough, CountUnimplemented);
+    Logger::Log("{CYN}BuildSentinelIat: %d total imports, %d provider, %d passthrough, %d native_fallback, %d unimplemented{RESET}\n",
+        CountTotal, CountProvider, CountPassthrough, CountNativeFallback, CountUnimplemented);
+
+    if (!NativeFallbackList.empty()) {
+        Logger::Log("{YEL}Native-fallback imports (no provider hook):{RESET}\n");
+        for (auto& Name : NativeFallbackList) {
+            Logger::Log("{YEL}  [NATIVE-FALLBACK] %s{RESET}\n", Name.c_str());
+        }
+    }
 
     if (!UnimplList.empty()) {
         Logger::Log("{YEL}Unimplemented imports:{RESET}\n");

@@ -54,7 +54,7 @@ void Environment::InitializeSystemModules() {
 
     std::vector<std::string> BlacklistedModules = {
         "vmci.sys", "vsock.sys", "vmx86.sys", "vmnet.sys",
-        "vmnetbridge.sys", "vmnetuserif.sys", "vm3dmp.sys",
+        "vmnetbridge.sys", "vmnetuserif.sys", "vmnetadapter.sys", "hcmon.sys", "vm3dmp.sys",
         "vm3dmp-debug.sys", "vm3dmp-stats.sys", "vm3dmp_loader.sys",
         "vmhgfs.sys", "vmmouse.sys", "vmusbmouse.sys", "vmrawdsk.sys",
         "vmmemctl.sys", "vmxnet3.sys",

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -512,6 +513,51 @@ BOOLEAN h_FsRtlIsTotalDeviceFailure(NTSTATUS Status) {
     return (Status == (NTSTATUS)0xC000000EL || Status == (NTSTATUS)0xC0000185L) ? TRUE : FALSE;
 }
 
+NTSTATUS h_IoEnumerateDeviceObjectList(
+    PVOID DriverObject,
+    PVOID* DeviceObjectList,
+    ULONG DeviceObjectListSize,
+    PULONG ActualNumberDeviceObjects) {
+    if (!DriverObject || !ActualNumberDeviceObjects) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    auto* HostActual = UcPtr(ActualNumberDeviceObjects);
+    if (!HostActual) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const uint64_t TargetDrvUc = (uint64_t)DriverObject;
+    std::vector<uint64_t> Matching;
+    {
+        std::lock_guard<std::mutex> Guard(DeviceTracker::DeviceLock);
+        for (const auto& Dev : DeviceTracker::Devices) {
+            if (!Dev.UcAddr) continue;
+            auto* HostDev = (_DEVICE_OBJECT*)UnicornMem::UcToHost(Dev.UcAddr);
+            if (!HostDev) continue;
+            if ((uint64_t)HostDev->DriverObject == TargetDrvUc) {
+                Matching.push_back(Dev.UcAddr);
+            }
+        }
+    }
+    *HostActual = (ULONG)Matching.size();
+    const ULONG Capacity = DeviceObjectListSize / (ULONG)sizeof(uint64_t);
+    if (!Matching.empty() && (!DeviceObjectList || Capacity < Matching.size())) {
+        return (NTSTATUS)0xC0000023L; // STATUS_BUFFER_TOO_SMALL
+    }
+    if (!Matching.empty()) {
+        auto* HostList = (uint64_t*)UcPtr((uint8_t*)DeviceObjectList);
+        if (!HostList) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        for (size_t I = 0; I < Matching.size(); ++I) {
+            HostList[I] = Matching[I];
+            if (auto* HostDev = (_DEVICE_OBJECT*)UnicornMem::UcToHost(Matching[I])) {
+                HostDev->ReferenceCount++;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 } // namespace
 
 namespace IoMiscExt {
@@ -581,6 +627,7 @@ void RegisterExports() {
     Provider::AddFuncImpl("IoSetSystemPartition", h_IoSetSystemPartition);
     Provider::AddFuncImpl("IoVerifyPartitionTable", h_IoVerifyPartitionTable);
     Provider::AddFuncImpl("HalExamineMBR", h_HalExamineMBR);
+    Provider::AddFuncImpl("IoEnumerateDeviceObjectList", h_IoEnumerateDeviceObjectList);
     Provider::AddFuncImpl("FsRtlIsTotalDeviceFailure", h_FsRtlIsTotalDeviceFailure);
 }
 

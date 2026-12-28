@@ -582,6 +582,31 @@ int h__snprintf(char* buffer, size_t count, const char* format, ...) {
     return (Formatted.size() == count) ? (int)count : -1;
 }
 
+int h__snprintf_s(char* buffer, size_t sizeOfBuffer, size_t count, const char* format, ...) {
+    auto HostBuf = buffer ? UcPtr(buffer) : nullptr;
+    auto HostFmt = format ? UcPtr((char*)format) : nullptr;
+    if (!HostBuf || !HostFmt || sizeOfBuffer == 0) return -1;
+    uint64_t RawArgs[16] = {};
+    va_list Ap;
+    va_start(Ap, format);
+    for (int I = 0; I < 12; ++I) RawArgs[I] = va_arg(Ap, uint64_t);
+    va_end(Ap);
+    std::string Formatted;
+    KevlarFormat::FormatNarrowFromUc(HostFmt, RawArgs, 12, Formatted);
+    size_t MaxCopy = (count == _TRUNCATE || count >= sizeOfBuffer) ? (sizeOfBuffer - 1) : count;
+    if (Formatted.size() <= MaxCopy) {
+        memcpy(HostBuf, Formatted.c_str(), Formatted.size() + 1);
+        return (int)Formatted.size();
+    }
+    if (count == _TRUNCATE) {
+        if (MaxCopy > 0) memcpy(HostBuf, Formatted.data(), MaxCopy);
+        HostBuf[MaxCopy] = '\0';
+        return -1;
+    }
+    HostBuf[0] = '\0';
+    return -1;
+}
+
 int h_sprintf(char* buffer, const char* format, ...) {
     auto HostBuf = buffer ? UcPtr(buffer) : nullptr;
     auto HostFmt = format ? UcPtr((char*)format) : nullptr;

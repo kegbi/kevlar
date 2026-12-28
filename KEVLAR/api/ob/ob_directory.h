@@ -26,6 +26,7 @@ bool LookupNamedObjectPath(uint64_t GuestObjUc, std::wstring& OutNtPath, std::ws
 PVOID CreateOrOpenIoNamedEvent(PUNICODE_STRING EventName, PHANDLE EventHandle, _EVENT_TYPE EvType);
 NTSTATUS CreateNamedOrAnonEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes, uint32_t EventType, BOOLEAN InitialState);
 NTSTATUS OpenNamedEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes);
+void PrecreateNamedEvent(const std::wstring& NtPath, bool InitialState = true);
 bool LookupEventNameByHandleOrUc(uint64_t HandleOrUc, std::wstring& OutName);
 
 void ExportSnapshotRows(std::ostream& Out, uint32_t& OutCount);

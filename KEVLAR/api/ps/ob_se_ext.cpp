@@ -4,6 +4,8 @@
 #include "api/nt/nt_file.h"
 #include "api/ps/ps_process.h"
 #include "core/loader/os_layout.h"
+#include "core/exec/timing_spoof.h"
+#include "host/config/config.h"
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -165,6 +167,57 @@ NTSTATUS h_SeDeassignSecurity(PVOID* SecurityDescriptor) {
     return STATUS_SUCCESS;
 }
 
+BOOLEAN h_PsIsSystemProcess(_EPROCESS* Process) {
+    if (!Process) return FALSE;
+    if ((uint64_t)Process == EPROCESS_BASE_UC) return TRUE;
+    auto* HostProc = UcPtr(Process);
+    if (!HostProc) return FALSE;
+    if (OsLayout::GetProcessId(HostProc) == (PVOID)4) return TRUE;
+    const uint32_t FlagsOff = OsLayout::GetActiveKernelOffsets().EpProtection + 2u;
+    const uint32_t Flags = *(const uint32_t*)((const uint8_t*)HostProc + FlagsOff);
+    return ((Flags & 0x1000u) != 0) ? TRUE : FALSE;
+}
+
+BOOLEAN h_PsIsProcessBeingDebugged(_EPROCESS* Process) {
+    if (KevlarGlobal::SyntheticDebugPort != 0) return TRUE;
+    if (!Process) return FALSE;
+    auto* HostProc = UcPtr(Process);
+    if (!HostProc) return FALSE;
+    return (OsLayout::GetProcessDebugPort(HostProc) != nullptr) ? TRUE : FALSE;
+}
+
+UCHAR h_PsGetProcessSignatureLevel(_EPROCESS* Process, UCHAR* SectionSignatureLevel) {
+    UCHAR SigLevel = 0;
+    UCHAR SecSigLevel = 0;
+    auto* HostProc = Process ? UcPtr(Process) : nullptr;
+    if (HostProc) {
+        const uint32_t ProtOff = OsLayout::GetActiveKernelOffsets().EpProtection;
+        if (ProtOff >= 2u) {
+            SigLevel = *((const uint8_t*)HostProc + ProtOff - 2u);
+            SecSigLevel = *((const uint8_t*)HostProc + ProtOff - 1u);
+        }
+        if (SigLevel == 0 && SecSigLevel == 0 && h_PsIsSystemProcess(Process)) {
+            SigLevel = 0x3Cu;
+            SecSigLevel = 0x0Cu;
+        }
+    }
+    if (SectionSignatureLevel) {
+        if (auto* HostSecSig = UcPtr(SectionSignatureLevel)) {
+            *HostSecSig = SecSigLevel;
+        }
+    }
+    return SigLevel;
+}
+
+LONGLONG h_PsGetThreadCreateTime(_ETHREAD* Thread) {
+    if (!Thread) return GetBootSystemTime100Ns();
+    auto* HostThread = UcPtr(Thread);
+    if (!HostThread) return GetBootSystemTime100Ns();
+    const uint32_t CreateTimeOff = OsLayout::GetActiveKernelOffsets().EtStartAddress - 0x20u;
+    const int64_t Val = *(const int64_t*)((const uint8_t*)HostThread + CreateTimeOff);
+    return (Val != 0) ? Val : GetBootSystemTime100Ns();
+}
+
 } // namespace
 
 namespace ObSeExt {
@@ -178,6 +231,10 @@ void RegisterExports() {
     Provider::AddFuncImpl("SeAssignSecurity", h_SeAssignSecurity);
     Provider::AddFuncImpl("SeAssignSecurityEx", h_SeAssignSecurityEx);
     Provider::AddFuncImpl("SeDeassignSecurity", h_SeDeassignSecurity);
+    Provider::AddFuncImpl("PsIsSystemProcess", h_PsIsSystemProcess);
+    Provider::AddFuncImpl("PsIsProcessBeingDebugged", h_PsIsProcessBeingDebugged);
+    Provider::AddFuncImpl("PsGetProcessSignatureLevel", h_PsGetProcessSignatureLevel);
+    Provider::AddFuncImpl("PsGetThreadCreateTime", h_PsGetThreadCreateTime);
 }
 
 void ResetAll() {}

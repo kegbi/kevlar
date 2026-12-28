@@ -77,6 +77,7 @@ namespace KevlarGlobal {
     inline std::string CheckTracePath;
     inline std::vector<PokeSpec> PokeList;
     inline std::vector<uint64_t> WatchRvas;
+    inline std::vector<std::wstring> PrecreateEvents;
 
     inline uint32_t GetVirtualProcessorCount() {
         if (OverrideCpuCount >= 1u && OverrideCpuCount <= 64u)

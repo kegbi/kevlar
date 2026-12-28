@@ -411,6 +411,23 @@ void UnicornEmu::Hooks::OnInterrupt(uc_engine* Uc, uint32_t IntNo, void* UserDat
     if (IntNo < 256) InterruptCounts[IntNo].fetch_add(1, std::memory_order_relaxed);
 
     if (IntNo == 0x20) {
+        static std::atomic<int> Int20LogCount{0};
+        const int HitNo = Int20LogCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (HitNo <= 8) {
+            uint64_t Rip = 0, Rax = 0, Rcx = 0, Rdx = 0, Rsp = 0;
+            uc_reg_read(Uc, UC_X86_REG_RIP, &Rip);
+            uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
+            uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
+            uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
+            uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
+            if (Rip >= DRIVER_BASE_UC && Rip < DRIVER_BASE_UC + 0x10000000ULL) {
+                Logger::Log("{YEL}[INT 0x20] #%d RIP=0x%llx (drv+0x%llx) RAX=0x%llx RCX=0x%llx RDX=0x%llx RSP=0x%llx{RESET}\n",
+                    HitNo, Rip, Rip - DRIVER_BASE_UC, Rax, Rcx, Rdx, Rsp);
+            } else {
+                Logger::Log("{YEL}[INT 0x20] #%d RIP=0x%llx RAX=0x%llx RCX=0x%llx RDX=0x%llx RSP=0x%llx{RESET}\n",
+                    HitNo, Rip, Rax, Rcx, Rdx, Rsp);
+            }
+        }
         return;
     }
 
