@@ -88,6 +88,7 @@ struct PolicyRuleSpec {
     std::string CertFilePath;
     std::vector<CertMemberSpec> CertChain;
     std::vector<CertMemberSpec> TimestampCertChain;
+    bool PreferNestedSignature = false;
 };
 
 bool LoadConfigJson(const std::string& Path);
@@ -97,7 +98,8 @@ void Reset();
 bool ExtractCertChainFromHostFile(
     const std::wstring& HostPath,
     std::vector<CertMemberSpec>& OutChain,
-    std::vector<uint8_t>* OutFileSha256 = nullptr);
+    std::vector<uint8_t>* OutFileSha256 = nullptr,
+    bool PreferNested = false);
 
 NTSTATUS ValidateFileObject(
     uc_engine* Uc,

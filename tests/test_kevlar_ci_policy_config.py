@@ -460,6 +460,93 @@ class TestKevlarCiPolicyConfig(KevlarTestBase):
             self.assertEqual(len(ioctls), 1)
             self.assertEqual(ioctls[0]["status"], "0x0", f"exact TBS mismatch={ioctls[0]}")
 
+    def test_prefer_nested_signature_extracts_nested_leaf(self) -> None:
+        candidate = Path(r"C:\Windows\System32\ci.dll")
+        if not candidate.is_file():
+            self.skipTest("ci.dll not present")
+        raw_pe = candidate.read_bytes()
+        pe_off = struct.unpack_from("<I", raw_pe, 0x3C)[0]
+        opt = pe_off + 24
+        magic = struct.unpack_from("<H", raw_pe, opt)[0]
+        dd = opt + (96 if magic == 0x10B else 112)
+        sec_off, sec_sz = struct.unpack_from("<II", raw_pe, dd + 4 * 8)
+        if not sec_off or sec_sz < 8:
+            self.skipTest("ci.dll has no embedded security directory")
+        dw_len = struct.unpack_from("<I", raw_pe, sec_off)[0]
+        pk = raw_pe[sec_off + 8 : sec_off + dw_len]
+        nested_oid = bytes.fromhex("060a2b060104018237020401")
+        oid_pos = pk.find(nested_oid)
+        if oid_pos == -1:
+            self.skipTest("ci.dll has no nested signature")
+
+        def _tlv(buf: bytes, pos: int) -> tuple[int, int, int, int]:
+            tag, hdr, vl, _ = _der_tlv(buf, pos)
+            return tag, pos, hdr, pos + hdr + vl
+
+        _, _, shdr, _ = _tlv(pk, oid_pos + len(nested_oid))
+        ci_pos = oid_pos + len(nested_oid) + shdr
+        _, _, cihdr, ciend = _tlv(pk, ci_pos)
+        _, _, _, oend = _tlv(pk, ci_pos + cihdr)
+        _, _, whdr, _ = _tlv(pk, oend)
+        _, _, sdhdr, _ = _tlv(pk, oend + whdr)
+        q = oend + whdr + sdhdr
+        for _ in range(3):
+            _, _, _, q = _tlv(pk, q)
+        _, _, cshdr, csend = _tlv(pk, q)
+        cp = q + cshdr
+        certs: list[tuple[bytes, bytes, bytes]] = []
+        while cp < csend:
+            tag, cpos, chdr, cend = _tlv(pk, cp)
+            if tag != 0x30:
+                break
+            _, tpos, thdr, tend = _tlv(pk, cpos + chdr)
+            tbs_digest = hashlib.sha256(pk[tpos:tend]).digest()
+            fp = tpos + thdr
+            ftag, _, _, fend = _tlv(pk, fp)
+            if ftag == 0xA0:
+                fp = fend
+            iss = subj = b""
+            for k in range(5):
+                _, fpos, _, fend = _tlv(pk, fp)
+                if k == 2:
+                    iss = pk[fpos:fend]
+                elif k == 4:
+                    subj = pk[fpos:fend]
+                fp = fend
+            certs.append((tbs_digest, iss, subj))
+            cp = cend
+        if not certs:
+            self.skipTest("no certs parsed from nested SignedData")
+        all_issuers = {iss for _, iss, _ in certs if iss}
+        leaf_digest = next((d for d, _, subj in certs if subj and subj not in all_issuers), certs[0][0])
+
+        outer_tbs = _host_pe_leaf_tbs_sha256(candidate)
+        if outer_tbs:
+            self.assertNotEqual(leaf_digest.hex(), outer_tbs)
+
+        sys_bytes = _emit_ci_notify_driver(expected_leaf_digest=leaf_digest, expected_status=0)
+        with tempfile.TemporaryDirectory(prefix="kevlar_ci_nested_") as tmp:
+            td = Path(tmp)
+            ci_cfg = td / "ci.json"
+            ci_cfg.write_text(json.dumps({
+                "rules": [{"match": "nested_probe.exe", "cert_file": str(candidate), "prefer_nested_signature": True}],
+            }), encoding="utf-8")
+            replay = td / "replay.json"
+            replay.write_text(json.dumps({"ops": [
+                {"op": "fire_process_notify", "pid": 5302, "image_name": "\\??\\C:\\App\\nested_probe.exe"},
+                {"op": "ioctl", "code": "0x222000"},
+            ]}), encoding="utf-8")
+            cp, summary = self.run_kevlar(
+                td,
+                sys_bytes,
+                extra_args=["--ci-config", str(ci_cfg), "--replay-ioctl", str(replay)],
+            )
+            self.assertEqual(cp.returncode, 0, cp.stdout + "\n" + cp.stderr)
+            self.assertEqual(summary.get("seh_count", 0), 0)
+            ioctls = [r for r in summary.get("ioctl_replay_results", []) if r.get("op") == "ioctl"]
+            self.assertEqual(len(ioctls), 1)
+            self.assertEqual(ioctls[0]["status"], "0x0", f"nested leaf TBS mismatch={ioctls[0]}")
+
 
 if __name__ == "__main__":
     unittest.main()

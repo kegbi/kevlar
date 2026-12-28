@@ -268,7 +268,30 @@ bool ExtractCertsFromPkcs7(const uint8_t* Buf, size_t BufLen, std::vector<CertMe
     return true;
 }
 
-bool ExtractCertChainFromPeBytes(const uint8_t* Buf, size_t BufLen, std::vector<CertMemberSpec>& OutChain) {
+// szOID_NESTED_SIGNATURE (1.3.6.1.4.1.311.2.4.1) DER-encoded OID TLV
+constexpr uint8_t kNestedSigOid[] = {
+    0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x04, 0x01
+};
+
+bool ExtractNestedCertsFromPkcs7(const uint8_t* Buf, size_t BufLen, std::vector<CertMemberSpec>& OutChain) {
+    if (!Buf || BufLen < sizeof(kNestedSigOid) + 4) return false;
+    for (size_t Pos = 0; Pos + sizeof(kNestedSigOid) < BufLen; ++Pos) {
+        if (Buf[Pos] != kNestedSigOid[0] || memcmp(Buf + Pos, kNestedSigOid, sizeof(kNestedSigOid)) != 0) {
+            continue;
+        }
+        DerTlv SetTlv{};
+        if (!ParseDerTlv(Buf, BufLen, Pos + sizeof(kNestedSigOid), SetTlv) || SetTlv.Tag != 0x31u) {
+            continue;
+        }
+        const size_t InnerPos = SetTlv.Start + SetTlv.HeaderLen;
+        if (InnerPos < SetTlv.End && ExtractCertsFromPkcs7(Buf + InnerPos, SetTlv.End - InnerPos, OutChain)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ExtractCertChainFromPeBytes(const uint8_t* Buf, size_t BufLen, bool PreferNested, std::vector<CertMemberSpec>& OutChain) {
     if (BufLen < 0x40 || Buf[0] != 'M' || Buf[1] != 'Z') return false;
     uint32_t PeOff = 0;
     memcpy(&PeOff, Buf + 0x3C, sizeof(PeOff));
@@ -313,9 +336,12 @@ bool ExtractCertChainFromPeBytes(const uint8_t* Buf, size_t BufLen, std::vector<
         (void)WRev;
         if (DwLen < 8 || DwLen > SecEnd - Pos) break;
         if (WType == kWinCertTypePkcsSignedData) {
-            if (ExtractCertsFromPkcs7(Buf + Pos + 8, DwLen - 8, OutChain)) {
-                return true;
-            }
+            const uint8_t* PkBuf = Buf + Pos + 8;
+            const size_t PkLen = DwLen - 8;
+            const bool Ok = PreferNested
+                ? (ExtractNestedCertsFromPkcs7(PkBuf, PkLen, OutChain) || ExtractCertsFromPkcs7(PkBuf, PkLen, OutChain))
+                : (ExtractCertsFromPkcs7(PkBuf, PkLen, OutChain) || ExtractNestedCertsFromPkcs7(PkBuf, PkLen, OutChain));
+            if (Ok) return true;
         }
         size_t Step = ((size_t)DwLen + 7u) & ~7ULL;
         if (Step > SecEnd - Pos) break;
@@ -377,6 +403,12 @@ bool ParseRuleJson(const MiniJson::Value& Obj, const PolicyRuleSpec& Base, Polic
         R.Signed = SignedVal;
     } else if (Obj.Contains("status") && R.Status < 0) {
         R.Signed = false;
+    }
+
+    bool FoundNested = false;
+    bool NestedVal = Obj.GetBoolOrInt("prefer_nested_signature", false, FoundNested);
+    if (FoundNested) {
+        R.PreferNestedSignature = NestedVal;
     }
 
     if (Obj.Contains("file_hash")) {
@@ -529,7 +561,8 @@ void ZeroPolicyInfo(uc_engine* Uc, uint64_t PolicyInfoUc) {
 bool ExtractCertChainFromHostFile(
     const std::wstring& HostPath,
     std::vector<CertMemberSpec>& OutChain,
-    std::vector<uint8_t>* OutFileSha256) {
+    std::vector<uint8_t>* OutFileSha256,
+    bool PreferNested) {
     OutChain.clear();
     if (HostPath.empty()) return false;
     HANDLE H = CreateFileW(HostPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -557,7 +590,7 @@ bool ExtractCertChainFromHostFile(
     if (OutFileSha256) {
         ComputeSha256(Data.data(), Data.size(), *OutFileSha256);
     }
-    if (ExtractCertChainFromPeBytes(Data.data(), Data.size(), OutChain)) {
+    if (ExtractCertChainFromPeBytes(Data.data(), Data.size(), PreferNested, OutChain)) {
         return true;
     }
     if (!Data.empty() && Data[0] == 0x30u) {
@@ -727,7 +760,7 @@ NTSTATUS ValidateFileObject(
     std::vector<uint8_t> FileHash = Matched.FileHash;
     if (Matched.Signed && Chain.empty() && !Matched.CertFilePath.empty()) {
         std::vector<uint8_t> ExtractedFileHash;
-        if (ExtractCertChainFromHostFile(Utf8ToWide(Matched.CertFilePath), Chain, FileHash.empty() ? &ExtractedFileHash : nullptr)) {
+        if (ExtractCertChainFromHostFile(Utf8ToWide(Matched.CertFilePath), Chain, FileHash.empty() ? &ExtractedFileHash : nullptr, Matched.PreferNestedSignature)) {
             if (FileHash.empty() && !ExtractedFileHash.empty()) FileHash = std::move(ExtractedFileHash);
         }
     }
@@ -735,7 +768,7 @@ NTSTATUS ValidateFileObject(
         std::wstring Candidate = !HostPath.empty() ? HostPath : StripNtPrefix(GuestNtPath);
         if (!Candidate.empty() && GetFileAttributesW(Candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
             std::vector<uint8_t> ExtractedFileHash;
-            if (ExtractCertChainFromHostFile(Candidate, Chain, FileHash.empty() ? &ExtractedFileHash : nullptr)) {
+            if (ExtractCertChainFromHostFile(Candidate, Chain, FileHash.empty() ? &ExtractedFileHash : nullptr, Matched.PreferNestedSignature)) {
                 if (FileHash.empty() && !ExtractedFileHash.empty()) FileHash = std::move(ExtractedFileHash);
             }
         }
