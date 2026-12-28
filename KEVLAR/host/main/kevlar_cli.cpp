@@ -159,6 +159,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --poke <rva>=<val>[:<1|2|4|8>]    Patch driver image bytes before execution (repeatable)\n");
     fprintf(stdout, "  --watch-rva <rva>                 Log hits and GPRs at driver RVA (repeatable)\n");
     fprintf(stdout, "  --precreate-event <nt-path>       Pre-create a signaled named kernel event (repeatable)\n");
+    fprintf(stdout, "  --precreate-section <path>[:<sz>] Pre-create a named kernel section (repeatable)\n");
     fprintf(stdout, "  --gdb <port>                      Start x86-64 GDB RSP server on 127.0.0.1:<port> (1..65535)\n");
     fprintf(stdout, "  --pause                           Pause before starting emulation\n");
 }
@@ -388,6 +389,39 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                 std::wstring WPath((size_t)(WideLen - 1), L'\0');
                 MultiByteToWideChar(CP_UTF8, 0, Val, -1, WPath.data(), WideLen);
                 KevlarGlobal::PrecreateEvents.push_back(std::move(WPath));
+            } else if (Arg == "--precreate-section") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                std::string RawSpec = Val ? Val : "";
+                std::string PathStr = RawSpec;
+                uint64_t Size = 0x10000ULL;
+                const size_t LastColon = RawSpec.rfind(':');
+                const size_t LastSlash = RawSpec.rfind('\\');
+                if (LastColon != std::string::npos && (LastSlash == std::string::npos || LastColon > LastSlash)) {
+                    PathStr = RawSpec.substr(0, LastColon);
+                    std::string SzStr = RawSpec.substr(LastColon + 1);
+                    if (!ParseStrictU64(SzStr.c_str(), Size, true) || Size < 0x1000ULL || Size > 0x10000000ULL) {
+                        fprintf(stderr, "Invalid --precreate-section size: '%s' (expected [0x1000, 0x10000000])\n", SzStr.c_str());
+                        Res.Status = ParseStatus::ExitError;
+                        Res.ExitCode = 1;
+                        return Res;
+                    }
+                }
+                if (PathStr.empty()) {
+                    fprintf(stderr, "Invalid --precreate-section value: empty path\n");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                int WideLen = MultiByteToWideChar(CP_UTF8, 0, PathStr.c_str(), -1, nullptr, 0);
+                if (WideLen <= 1) {
+                    fprintf(stderr, "Invalid --precreate-section value: '%s'\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                std::wstring WPath((size_t)(WideLen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, PathStr.c_str(), -1, WPath.data(), WideLen);
+                KevlarGlobal::PrecreateSections.push_back({ std::move(WPath), Size });
             } else if (Arg == "--gdb") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 uint64_t Port = 0;

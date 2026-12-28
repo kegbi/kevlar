@@ -78,6 +78,11 @@ namespace KevlarGlobal {
     inline std::vector<PokeSpec> PokeList;
     inline std::vector<uint64_t> WatchRvas;
     inline std::vector<std::wstring> PrecreateEvents;
+    struct PrecreateSectionSpec {
+        std::wstring NtPath;
+        uint64_t Size = 0x10000ULL;
+    };
+    inline std::vector<PrecreateSectionSpec> PrecreateSections;
 
     inline uint32_t GetVirtualProcessorCount() {
         if (OverrideCpuCount >= 1u && OverrideCpuCount <= 64u)

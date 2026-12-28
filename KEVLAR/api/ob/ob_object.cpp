@@ -410,10 +410,47 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
         }
         uc_engine* Uc = UnicornThread::GetCurrentEngine();
         if (!Uc) Uc = UnicornEmu::PrimaryEngine;
-        uint64_t GuestObjUc = UnicornMem::AllocateVariable(Uc, 0x100, "ReferencedHandleObj");
-        if (GuestObjUc) {
-            if (auto* Hdr = (_DISPATCHER_HEADER*)UnicornMem::UcToHost(GuestObjUc)) {
-                memset(Hdr, 0, 0x100);
+        static uint8_t sObHeaderCookie = 0;
+        static bool sObCookieInit = false;
+        if (!sObCookieInit) {
+            sObCookieInit = true;
+            for (const auto& Mod : UnicornEmu::MappedSysMods) {
+                if (_stricmp(Mod.Name.c_str(), "ntoskrnl.exe") != 0 || !Mod.Pe) continue;
+                const uint64_t Rva = Mod.Pe->GetExport(std::string("ObGetObjectType"));
+                const auto* NtosHost = (const uint8_t*)UnicornMem::UcToHost(Mod.UcBase);
+                if (!Rva || !NtosHost || Rva + 0x30ULL > Mod.Size) break;
+                for (uint64_t Off = 0; Off + 7ULL <= 0x30ULL; ++Off) {
+                    const uint8_t* P = NtosHost + Rva + Off;
+                    if (P[0] == 0x0Fu && P[1] == 0xB6u && P[2] == 0x0Du) {
+                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int64_t Target = (int64_t)(Rva + Off + 7ULL) + (int64_t)Disp;
+                        if (Target > 0 && (uint64_t)Target < Mod.Size) {
+                            sObHeaderCookie = NtosHost[Target];
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        uint64_t AllocBaseUc = UnicornMem::AllocateVariable(Uc, 0x200, "ReferencedHandleObj");
+        if (AllocBaseUc) {
+            const uint64_t HeaderUc = AllocBaseUc + 0x50ULL;
+            const uint64_t GuestObjUc = AllocBaseUc + 0x80ULL;
+            if (auto* AllocHost = (uint8_t*)UnicornMem::UcToHost(AllocBaseUc)) {
+                memset(AllocHost, 0, 0x200);
+                // Populate Win10/11 _OBJECT_HEADER immediately preceding the object body at GuestObjUc - 0x30.
+                uint8_t* ObjHdr = AllocHost + 0x50;
+                const uint64_t PtrCount = 2ULL;
+                const uint64_t HandleCount = 1ULL;
+                const uint8_t RawTypeIdx = SectionHandleManager::IsSectionHandle(handle) ? 0x20u : 0x10u;
+                const uint8_t EncodedTypeIdx = (uint8_t)(((HeaderUc >> 8) & 0xFFu) ^ sObHeaderCookie ^ RawTypeIdx);
+                memcpy(ObjHdr + 0x00, &PtrCount, sizeof(PtrCount));
+                memcpy(ObjHdr + 0x08, &HandleCount, sizeof(HandleCount));
+                ObjHdr[0x18] = EncodedTypeIdx;
+                ObjHdr[0x1B] = 0x02u; // OB_FLAG_KERNEL_OBJECT
+
+                auto* Hdr = (_DISPATCHER_HEADER*)(AllocHost + 0x80);
                 Hdr->Type = 0;
                 uint64_t Wlh = GuestObjUc + offsetof(_DISPATCHER_HEADER, WaitListHead);
                 Hdr->WaitListHead.Flink = (PLIST_ENTRY)Wlh;

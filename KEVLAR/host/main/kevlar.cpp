@@ -33,6 +33,7 @@
 #include "core/diagnostics/exec_trace.h"
 #include "core/exec/timing_spoof.h"
 #include "api/io/io_device.h"
+#include "api/nt/nt_memory.h"
 #include "api/ob/ob_directory.h"
 #include "api/io/flt_filter.h"
 #include "api/ke/ke_timer.h"
@@ -322,6 +323,13 @@ int main(int Argc, char* Argv[]) {
 
     for (const auto& EvPath : KevlarGlobal::PrecreateEvents) {
         ObjectDirectoryManager::PrecreateNamedEvent(EvPath, true);
+    }
+    for (const auto& Sec : KevlarGlobal::PrecreateSections) {
+        HANDLE OutH = nullptr;
+        NTSTATUS SecSt = SectionHandleManager::CreateSection(
+            Sec.Size, nullptr, Sec.NtPath.c_str(), false, 0x08000000u /*SEC_COMMIT*/, nullptr, OutH);
+        Logger::Log("{CYN}PrecreateNamedSection: %ls (size=0x%llx) -> status=0x%x handle=%p{RESET}\n",
+            Sec.NtPath.c_str(), (unsigned long long)Sec.Size, (uint32_t)SecSt, OutH);
     }
 
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);

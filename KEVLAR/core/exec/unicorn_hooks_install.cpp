@@ -24,6 +24,7 @@ extern void OnRipRingTrace(uc_engine* Uc, uint64_t Addr, uint32_t Size, void* Us
 namespace {
 std::mutex gCr8HookLock;
 std::unordered_map<uc_engine*, std::unordered_set<uint64_t>> gInstalledCr8Sites;
+std::unordered_map<uc_engine*, std::unordered_set<uint64_t>> gInstalledSseSites;
 std::unordered_set<uc_engine*> gInstalledExecHookEngines;
 std::atomic<uint64_t> gCr8ResetEpoch{ 0 };
 
@@ -107,9 +108,11 @@ void ClearCr8HookSitesForEngine(uc_engine* Uc) {
     std::lock_guard<std::mutex> G(gCr8HookLock);
     if (!Uc) {
         gInstalledCr8Sites.clear();
+        gInstalledSseSites.clear();
         gInstalledExecHookEngines.clear();
     } else {
         gInstalledCr8Sites.erase(Uc);
+        gInstalledSseSites.erase(Uc);
         gInstalledExecHookEngines.erase(Uc);
     }
 }
@@ -246,7 +249,7 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
     }
 
     if (DiagnosticHooksEnabled) {
-        InstallSseAlignCheck(Uc, DRIVER_BASE_UC, 0x10000000ULL);
+        Logger::Log("{GRN}SSE alignment check enabled via lazy per-site TB discovery{RESET}\n");
     } else {
         Logger::Log("{YEL}FAST MODE: Skipping SSE alignment check hook{RESET}\n");
     }
@@ -477,16 +480,7 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
 
         RipRingIdx = 0;
         RipRingTotal = 0;
-        using RipTraceFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
-        static RipTraceFn RipTracePtr = OnRipRingTrace;
-        uint64_t DrvHookSpan = 0x3000000ULL;
-        if (KevlarGlobal::LayoutSpans.ImageEndRva > DrvHookSpan)
-            DrvHookSpan = KevlarGlobal::LayoutSpans.ImageEndRva;
-        Err = uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)RipTracePtr, nullptr,
-            DRIVER_BASE_UC, DRIVER_BASE_UC + DrvHookSpan - 1);
-        if (Err == UC_ERR_OK) {
-            Logger::Log("{CYN}RIP ring trace installed (last %d instructions){RESET}\n", RIP_RING_SIZE);
-        }
+        Logger::Log("{CYN}RIP ring trace enabled (block-level, last %d blocks){RESET}\n", RIP_RING_SIZE);
 
     } else {
         RipRingIdx = 0;
@@ -754,6 +748,14 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             }
             UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
             KevlarTelemetry::Get().TotalBlocks.fetch_add(1, std::memory_order_relaxed);
+            const bool InDriverRange = (Addr >= DRIVER_BASE_UC && Addr < DRIVER_BASE_UC + 0x10000000ULL);
+            if (UnicornEmu::DiagnosticHooksEnabled && InDriverRange) {
+                int CurRingIdx = RipRingIdx.fetch_add(1, std::memory_order_relaxed);
+                auto& RingEnt = RipRingBuf[CurRingIdx % RIP_RING_SIZE];
+                RingEnt.Rip = Addr;
+                RingEnt.Rax = 0;
+                RipRingTotal.fetch_add(1, std::memory_order_relaxed);
+            }
             if (ExecTrace::IsTraceOrCheckEnabled()) {
                 ExecTrace::OnBlock(Uc, Addr, Size);
                 if (KevlarGlobal::StopRequested) {
@@ -796,7 +798,10 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                         uint8_t Op2 = HostCode[I + 1];
                         if (Op2 == 0x20u || Op2 == 0x22u || Op2 == 0x01u || Op2 == 0x06u ||
                             Op2 == 0x08u || Op2 == 0x09u || Op2 == 0x30u || Op2 == 0x32u ||
-                            Op2 == 0x33u || Op2 == 0x38u) {
+                            Op2 == 0x33u || Op2 == 0x38u ||
+                            (UnicornEmu::DiagnosticHooksEnabled && InDriverRange &&
+                             (Op2 == 0x28u || Op2 == 0x29u || Op2 == 0x2Bu ||
+                              Op2 == 0x6Fu || Op2 == 0x7Fu || Op2 == 0xE7u))) {
                             MaybeSpecial = true;
                             break;
                         }
@@ -846,6 +851,39 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                                 if (uc_hook_add(Uc, &Cr8Hk, UC_HOOK_CODE, (void*)Cr8CodePtr, nullptr, Cr8Va, Cr8Va) == UC_ERR_OK) {
                                     uc_ctl_remove_cache(Uc, Cr8Va, Cr8Va + Instr.length);
                                     AddedNewCr8Hook = true;
+                                }
+                            }
+                        } else if (UnicornEmu::DiagnosticHooksEnabled && InDriverRange &&
+                                   (Instr.mnemonic == ZYDIS_MNEMONIC_MOVAPS ||
+                                    Instr.mnemonic == ZYDIS_MNEMONIC_MOVAPD ||
+                                    Instr.mnemonic == ZYDIS_MNEMONIC_MOVDQA ||
+                                    Instr.mnemonic == ZYDIS_MNEMONIC_MOVNTPS ||
+                                    Instr.mnemonic == ZYDIS_MNEMONIC_MOVNTPD ||
+                                    Instr.mnemonic == ZYDIS_MNEMONIC_MOVNTDQ)) {
+                            bool HasMemOp = false;
+                            for (uint8_t OpI = 0; OpI < Instr.operand_count; ++OpI) {
+                                if (Ops[OpI].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                                    HasMemOp = true;
+                                    break;
+                                }
+                            }
+                            if (HasMemOp) {
+                                uint64_t InsnVa = Addr + Off;
+                                bool NeedInstall = false;
+                                {
+                                    std::lock_guard<std::mutex> G(gCr8HookLock);
+                                    auto& Set = gInstalledSseSites[Uc];
+                                    if (!Set.contains(InsnVa)) {
+                                        Set.insert(InsnVa);
+                                        NeedInstall = true;
+                                    }
+                                }
+                                if (NeedInstall) {
+                                    uc_hook SseHk = 0;
+                                    if (uc_hook_add(Uc, &SseHk, UC_HOOK_CODE, (void*)UnicornEmu::Hooks::OnSseAlignCheck, nullptr, InsnVa, InsnVa) == UC_ERR_OK) {
+                                        uc_ctl_remove_cache(Uc, InsnVa, InsnVa + Instr.length);
+                                        AddedNewCr8Hook = true;
+                                    }
                                 }
                             }
                         }
