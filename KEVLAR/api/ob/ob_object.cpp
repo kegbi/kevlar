@@ -56,6 +56,84 @@ void ObUnregisterClosedHandle(HANDLE Handle) {
     ObCallbackManager::EraseHandleGrantedAccess(Handle);
 }
 
+static void ClearObjHeaderPermanentFlagUc(uint64_t GuestObjUc) {
+    if (GuestObjUc < 0x30ULL) return;
+    auto* BodyHost = (uint8_t*)UnicornMem::UcToHost(GuestObjUc);
+    auto* HdrHost = (uint8_t*)UnicornMem::UcToHost(GuestObjUc - 0x30ULL);
+    if (BodyHost && HdrHost && HdrHost + 0x30 == BodyHost) {
+        HdrHost[0x1B] &= (uint8_t)~0x10u; // Clear OB_FLAG_PERMANENT_OBJECT
+    }
+}
+
+void ObClearPermanentFlagForHandle(HANDLE Handle) {
+    if (!Handle) return;
+    uint64_t GuestObjUc = 0;
+    {
+        std::lock_guard<std::mutex> G(gHandleObjLock);
+        auto It = gHandleToGuestObj.find((uintptr_t)Handle);
+        if (It != gHandleToGuestObj.end()) {
+            GuestObjUc = It->second;
+        }
+    }
+    if (GuestObjUc) {
+        ClearObjHeaderPermanentFlagUc(GuestObjUc);
+    }
+}
+
+bool ObIsWrappedObjectPermanent(HANDLE Handle) {
+    if (!Handle) return false;
+    uint64_t GuestObjUc = 0;
+    {
+        std::lock_guard<std::mutex> G(gHandleObjLock);
+        auto It = gHandleToGuestObj.find((uintptr_t)Handle);
+        if (It != gHandleToGuestObj.end()) {
+            GuestObjUc = It->second;
+        }
+    }
+    if (GuestObjUc < 0x30ULL) return false;
+    const auto* BodyHost = (const uint8_t*)UnicornMem::UcToHost(GuestObjUc);
+    const auto* HdrHost = (const uint8_t*)UnicornMem::UcToHost(GuestObjUc - 0x30ULL);
+    return BodyHost && HdrHost && HdrHost + 0x30 == BodyHost && (HdrHost[0x1B] & 0x10u) != 0;
+}
+
+bool ObLookupHandleForGuestObject(uint64_t GuestObjUc, HANDLE& OutHandle) {
+    OutHandle = nullptr;
+    if (!GuestObjUc) return false;
+    std::lock_guard<std::mutex> G(gHandleObjLock);
+    auto It = gGuestObjToHandle.find(GuestObjUc);
+    if (It == gGuestObjToHandle.end()) return false;
+    OutHandle = (HANDLE)It->second;
+    return true;
+}
+
+void h_ObMakeTemporaryObject(PVOID Object) {
+    if (!Object) return;
+    const uint64_t ObjUc = (uint64_t)(uintptr_t)Object;
+    ClearObjHeaderPermanentFlagUc(ObjUc);
+    HANDLE AssocHandle = nullptr;
+    if (!ObLookupHandleForGuestObject(ObjUc, AssocHandle)) {
+        AssocHandle = SectionHandleManager::ResolveSectionObjectToHandle(ObjUc);
+    }
+    if (!AssocHandle) {
+        if (uintptr_t Mapped = HandleManager::GetHandle((uintptr_t)ObjUc)) {
+            AssocHandle = (HANDLE)Mapped;
+        }
+    }
+    SectionHandleManager::MakeSectionTemporary(AssocHandle ? AssocHandle : (HANDLE)ObjUc);
+    ObjectDirectoryManager::MakeEventTemporary(ObjUc);
+    if (AssocHandle) {
+        ObjectDirectoryManager::MakeEventTemporary((uint64_t)(uintptr_t)AssocHandle);
+        ObjectDirectoryManager::MakeDirectoryTemporary(AssocHandle);
+    }
+    Logger::Log("{CYN}\tObMakeTemporaryObject: obj=%p handle=%p{RESET}\n", Object, AssocHandle);
+}
+
+BOOLEAN h_ObIsKernelHandle(HANDLE Handle) {
+    const uint64_t H = (uint64_t)(uintptr_t)Handle;
+    if (H == 0 || H == (uint64_t)-1 || H == (uint64_t)-2) return FALSE;
+    return ((H & 0xFFFFFFFF80000000ULL) == 0xFFFFFFFF80000000ULL || (H & 0x8000000000000000ULL) != 0) ? TRUE : FALSE;
+}
+
 uint64_t h_ObfDereferenceObject(PVOID obj) {
     IoDereferenceDeviceIfValid((uint64_t)obj);
     IoDereferenceControllerIfValid((uint64_t)obj);
@@ -400,7 +478,25 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
         return (NTSTATUS)0xC0000008; // STATUS_INVALID_HANDLE
     }
 
+    const bool IsSecHandle = SectionHandleManager::IsSectionHandle(handle);
+    if (IsSecHandle && ObjectType) {
+        const uint64_t OtUc = (uint64_t)ObjectType;
+        if (DoesObOpMatchType(OtUc, (uint64_t)PsProcessType) ||
+            DoesObOpMatchType(OtUc, (uint64_t)PsThreadType) ||
+            (IoFileObjectType && DoesObOpMatchType(OtUc, (uint64_t)IoFileObjectType)) ||
+            (CmKeyObjectType && DoesObOpMatchType(OtUc, (uint64_t)CmKeyObjectType)) ||
+            (SeTokenObjectType && DoesObOpMatchType(OtUc, SeTokenObjectType))) {
+            *HostObject = nullptr;
+            return (NTSTATUS)0xC0000024; // STATUS_OBJECT_TYPE_MISMATCH
+        }
+    }
+
     // Wrap Win32 event/file/section handles into a guest-backed object mapped in HandleManager
+    // Compute permanence before acquiring gHandleObjLock to preserve leaf lock ordering.
+    const bool IsPermanentObj =
+        (IsSecHandle && SectionHandleManager::IsSectionPermanent(handle)) ||
+        ObjectDirectoryManager::IsPermanentEvent((uint64_t)(uintptr_t)handle) ||
+        ObjectDirectoryManager::IsPermanentDirectory(handle);
     {
         std::lock_guard<std::mutex> G(gHandleObjLock);
         auto It = gHandleToGuestObj.find((uintptr_t)handle);
@@ -448,7 +544,7 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
                 memcpy(ObjHdr + 0x00, &PtrCount, sizeof(PtrCount));
                 memcpy(ObjHdr + 0x08, &HandleCount, sizeof(HandleCount));
                 ObjHdr[0x18] = EncodedTypeIdx;
-                ObjHdr[0x1B] = 0x02u; // OB_FLAG_KERNEL_OBJECT
+                ObjHdr[0x1B] = IsPermanentObj ? 0x12u : 0x02u; // OB_FLAG_KERNEL_OBJECT | optional OB_FLAG_PERMANENT_OBJECT
 
                 auto* Hdr = (_DISPATCHER_HEADER*)(AllocHost + 0x80);
                 Hdr->Type = 0;

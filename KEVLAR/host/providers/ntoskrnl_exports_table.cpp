@@ -225,6 +225,8 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("ObOpenObjectByPointer", h_ObOpenObjectByPointer);
     Provider::AddFuncImpl("ObReferenceObjectByPointer", h_ObReferenceObjectByPointer);
     Provider::AddFuncImpl("ObQueryNameString", h_ObQueryNameString);
+    Provider::AddFuncImpl("ObMakeTemporaryObject", h_ObMakeTemporaryObject);
+    Provider::AddFuncImpl("ObIsKernelHandle", h_ObIsKernelHandle);
     Provider::AddFuncImpl("PsGetProcessInheritedFromUniqueProcessId", h_PsGetProcessInheritedFromUniqueProcessId);
     Provider::AddFuncImpl("PsGetProcessPeb", h_PsGetProcessPeb);
     Provider::AddFuncImpl("KeQueryTimeIncrement", h_KeQueryTimeIncrement);

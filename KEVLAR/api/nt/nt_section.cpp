@@ -55,6 +55,8 @@ struct NamedSectionRecord {
     std::wstring ImagePath;
     uint64_t PreferredBase = 0;
     std::vector<ImageSectionProtSpan> SectionProtections;
+    bool Permanent = false;
+    bool TemporaryMarked = false;
 };
 
 struct MappedSectionViewEntry {
@@ -232,7 +234,8 @@ NTSTATUS SectionHandleManager::CreateSection(
     bool ReadOnly,
     ULONG AllocationAttributes,
     const wchar_t* FileNtPath,
-    HANDLE& OutHandle)
+    HANDLE& OutHandle,
+    bool Permanent)
 {
     OutHandle = nullptr;
     constexpr ULONG kSecImage = 0x01000000u;
@@ -261,7 +264,7 @@ NTSTATUS SectionHandleManager::CreateSection(
     std::lock_guard<std::mutex> Lock(SectionHandleMutex);
     uint64_t Handle = SectionHandleCounter++;
     if (!NameKey.empty()) {
-        NamedSectionMap[NameKey] = NamedSectionRecord{ EffMax, Backing, DispName, ReadOnly, IsImage, ImgPath, PrefBase, SecProts };
+        NamedSectionMap[NameKey] = NamedSectionRecord{ EffMax, Backing, DispName, ReadOnly, IsImage, ImgPath, PrefBase, SecProts, Permanent, false };
     }
     // BackingFile is snapshotted once and intentionally cleared so lazy growth never touches a dangling Win32 HANDLE.
     SectionHandleMap[Handle] = SectionHandleMeta{
@@ -653,15 +656,80 @@ bool SectionHandleManager::LookupMappedViewImagePath(uint64_t BaseAddress, std::
     return false;
 }
 
+bool SectionHandleManager::IsSectionPermanent(HANDLE HandleOrObj) {
+    if (!HandleOrObj) return false;
+    const uint64_t Key = (uint64_t)HandleOrObj;
+    const uintptr_t Mapped = HandleManager::GetHandle((uintptr_t)Key);
+    std::lock_guard<std::mutex> Lock(SectionHandleMutex);
+    uint64_t Resolved = 0;
+    if (SectionHandleMap.count(Key)) Resolved = Key;
+    else if (auto It = GuestObjToSectionHandle.find(Key); It != GuestObjToSectionHandle.end() && SectionHandleMap.count(It->second)) Resolved = It->second;
+    else if (Mapped && SectionHandleMap.count((uint64_t)Mapped)) Resolved = (uint64_t)Mapped;
+    if (!Resolved) return false;
+    const auto& Meta = SectionHandleMap[Resolved];
+    if (Meta.NameKey.empty()) return false;
+    auto NIt = NamedSectionMap.find(Meta.NameKey);
+    return NIt != NamedSectionMap.end() && NIt->second.Permanent;
+}
+
+bool SectionHandleManager::MakeSectionTemporary(HANDLE HandleOrObj) {
+    if (!HandleOrObj) return false;
+    const uint64_t Key = (uint64_t)HandleOrObj;
+    const uintptr_t Mapped = HandleManager::GetHandle((uintptr_t)Key);
+    std::lock_guard<std::mutex> Lock(SectionHandleMutex);
+    uint64_t Resolved = 0;
+    if (SectionHandleMap.count(Key)) Resolved = Key;
+    else if (auto It = GuestObjToSectionHandle.find(Key); It != GuestObjToSectionHandle.end() && SectionHandleMap.count(It->second)) Resolved = It->second;
+    else if (Mapped && SectionHandleMap.count((uint64_t)Mapped)) Resolved = (uint64_t)Mapped;
+    if (!Resolved) return false;
+    const std::wstring NameKey = SectionHandleMap[Resolved].NameKey;
+    if (!NameKey.empty()) {
+        auto NIt = NamedSectionMap.find(NameKey);
+        if (NIt != NamedSectionMap.end()) {
+            NIt->second.Permanent = false;
+            NIt->second.TemporaryMarked = true;
+            size_t OpenRefs = 0;
+            for (const auto& [HKey, HMeta] : SectionHandleMap) {
+                (void)HKey;
+                if (HMeta.NameKey == NameKey) ++OpenRefs;
+            }
+            if (OpenRefs == 0) {
+                NamedSectionMap.erase(NIt);
+            }
+        }
+    }
+    return true;
+}
+
 void SectionHandleManager::FreeHandle(HANDLE Handle) {
     std::lock_guard<std::mutex> Lock(SectionHandleMutex);
     uint64_t Key = (uint64_t)Handle;
-    SectionHandleMap.erase(Key);
+    std::wstring ClosedNameKey;
+    if (auto HIt = SectionHandleMap.find(Key); HIt != SectionHandleMap.end()) {
+        ClosedNameKey = HIt->second.NameKey;
+        SectionHandleMap.erase(HIt);
+    }
     for (auto It = GuestObjToSectionHandle.begin(); It != GuestObjToSectionHandle.end(); ) {
         if (It->second == Key)
             It = GuestObjToSectionHandle.erase(It);
         else
             ++It;
+    }
+    if (!ClosedNameKey.empty()) {
+        auto NIt = NamedSectionMap.find(ClosedNameKey);
+        if (NIt != NamedSectionMap.end() && NIt->second.TemporaryMarked) {
+            bool StillOpen = false;
+            for (const auto& [HKey, HMeta] : SectionHandleMap) {
+                (void)HKey;
+                if (HMeta.NameKey == ClosedNameKey) {
+                    StillOpen = true;
+                    break;
+                }
+            }
+            if (!StillOpen) {
+                NamedSectionMap.erase(NIt);
+            }
+        }
     }
 }
 
@@ -698,7 +766,8 @@ NTSTATUS h_ZwCreateSection(
         return STATUS_INVALID_PARAMETER;
 
     std::wstring ResolvedSecPath;
-    NTSTATUS PathSt = ObjectDirectoryManager::ResolveRootedNtPath(ObjectAttributes, ResolvedSecPath, nullptr);
+    ULONG OaAttrs = 0;
+    NTSTATUS PathSt = ObjectDirectoryManager::ResolveRootedNtPath(ObjectAttributes, ResolvedSecPath, &OaAttrs);
     if (PathSt < 0) return PathSt;
     const wchar_t* SecName = ResolvedSecPath.empty() ? nullptr : ResolvedSecPath.c_str();
     if (SecName && SecName[0]) {
@@ -733,7 +802,8 @@ NTSTATUS h_ZwCreateSection(
             SecReadOnly = true;
     }
     HANDLE NewH = nullptr;
-    NTSTATUS CreateSt = SectionHandleManager::CreateSection(MaxSz, FileHandle, SecName, SecReadOnly, AllocationAttributes, nullptr, NewH);
+    const bool IsPermanent = (OaAttrs & 0x10u /*OBJ_PERMANENT*/) != 0;
+    NTSTATUS CreateSt = SectionHandleManager::CreateSection(MaxSz, FileHandle, SecName, SecReadOnly, AllocationAttributes, nullptr, NewH, IsPermanent);
     if (CreateSt < 0) return CreateSt;
     *HostOutHandle = NewH;
     Logger::Log("{BLU}\tZwCreateSection: name=%ls file=%p maxSize=0x%llx attrs=0x%x -> section handle %p{RESET}\n",
@@ -834,106 +904,6 @@ uint32_t NtProtectToUcPerms(ULONG Protect) {
     case PAGE_EXECUTE_WRITECOPY: return UC_PROT_ALL;
     default:                     return UC_PROT_ALL;
     }
-}
-
-NTSTATUS h_ZwLockVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize, ULONG MapType) {
-    (void)BaseAddress; (void)RegionSize; (void)MapType;
-    Logger::Log("{BLU}\tZwLockVirtualMemory: handle=%p{RESET}\n", ProcessHandle);
-    return 0;
-}
-
-NTSTATUS h_ZwUnlockVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize, ULONG MapType) {
-    (void)BaseAddress; (void)RegionSize; (void)MapType;
-    Logger::Log("{BLU}\tZwUnlockVirtualMemory: handle=%p{RESET}\n", ProcessHandle);
-    return 0;
-}
-
-NTSTATUS h_ZwFlushInstructionCache(HANDLE ProcessHandle, void* BaseAddress, uint64_t Length) {
-    (void)Length;
-    Logger::Log("{BLU}\tZwFlushInstructionCache: handle=%p base=%p{RESET}\n", ProcessHandle, BaseAddress);
-    return 0;
-}
-
-NTSTATUS h_NtAllocateVirtualMemoryEx(
-    HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize,
-    ULONG AllocationType, ULONG PageProtection, PVOID ExtendedParameters, ULONG ExtendedParameterCount)
-{
-    Logger::Log("{BLU}\tNtAllocateVirtualMemoryEx: handle=%p base=%p size=%p type=%08x protect=%08x ext=%p count=%u{RESET}\n",
-        ProcessHandle, BaseAddress, RegionSize, AllocationType, PageProtection, ExtendedParameters, ExtendedParameterCount);
-    return h_ZwAllocateVirtualMemory(ProcessHandle, BaseAddress, 0, RegionSize, AllocationType, PageProtection);
-}
-
-NTSTATUS h_ZwReadVirtualMemory(
-    HANDLE ProcessHandle, void* BaseAddress, void* Buffer,
-    uint64_t BufferSize, uint64_t* NumberOfBytesRead)
-{
-    auto HostRead = UcPtr(NumberOfBytesRead);
-    if (HostRead) *HostRead = 0;
-    Logger::Log("{BLU}\tZwReadVirtualMemory: handle=%p base=%p size=%llu{RESET}\n",
-        ProcessHandle, BaseAddress, BufferSize);
-    if (!Buffer || !BaseAddress)
-        return STATUS_ACCESS_VIOLATION;
-    if (BufferSize == 0)
-        return STATUS_SUCCESS;
-
-    const uint64_t CallerOwner = ProcessVmManager::GetCurrentProcessSpaceUc();
-    uint64_t OwnerUc = ProcessVmManager::ResolveProcessHandleToUc(ProcessHandle);
-    std::vector<uint8_t> Tmp((size_t)BufferSize, 0);
-
-    bool ReadOk = false;
-    if (void* ProcSrc = ProcessVmManager::ResolveProcessVaRange(OwnerUc, (uint64_t)BaseAddress, BufferSize)) {
-        memcpy(Tmp.data(), ProcSrc, (size_t)BufferSize);
-        ReadOk = true;
-    } else if (((uint64_t)BaseAddress >= 0xFFFF800000000000ULL) || (OwnerUc == CallerOwner)) {
-        ReadOk = UnicornMem::ReadGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)BaseAddress, Tmp.data(), (size_t)BufferSize);
-    }
-    if (!ReadOk)
-        return (NTSTATUS)0x8000000D; // STATUS_PARTIAL_COPY (never read host KEVLAR.exe memory)
-
-    if (void* ProcDst = ProcessVmManager::ResolveProcessVaRange(CallerOwner, (uint64_t)Buffer, BufferSize)) {
-        memcpy(ProcDst, Tmp.data(), (size_t)BufferSize);
-    } else if (!UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)Buffer, Tmp.data(), (size_t)BufferSize)) {
-        return STATUS_ACCESS_VIOLATION;
-    }
-    if (HostRead) *HostRead = BufferSize;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS h_ZwWriteVirtualMemory(
-    HANDLE ProcessHandle, void* BaseAddress, void* Buffer,
-    uint64_t BufferSize, uint64_t* NumberOfBytesWritten)
-{
-    auto HostWritten = UcPtr(NumberOfBytesWritten);
-    if (HostWritten) *HostWritten = 0;
-    Logger::Log("{BLU}\tZwWriteVirtualMemory: handle=%p base=%p size=%llu{RESET}\n",
-        ProcessHandle, BaseAddress, BufferSize);
-    if (!Buffer || !BaseAddress)
-        return STATUS_ACCESS_VIOLATION;
-    if (BufferSize == 0)
-        return STATUS_SUCCESS;
-
-    const uint64_t CallerOwner = ProcessVmManager::GetCurrentProcessSpaceUc();
-    uint64_t OwnerUc = ProcessVmManager::ResolveProcessHandleToUc(ProcessHandle);
-    std::vector<uint8_t> Tmp((size_t)BufferSize, 0);
-
-    if (void* ProcSrc = ProcessVmManager::ResolveProcessVaRange(CallerOwner, (uint64_t)Buffer, BufferSize)) {
-        memcpy(Tmp.data(), ProcSrc, (size_t)BufferSize);
-    } else if (!UnicornMem::ReadGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)Buffer, Tmp.data(), (size_t)BufferSize)) {
-        return STATUS_ACCESS_VIOLATION;
-    }
-
-    if (void* ProcDst = ProcessVmManager::ResolveProcessVaRange(OwnerUc, (uint64_t)BaseAddress, BufferSize)) {
-        memcpy(ProcDst, Tmp.data(), (size_t)BufferSize);
-        if (HostWritten) *HostWritten = BufferSize;
-        return STATUS_SUCCESS;
-    }
-    const bool AllowCallerSpaceFallback = ((uint64_t)BaseAddress >= 0xFFFF800000000000ULL) || (OwnerUc == CallerOwner);
-    if (AllowCallerSpaceFallback &&
-        UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)BaseAddress, Tmp.data(), (size_t)BufferSize)) {
-        if (HostWritten) *HostWritten = BufferSize;
-        return STATUS_SUCCESS;
-    }
-    return (NTSTATUS)0x8000000D; // STATUS_PARTIAL_COPY (never overwrite host KEVLAR.exe memory)
 }
 
 void* ProcessVmManager::ResolveVaToHostPtr(uint64_t Va) {

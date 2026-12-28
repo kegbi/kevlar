@@ -28,6 +28,9 @@ struct NamedEventRecord {
     uint64_t EvUc = 0;
     HANDLE WinHandle = nullptr;
     std::wstring FullPath;
+    bool Permanent = false;
+    bool TemporaryMarked = false;
+    uint32_t OpenCount = 0;
 };
 
 struct ObjectPathPair {
@@ -43,6 +46,8 @@ struct DirEntryPair {
 std::mutex gObjDirMu;
 std::unordered_map<uint64_t, DirHandleRecord> gDirHandles;
 std::set<std::wstring> gCustomDirsLower;
+std::set<std::wstring> gCustomDirPermanent;
+std::set<std::wstring> gCustomDirTemporary;
 std::unordered_map<std::wstring, std::wstring> gCustomDirDisplay;
 std::set<std::wstring> gRegisteredDrivers;
 uint64_t gNextDirHandle = 0xD1E00001ULL;
@@ -261,11 +266,19 @@ void BuildDirectoryEntries(const std::wstring& DirLow, std::vector<DirEntryPair>
         }
     }
     if (DirLow != L"\\basenamedobjects" && DirLow != L"\\kernelobjects") {
-        std::lock_guard<std::mutex> EvGuard(gNamedEventMu);
-        for (const auto& [Key, Rec] : gNamedEvents) {
-            (void)Key;
+        {
+            std::lock_guard<std::mutex> EvGuard(gNamedEventMu);
+            for (const auto& [Key, Rec] : gNamedEvents) {
+                (void)Key;
+                std::wstring Child;
+                if (ExtractDirectChildOfDir(Rec.FullPath, DirLow, Child)) Add(Child, L"Event");
+            }
+        }
+        std::vector<std::wstring> SecNames;
+        SectionHandleManager::CollectNamedSections(SecNames);
+        for (const auto& S : SecNames) {
             std::wstring Child;
-            if (ExtractDirectChildOfDir(Rec.FullPath, DirLow, Child)) Add(Child, L"Event");
+            if (ExtractDirectChildOfDir(S, DirLow, Child)) Add(Child, L"Section");
         }
     }
 }
@@ -283,7 +296,45 @@ bool IsDirectoryHandle(HANDLE Handle) {
 void FreeDirectoryHandle(HANDLE Handle) {
     if (!Handle) return;
     std::lock_guard<std::mutex> Guard(gObjDirMu);
-    gDirHandles.erase((uint64_t)(uintptr_t)Handle);
+    auto It = gDirHandles.find((uint64_t)(uintptr_t)Handle);
+    if (It == gDirHandles.end()) return;
+    std::wstring CanonicalDir = It->second.CanonicalDir;
+    gDirHandles.erase(It);
+    if (!CanonicalDir.empty() && gCustomDirTemporary.count(CanonicalDir) != 0) {
+        bool StillOpen = false;
+        for (const auto& [HKey, Rec] : gDirHandles) {
+            (void)HKey;
+            if (Rec.CanonicalDir == CanonicalDir) {
+                StillOpen = true;
+                break;
+            }
+        }
+        if (!StillOpen) {
+            gCustomDirsLower.erase(CanonicalDir);
+            gCustomDirDisplay.erase(CanonicalDir);
+            gCustomDirPermanent.erase(CanonicalDir);
+            gCustomDirTemporary.erase(CanonicalDir);
+        }
+    }
+}
+
+bool IsPermanentDirectory(HANDLE Handle) {
+    if (!Handle) return false;
+    std::lock_guard<std::mutex> Guard(gObjDirMu);
+    auto It = gDirHandles.find((uint64_t)(uintptr_t)Handle);
+    return It != gDirHandles.end() && gCustomDirPermanent.count(It->second.CanonicalDir) != 0;
+}
+
+bool MakeDirectoryTemporary(HANDLE Handle) {
+    if (!Handle) return false;
+    std::lock_guard<std::mutex> Guard(gObjDirMu);
+    auto It = gDirHandles.find((uint64_t)(uintptr_t)Handle);
+    if (It == gDirHandles.end()) return false;
+    if (!It->second.CanonicalDir.empty()) {
+        gCustomDirPermanent.erase(It->second.CanonicalDir);
+        gCustomDirTemporary.insert(It->second.CanonicalDir);
+    }
+    return true;
 }
 
 std::wstring GetDirectoryPath(HANDLE Handle) {
@@ -434,6 +485,7 @@ PVOID CreateOrOpenIoNamedEvent(PUNICODE_STRING EventName, PHANDLE EventHandle, _
             std::lock_guard<std::mutex> Guard(gNamedEventMu);
             auto It = gNamedEvents.find(Key);
             if (It != gNamedEvents.end() && It->second.EvUc != 0) {
+                It->second.OpenCount++;
                 if (HostOut) *HostOut = It->second.WinHandle ? It->second.WinHandle : (HANDLE)It->second.EvUc;
                 return (PVOID)It->second.EvUc;
             }
@@ -447,7 +499,7 @@ PVOID CreateOrOpenIoNamedEvent(PUNICODE_STRING EventName, PHANDLE EventHandle, _
         HANDLE WinEv = (HANDLE)HandleManager::GetHandle((uintptr_t)EvUc);
         {
             std::lock_guard<std::mutex> Guard(gNamedEventMu);
-            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp };
+            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp, false, false, 1u };
         }
         RegisterNamedObjectPath(EvUc, Disp);
         if (HostOut) *HostOut = WinEv ? WinEv : (HANDLE)EvUc;
@@ -490,6 +542,7 @@ NTSTATUS CreateNamedOrAnonEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, 
             auto It = gNamedEvents.find(Key);
             if (It != gNamedEvents.end() && It->second.EvUc != 0) {
                 if ((Attrs & 0x80u /*OBJ_OPENIF*/) != 0) {
+                    It->second.OpenCount++;
                     *HostOut = It->second.WinHandle ? It->second.WinHandle : (HANDLE)It->second.EvUc;
                     return (NTSTATUS)0x40000000L; // STATUS_OBJECT_NAME_EXISTS
                 }
@@ -507,7 +560,7 @@ NTSTATUS CreateNamedOrAnonEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, 
         HANDLE WinEv = (HANDLE)HandleManager::GetHandle((uintptr_t)EvUc);
         {
             std::lock_guard<std::mutex> Guard(gNamedEventMu);
-            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp };
+            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp, (Attrs & 0x10u /*OBJ_PERMANENT*/) != 0, false, 1u };
         }
         RegisterNamedObjectPath(EvUc, Disp);
         *HostOut = WinEv ? WinEv : (HANDLE)EvUc;
@@ -545,6 +598,7 @@ NTSTATUS OpenNamedEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_A
         std::lock_guard<std::mutex> Guard(gNamedEventMu);
         auto It = gNamedEvents.find(Key);
         if (It != gNamedEvents.end() && It->second.EvUc != 0) {
+            It->second.OpenCount++;
             *HostOut = It->second.WinHandle ? It->second.WinHandle : (HANDLE)It->second.EvUc;
             return STATUS_SUCCESS;
         }
@@ -563,7 +617,7 @@ NTSTATUS OpenNamedEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_A
         HANDLE WinEv = (HANDLE)HandleManager::GetHandle((uintptr_t)EvUc);
         {
             std::lock_guard<std::mutex> Guard(gNamedEventMu);
-            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp };
+            gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp, false, false, 1u };
         }
         RegisterNamedObjectPath(EvUc, Disp);
         *HostOut = WinEv ? WinEv : (HANDLE)EvUc;
@@ -592,7 +646,7 @@ void PrecreateNamedEvent(const std::wstring& NtPath, bool InitialState) {
     HANDLE WinEv = (HANDLE)HandleManager::GetHandle((uintptr_t)EvUc);
     {
         std::lock_guard<std::mutex> Guard(gNamedEventMu);
-        gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp };
+        gNamedEvents[Key] = NamedEventRecord{ EvUc, WinEv, Disp, false, false, 0u };
     }
     RegisterNamedObjectPath(EvUc, Disp);
     Logger::Log("{CYN}\tPrecreated named event: %ls (signaled=%d handle=0x%llx){RESET}\n",
@@ -615,11 +669,66 @@ bool LookupEventNameByHandleOrUc(uint64_t HandleOrUc, std::wstring& OutName) {
     return false;
 }
 
+bool IsPermanentEvent(uint64_t HandleOrUc) {
+    if (!HandleOrUc) return false;
+    const uintptr_t MappedH = HandleManager::GetHandle((uintptr_t)HandleOrUc);
+    std::lock_guard<std::mutex> Guard(gNamedEventMu);
+    for (const auto& [Key, Rec] : gNamedEvents) {
+        (void)Key;
+        if (Rec.EvUc == HandleOrUc ||
+            (Rec.WinHandle && ((uint64_t)(uintptr_t)Rec.WinHandle == HandleOrUc || (uintptr_t)Rec.WinHandle == MappedH))) {
+            return Rec.Permanent;
+        }
+    }
+    return false;
+}
+
+bool MakeEventTemporary(uint64_t HandleOrUc) {
+    if (!HandleOrUc) return false;
+    const uintptr_t MappedH = HandleManager::GetHandle((uintptr_t)HandleOrUc);
+    std::lock_guard<std::mutex> Guard(gNamedEventMu);
+    for (auto It = gNamedEvents.begin(); It != gNamedEvents.end(); ++It) {
+        auto& Rec = It->second;
+        if (Rec.EvUc == HandleOrUc ||
+            (Rec.WinHandle && ((uint64_t)(uintptr_t)Rec.WinHandle == HandleOrUc || (uintptr_t)Rec.WinHandle == MappedH))) {
+            Rec.Permanent = false;
+            Rec.TemporaryMarked = true;
+            if (Rec.OpenCount == 0) {
+                gNamedEvents.erase(It);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void OnEventHandleClosed(HANDLE Handle) {
+    if (!Handle) return;
+    const uint64_t Raw = (uint64_t)(uintptr_t)Handle;
+    const uintptr_t MappedH = HandleManager::GetHandle((uintptr_t)Handle);
+    std::lock_guard<std::mutex> Guard(gNamedEventMu);
+    for (auto It = gNamedEvents.begin(); It != gNamedEvents.end(); ++It) {
+        auto& Rec = It->second;
+        if (Rec.EvUc == Raw ||
+            (Rec.WinHandle && ((uint64_t)(uintptr_t)Rec.WinHandle == Raw || (uintptr_t)Rec.WinHandle == MappedH))) {
+            if (Rec.OpenCount > 0) {
+                Rec.OpenCount--;
+            }
+            if (Rec.TemporaryMarked && Rec.OpenCount == 0) {
+                gNamedEvents.erase(It);
+            }
+            return;
+        }
+    }
+}
+
 void ResetAll() {
     {
         std::lock_guard<std::mutex> Guard(gObjDirMu);
         gDirHandles.clear();
         gCustomDirsLower.clear();
+        gCustomDirPermanent.clear();
+        gCustomDirTemporary.clear();
         gCustomDirDisplay.clear();
         gRegisteredDrivers.clear();
     }
@@ -666,6 +775,9 @@ NTSTATUS h_NtCreateDirectoryObject(PHANDLE DirectoryHandle, ACCESS_MASK DesiredA
     if (!Exists) {
         gCustomDirsLower.insert(Low);
         gCustomDirDisplay[Low] = Disp;
+        if ((Attrs & 0x10u /*OBJ_PERMANENT*/) != 0) {
+            gCustomDirPermanent.insert(Low);
+        }
     }
     uint64_t H = gNextDirHandle++;
     gDirHandles[H] = DirHandleRecord{ Low, 0 };

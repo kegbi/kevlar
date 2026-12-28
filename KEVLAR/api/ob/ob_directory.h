@@ -28,6 +28,11 @@ NTSTATUS CreateNamedOrAnonEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, 
 NTSTATUS OpenNamedEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes);
 void PrecreateNamedEvent(const std::wstring& NtPath, bool InitialState = true);
 bool LookupEventNameByHandleOrUc(uint64_t HandleOrUc, std::wstring& OutName);
+bool IsPermanentEvent(uint64_t HandleOrUc);
+bool MakeEventTemporary(uint64_t HandleOrUc);
+void OnEventHandleClosed(HANDLE Handle);
+bool IsPermanentDirectory(HANDLE Handle);
+bool MakeDirectoryTemporary(HANDLE Handle);
 
 void ExportSnapshotRows(std::ostream& Out, uint32_t& OutCount);
 bool ImportSnapshotRows(std::istream& In, uint32_t ExpectedCount);

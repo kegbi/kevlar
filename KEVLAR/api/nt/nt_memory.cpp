@@ -785,3 +785,103 @@ void* ProcessVmManager::ResolveProcessVaRange(uint64_t OwnerUc, uint64_t Addr, u
     }
     return nullptr;
 }
+
+NTSTATUS h_ZwLockVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize, ULONG MapType) {
+    (void)BaseAddress; (void)RegionSize; (void)MapType;
+    Logger::Log("{BLU}\tZwLockVirtualMemory: handle=%p{RESET}\n", ProcessHandle);
+    return 0;
+}
+
+NTSTATUS h_ZwUnlockVirtualMemory(HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize, ULONG MapType) {
+    (void)BaseAddress; (void)RegionSize; (void)MapType;
+    Logger::Log("{BLU}\tZwUnlockVirtualMemory: handle=%p{RESET}\n", ProcessHandle);
+    return 0;
+}
+
+NTSTATUS h_ZwFlushInstructionCache(HANDLE ProcessHandle, void* BaseAddress, uint64_t Length) {
+    (void)Length;
+    Logger::Log("{BLU}\tZwFlushInstructionCache: handle=%p base=%p{RESET}\n", ProcessHandle, BaseAddress);
+    return 0;
+}
+
+NTSTATUS h_NtAllocateVirtualMemoryEx(
+    HANDLE ProcessHandle, PVOID* BaseAddress, uint64_t* RegionSize,
+    ULONG AllocationType, ULONG PageProtection, PVOID ExtendedParameters, ULONG ExtendedParameterCount)
+{
+    Logger::Log("{BLU}\tNtAllocateVirtualMemoryEx: handle=%p base=%p size=%p type=%08x protect=%08x ext=%p count=%u{RESET}\n",
+        ProcessHandle, BaseAddress, RegionSize, AllocationType, PageProtection, ExtendedParameters, ExtendedParameterCount);
+    return h_ZwAllocateVirtualMemory(ProcessHandle, BaseAddress, 0, RegionSize, AllocationType, PageProtection);
+}
+
+NTSTATUS h_ZwReadVirtualMemory(
+    HANDLE ProcessHandle, void* BaseAddress, void* Buffer,
+    uint64_t BufferSize, uint64_t* NumberOfBytesRead)
+{
+    auto HostRead = UcPtr(NumberOfBytesRead);
+    if (HostRead) *HostRead = 0;
+    Logger::Log("{BLU}\tZwReadVirtualMemory: handle=%p base=%p size=%llu{RESET}\n",
+        ProcessHandle, BaseAddress, BufferSize);
+    if (!Buffer || !BaseAddress)
+        return STATUS_ACCESS_VIOLATION;
+    if (BufferSize == 0)
+        return STATUS_SUCCESS;
+
+    const uint64_t CallerOwner = ProcessVmManager::GetCurrentProcessSpaceUc();
+    uint64_t OwnerUc = ProcessVmManager::ResolveProcessHandleToUc(ProcessHandle);
+    std::vector<uint8_t> Tmp((size_t)BufferSize, 0);
+
+    bool ReadOk = false;
+    if (void* ProcSrc = ProcessVmManager::ResolveProcessVaRange(OwnerUc, (uint64_t)BaseAddress, BufferSize)) {
+        memcpy(Tmp.data(), ProcSrc, (size_t)BufferSize);
+        ReadOk = true;
+    } else if (((uint64_t)BaseAddress >= 0xFFFF800000000000ULL) || (OwnerUc == CallerOwner)) {
+        ReadOk = UnicornMem::ReadGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)BaseAddress, Tmp.data(), (size_t)BufferSize);
+    }
+    if (!ReadOk)
+        return (NTSTATUS)0x8000000D; // STATUS_PARTIAL_COPY (never read host KEVLAR.exe memory)
+
+    if (void* ProcDst = ProcessVmManager::ResolveProcessVaRange(CallerOwner, (uint64_t)Buffer, BufferSize)) {
+        memcpy(ProcDst, Tmp.data(), (size_t)BufferSize);
+    } else if (!UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)Buffer, Tmp.data(), (size_t)BufferSize)) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    if (HostRead) *HostRead = BufferSize;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_ZwWriteVirtualMemory(
+    HANDLE ProcessHandle, void* BaseAddress, void* Buffer,
+    uint64_t BufferSize, uint64_t* NumberOfBytesWritten)
+{
+    auto HostWritten = UcPtr(NumberOfBytesWritten);
+    if (HostWritten) *HostWritten = 0;
+    Logger::Log("{BLU}\tZwWriteVirtualMemory: handle=%p base=%p size=%llu{RESET}\n",
+        ProcessHandle, BaseAddress, BufferSize);
+    if (!Buffer || !BaseAddress)
+        return STATUS_ACCESS_VIOLATION;
+    if (BufferSize == 0)
+        return STATUS_SUCCESS;
+
+    const uint64_t CallerOwner = ProcessVmManager::GetCurrentProcessSpaceUc();
+    uint64_t OwnerUc = ProcessVmManager::ResolveProcessHandleToUc(ProcessHandle);
+    std::vector<uint8_t> Tmp((size_t)BufferSize, 0);
+
+    if (void* ProcSrc = ProcessVmManager::ResolveProcessVaRange(CallerOwner, (uint64_t)Buffer, BufferSize)) {
+        memcpy(Tmp.data(), ProcSrc, (size_t)BufferSize);
+    } else if (!UnicornMem::ReadGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)Buffer, Tmp.data(), (size_t)BufferSize)) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    if (void* ProcDst = ProcessVmManager::ResolveProcessVaRange(OwnerUc, (uint64_t)BaseAddress, BufferSize)) {
+        memcpy(ProcDst, Tmp.data(), (size_t)BufferSize);
+        if (HostWritten) *HostWritten = BufferSize;
+        return STATUS_SUCCESS;
+    }
+    const bool AllowCallerSpaceFallback = ((uint64_t)BaseAddress >= 0xFFFF800000000000ULL) || (OwnerUc == CallerOwner);
+    if (AllowCallerSpaceFallback &&
+        UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)BaseAddress, Tmp.data(), (size_t)BufferSize)) {
+        if (HostWritten) *HostWritten = BufferSize;
+        return STATUS_SUCCESS;
+    }
+    return (NTSTATUS)0x8000000D; // STATUS_PARTIAL_COPY (never overwrite host KEVLAR.exe memory)
+}

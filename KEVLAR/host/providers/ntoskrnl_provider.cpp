@@ -513,6 +513,13 @@ static uint64_t h_ObGetObjectType(uint64_t Object) {
     if (Object == DRIVER_OBJ_BASE_UC) return (uint64_t)::IoDriverObjectType;
     if (Object == ETHREAD_BASE_UC) return (uint64_t)::PsThreadType;
     if (Object == EPROCESS_BASE_UC) return (uint64_t)::PsProcessType;
+    if (SectionHandleManager::ResolveSectionObjectToHandle(Object) != nullptr) return (uint64_t)::MmSectionObjectType;
+    {
+        std::wstring EvName;
+        if (ObjectDirectoryManager::LookupEventNameByHandleOrUc(Object, EvName)) return (uint64_t)::ExEventObjectType;
+    }
+    if (IsSyntheticThreadAddress(Object)) return (uint64_t)::PsThreadType;
+    if (IsSyntheticProcessAddress(Object)) return (uint64_t)::PsProcessType;
     if (const auto* HostBytes = (const uint8_t*)UnicornMem::UcToHost(Object)) {
         int16_t ObjType16 = *(const int16_t*)(HostBytes + 0);
         uint8_t DispType8 = HostBytes[0];

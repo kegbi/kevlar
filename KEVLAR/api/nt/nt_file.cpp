@@ -823,6 +823,7 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
         FreeSyntheticSymbolicLinkHandle(Handle);
         return STATUS_SUCCESS;
     }
+    ObjectDirectoryManager::OnEventHandleClosed(Handle);
     if (ObjectDirectoryManager::IsDirectoryHandle(Handle)) {
         ObjectDirectoryManager::FreeDirectoryHandle(Handle);
         return STATUS_SUCCESS;

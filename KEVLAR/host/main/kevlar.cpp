@@ -330,6 +330,9 @@ int main(int Argc, char* Argv[]) {
             Sec.Size, nullptr, Sec.NtPath.c_str(), false, 0x08000000u /*SEC_COMMIT*/, nullptr, OutH);
         Logger::Log("{CYN}PrecreateNamedSection: %ls (size=0x%llx) -> status=0x%x handle=%p{RESET}\n",
             Sec.NtPath.c_str(), (unsigned long long)Sec.Size, (uint32_t)SecSt, OutH);
+        if (SecSt >= 0 && OutH) {
+            SectionHandleManager::FreeHandle(OutH);
+        }
     }
 
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);

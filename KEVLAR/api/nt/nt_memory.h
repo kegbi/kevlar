@@ -10,7 +10,10 @@ namespace SectionHandleManager {
         bool ReadOnly,
         ULONG AllocationAttributes,
         const wchar_t* FileNtPath,
-        HANDLE& OutHandle);
+        HANDLE& OutHandle,
+        bool Permanent = false);
+    bool IsSectionPermanent(HANDLE HandleOrObj);
+    bool MakeSectionTemporary(HANDLE HandleOrObj);
     HANDLE DuplicateHandle(HANDLE SourceHandle);
     NTSTATUS OpenNamedSection(const wchar_t* Name, ACCESS_MASK DesiredAccess, HANDLE& OutHandle);
     bool IsSectionHandle(HANDLE Handle);

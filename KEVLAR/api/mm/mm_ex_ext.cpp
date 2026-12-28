@@ -4,7 +4,14 @@
 #include "api/ex/ex_sync.h"
 #include "api/mm/mm_mdl.h"
 #include "api/mm/mm_pool.h"
+#include "api/io/io_device.h"
 #include "api/nt/nt_file.h"
+#include "api/nt/nt_memory.h"
+#include "api/ob/ob_directory.h"
+#include "api/ob/ob_object.h"
+#include "api/ps/ps_process.h"
+#include "api/ps/se_security_ops.h"
+#include "core/registry/virtual_fs.h"
 #include "core/loader/os_layout.h"
 #include <cstdint>
 #include <cstring>
@@ -222,7 +229,14 @@ NTSTATUS h_ZwQueryVolumeInformationFile(
 }
 
 NTSTATUS h_ZwMakeTemporaryObject(HANDLE Handle) {
-    (void)Handle;
+    if (!Handle)
+        return (NTSTATUS)0xC0000008L; // STATUS_INVALID_HANDLE
+    ObClearPermanentFlagForHandle(Handle);
+    const bool SecOk = SectionHandleManager::MakeSectionTemporary(Handle);
+    const bool EvOk = ObjectDirectoryManager::MakeEventTemporary((uint64_t)(uintptr_t)Handle);
+    const bool DirOk = ObjectDirectoryManager::MakeDirectoryTemporary(Handle);
+    Logger::Log("{CYN}\tZwMakeTemporaryObject: handle=%p (sec=%d ev=%d dir=%d) -> STATUS_SUCCESS{RESET}\n",
+        Handle, SecOk ? 1 : 0, EvOk ? 1 : 0, DirOk ? 1 : 0);
     return STATUS_SUCCESS;
 }
 
@@ -321,7 +335,6 @@ NTSTATUS h_ZwQueryObject(
     PVOID ObjectInformation,
     ULONG ObjectInformationLength,
     PULONG ReturnLength) {
-    (void)Handle;
     auto* HostRetLen = ReturnLength ? UcPtr(ReturnLength) : nullptr;
     auto* HostInfo = ObjectInformation ? UcPtr((uint8_t*)ObjectInformation) : nullptr;
 
@@ -331,40 +344,67 @@ NTSTATUS h_ZwQueryObject(
         if (!HostInfo || ObjectInformationLength < kReq)
             return (NTSTATUS)0xC0000004L; // STATUS_INFO_LENGTH_MISMATCH
         memset(HostInfo, 0, kReq);
+        ULONG Attrs = 0;
+        if (Handle) {
+            if (SectionHandleManager::IsSectionPermanent(Handle) ||
+                ObjectDirectoryManager::IsPermanentEvent((uint64_t)(uintptr_t)Handle) ||
+                ObjectDirectoryManager::IsPermanentDirectory(Handle) ||
+                ObIsWrappedObjectPermanent(Handle)) {
+                Attrs |= 0x10u; // OBJ_PERMANENT
+            }
+        }
+        *(uint32_t*)(HostInfo + 0x00) = Attrs;       // Attributes
         *(uint32_t*)(HostInfo + 0x04) = 0x001F0003u; // GrantedAccess
         *(uint32_t*)(HostInfo + 0x08) = 1u;          // HandleCount
         *(uint32_t*)(HostInfo + 0x0C) = 2u;          // PointerCount
         return STATUS_SUCCESS;
     }
     if (ObjectInformationClass == 1u) { // ObjectNameInformation
-        const wchar_t kName[] = L"\\Device\\Null";
-        constexpr USHORT kNameBytes = (USHORT)(sizeof(kName) - sizeof(wchar_t));
-        constexpr ULONG kReq = (ULONG)(sizeof(UNICODE_STRING) + kNameBytes + sizeof(wchar_t));
+        if (Handle) {
+            return h_ObQueryNameString((PVOID)Handle, ObjectInformation, ObjectInformationLength, ReturnLength);
+        }
+        constexpr ULONG kReq = (ULONG)sizeof(UNICODE_STRING);
         if (HostRetLen) *HostRetLen = kReq;
         if (!HostInfo || ObjectInformationLength < kReq)
             return (NTSTATUS)0xC0000004L;
         memset(HostInfo, 0, kReq);
-        auto* Us = (UNICODE_STRING*)HostInfo;
-        Us->Length = kNameBytes;
-        Us->MaximumLength = kNameBytes + sizeof(wchar_t);
-        Us->Buffer = (PWSTR)((uint64_t)(uintptr_t)ObjectInformation + sizeof(UNICODE_STRING));
-        memcpy(HostInfo + sizeof(UNICODE_STRING), kName, kNameBytes + sizeof(wchar_t));
         return STATUS_SUCCESS;
     }
     if (ObjectInformationClass == 2u) { // ObjectTypeInformation
-        const wchar_t kTypeName[] = L"Object";
-        constexpr USHORT kTypeBytes = (USHORT)(sizeof(kTypeName) - sizeof(wchar_t));
+        const wchar_t* TypeName = L"Object";
+        if (Handle) {
+            std::wstring EvTmp;
+            uint64_t ThrUc = 0, Tid = 0, TokUc = 0;
+            if (SectionHandleManager::IsSectionHandle(Handle)) {
+                TypeName = L"Section";
+            } else if (ObjectDirectoryManager::IsDirectoryHandle(Handle)) {
+                TypeName = L"Directory";
+            } else if (ObjectDirectoryManager::LookupEventNameByHandleOrUc((uint64_t)(uintptr_t)Handle, EvTmp)) {
+                TypeName = L"Event";
+            } else if (VRegHandleManager::IsVRegHandle(Handle) || !VRegHandleManager::GetTrackedHostPath(Handle).empty()) {
+                TypeName = L"Key";
+            } else if (DeviceTracker::IsGuestDeviceHandle(Handle)) {
+                TypeName = L"File";
+            } else if (Handle == (HANDLE)-1 || LookupSyntheticProcessByHandle(Handle) != 0) {
+                TypeName = L"Process";
+            } else if (Handle == (HANDLE)-2 || LookupSyntheticThreadByHandle(Handle, ThrUc, Tid)) {
+                TypeName = L"Thread";
+            } else if (SeSecurityOps::LookupSyntheticTokenHandle(Handle, TokUc)) {
+                TypeName = L"Token";
+            }
+        }
+        const USHORT TypeBytes = (USHORT)(wcslen(TypeName) * sizeof(wchar_t));
         constexpr ULONG kHdr = 0x68u;
-        constexpr ULONG kReq = kHdr + kTypeBytes + sizeof(wchar_t);
+        const ULONG kReq = kHdr + TypeBytes + sizeof(wchar_t);
         if (HostRetLen) *HostRetLen = kReq;
         if (!HostInfo || ObjectInformationLength < kReq)
             return (NTSTATUS)0xC0000004L;
         memset(HostInfo, 0, kReq);
         auto* Us = (UNICODE_STRING*)HostInfo;
-        Us->Length = kTypeBytes;
-        Us->MaximumLength = kTypeBytes + sizeof(wchar_t);
+        Us->Length = TypeBytes;
+        Us->MaximumLength = (USHORT)(TypeBytes + sizeof(wchar_t));
         Us->Buffer = (PWSTR)((uint64_t)(uintptr_t)ObjectInformation + kHdr);
-        memcpy(HostInfo + kHdr, kTypeName, kTypeBytes + sizeof(wchar_t));
+        memcpy(HostInfo + kHdr, TypeName, TypeBytes + sizeof(wchar_t));
         return STATUS_SUCCESS;
     }
 
