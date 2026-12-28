@@ -275,4 +275,12 @@ void InitMsrStore();
 void InstallWatchpoints(uc_engine* Uc);
 void CloseModReadLog();
 
+extern std::atomic<uint64_t> KstructWatchEpoch;
+void RegisterKstructWatch(uc_engine* Uc, uint64_t BaseUc, uint64_t Size, const std::string& Name, bool InstallHookRegion = true);
+void RegisterKstructWatchHookRegion(uc_engine* Uc, uint64_t BaseUc, uint64_t Size);
+void UnregisterKstructWatch(uint64_t BaseUc);
+void SyncKstructWatchesOnEngine(uc_engine* Uc);
+void ClearEngineKstructWatches(uc_engine* Uc);
+void ResetKstructWatches();
+
 }

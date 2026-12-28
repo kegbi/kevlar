@@ -290,11 +290,11 @@ void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size,
     if (!StructName) return;
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
-    char KeyBuf[96] = {};
-    sprintf_s(KeyBuf, "%s:0x%llx:%u:%d", StructName, (unsigned long long)Offset, Size, IsWrite ? 1 : 0);
+    char KeyBuf[256] = {};
+    snprintf(KeyBuf, sizeof(KeyBuf), "%s:0x%llx:%u:%d", StructName, (unsigned long long)Offset, Size, IsWrite ? 1 : 0);
     auto It = S.KstructAccesses.find(KeyBuf);
     if (It == S.KstructAccesses.end()) {
-        if (S.KstructAccesses.size() >= 512) return;
+        if (S.KstructAccesses.size() >= 4096) return;
         KstructAccessRecord Rec;
         Rec.StructName = StructName;
         Rec.Offset = Offset;

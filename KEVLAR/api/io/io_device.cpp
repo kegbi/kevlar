@@ -340,6 +340,11 @@ NTSTATUS h_IoCreateDevice(_DRIVER_OBJECT* DriverObject, ULONG DeviceExtensionSiz
         ObjectDirectoryManager::RegisterNamedObjectPath(DevUcAddr, DevNameStr);
     }
     KevlarTelemetry::RecordDevice(DevUcAddr, DevNameStr, DeviceType);
+    UnicornEmu::RegisterKstructWatch(
+        UnicornThread::GetCurrentEngine(),
+        DevUcAddr,
+        sizeof(_DEVICE_OBJECT) + AlignedExtSize,
+        "Device." + (DevNameStr.empty() ? std::string("Unnamed") : KevlarTelemetry::WideToUtf8(DevNameStr)));
 
     return 0;
 }
@@ -650,6 +655,7 @@ void h_IoDeleteDevice(_DEVICE_OBJECT* obj) {
             }
         }
     }
+    UnicornEmu::UnregisterKstructWatch(TargetUc);
     if (UnicornMem::IsTracked(TargetUc)) {
         auto* Uc = UnicornThread::GetCurrentEngine();
         if (!Uc) Uc = UnicornEmu::PrimaryEngine;

@@ -356,6 +356,7 @@ static ThreadContext* CreateThreadInternal(
 
     UnicornMem::TrackExisting(Ctx->StackBase, StackHost, THREAD_STACK_SIZE_UC, "ThreadStack");
     UnicornMem::TrackExisting(ThreadKpcrAddr, PerThreadKpcr, 0x10000, "ThreadKPCR");
+    UnicornEmu::RegisterKstructWatch(CallerEngine, EthreadUc, sizeof(_ETHREAD), "ETHREAD." + std::to_string(AssignedTid));
     {
         std::unique_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
         UnicornEmu::MappedRegions.push_back({ Ctx->StackBase, THREAD_STACK_SIZE_UC, StackHost, "ThreadStack", UC_PROT_ALL });
@@ -386,6 +387,7 @@ static ThreadContext* CreateThreadInternal(
         }
         UnicornMem::QuarantineHostBuffer(CallerEngine, StackHost, THREAD_STACK_SIZE_UC);
         UnicornMem::QuarantineHostBuffer(CallerEngine, PerThreadKpcr, 0x10000);
+        UnicornEmu::UnregisterKstructWatch(EthreadUc);
         if (UnicornMem::IsTracked(EthreadUc)) {
             UnicornMem::FreePool(CallerEngine, EthreadUc);
         }
@@ -576,6 +578,9 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     if (Ctx->KpcrHostPtr) {
         UnicornMem::QuarantineHostBuffer(nullptr, Ctx->KpcrHostPtr, 0x10000);
         Ctx->KpcrHostPtr = nullptr;
+    }
+    if (Ctx->EthreadUcAddr) {
+        UnicornEmu::UnregisterKstructWatch(Ctx->EthreadUcAddr);
     }
     if (Ctx->EthreadUcAddr && UnicornMem::IsTracked(Ctx->EthreadUcAddr)) {
         UnicornMem::FreePool(nullptr, Ctx->EthreadUcAddr);

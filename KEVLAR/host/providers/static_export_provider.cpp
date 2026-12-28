@@ -21,6 +21,9 @@ namespace ntoskrnl_export {
             if (auto* Host = (_OBJECT_TYPE*)UnicornMem::UcToHost(UcAddr)) {
                 Host->TotalNumberOfObjects = 1;
             }
+            if (UcAddr && VarName) {
+                UnicornEmu::RegisterKstructWatch(UnicornEmu::PrimaryEngine, UcAddr, sizeof(_OBJECT_TYPE), VarName);
+            }
             return UcAddr;
         };
 

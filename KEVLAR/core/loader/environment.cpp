@@ -272,20 +272,27 @@ void Environment::InitializeSystemModules() {
         uint64_t ArenaUc = UnicornMem::AllocateVariable(
             UnicornEmu::PrimaryEngine, ArenaSize, "KldrEntryArena");
         uint8_t* ArenaHost = ArenaUc ? (uint8_t*)UnicornMem::UcToHost(ArenaUc) : nullptr;
+        if (ArenaUc && ArenaHost) {
+            UnicornEmu::RegisterKstructWatchHookRegion(UnicornEmu::PrimaryEngine, ArenaUc, ArenaSize);
+        }
 
         for (size_t Idx = 0; Idx < Entries.size(); ++Idx) {
             auto& Info = Entries[Idx];
             auto& KldrEntry = Info.Entry;
-            uint64_t UcAddr = ArenaHost ? (ArenaUc + (uint64_t)Idx * EntryStride) : 0ULL;
-            auto TrackedEntry = ArenaHost
+            const bool UsedArena = (ArenaHost != nullptr);
+            uint64_t UcAddr = UsedArena ? (ArenaUc + (uint64_t)Idx * EntryStride) : 0ULL;
+            auto TrackedEntry = UsedArena
                 ? (PKLDR_DATA_TABLE_ENTRY)(ArenaHost + (uint64_t)Idx * EntryStride)
                 : nullptr;
+            std::string VarName = std::string("LdrEntry.") + UtilStringFromWidestring(Info.BaseDllNameStr);
             if (!TrackedEntry) {
-                std::string VarName = std::string("KldrEntry.") + UtilStringFromWidestring(Info.BaseDllNameStr);
-                UcAddr = UnicornMem::AllocateVariable(UnicornEmu::PrimaryEngine, EntrySize, VarName.c_str());
+                std::string AllocName = std::string("KldrEntry.") + UtilStringFromWidestring(Info.BaseDllNameStr);
+                UcAddr = UnicornMem::AllocateVariable(UnicornEmu::PrimaryEngine, EntrySize, AllocName.c_str());
                 TrackedEntry = (PKLDR_DATA_TABLE_ENTRY)UnicornMem::UcToHost(UcAddr);
                 if (!TrackedEntry) continue;
             }
+            UnicornEmu::RegisterKstructWatch(
+                UnicornEmu::PrimaryEngine, UcAddr, sizeof(KLDR_DATA_TABLE_ENTRY), VarName, !UsedArena);
 
             memcpy(TrackedEntry, &KldrEntry, sizeof(KldrEntry));
 

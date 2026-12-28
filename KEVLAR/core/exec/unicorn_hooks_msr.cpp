@@ -100,6 +100,8 @@ uint32_t ReadEngineCpuNumber(uc_engine* Uc) {
 bool IsPerEngineMsr(uint32_t MsrId) {
     return MsrId == 0x1Bu ||
            MsrId == 0x48u ||
+           MsrId == 0x1C8u ||
+           MsrId == 0x1C9u ||
            MsrId == 0x1D9u ||
            MsrId == 0xC0000100u ||
            MsrId == 0xC0000101u ||
@@ -129,10 +131,11 @@ bool IsValidEmulatedMsr(uint32_t MsrId, bool IsWrite, uint64_t WriteVal = 0) {
         return HvPresent && MsrId <= 0x40000105u;
     }
 
-    // Intel-only VMX & Intel PT MSRs
+    // Intel-only VMX, LBR select/TOS, & Intel PT MSRs
     if ((MsrId >= 0x480u && MsrId <= 0x493u) ||
         (MsrId >= 0x560u && MsrId <= 0x58Fu) ||
-        MsrId == 0xCEu || MsrId == 0x10Au || MsrId == 0x122u) {
+        MsrId == 0xCEu || MsrId == 0x10Au || MsrId == 0x122u ||
+        MsrId == 0x1C8u || MsrId == 0x1C9u) {
         return EffIsIntel;
     }
 
@@ -196,6 +199,8 @@ void UnicornEmu::InitMsrStore() {
         { 0x174,       0x10 },
         { 0x175,       0 },
         { 0x176,       0 },
+        { 0x1C8,       0 },
+        { 0x1C9,       0 },
         { 0x1D9,       0 },
         { 0x122,       0 },
         { 0x1DB,       0 },

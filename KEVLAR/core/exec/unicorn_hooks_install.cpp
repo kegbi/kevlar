@@ -695,10 +695,19 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             static thread_local uc_engine* sLastProtUc = nullptr;
             static thread_local uint64_t sSeenProtEpoch = 0;
             static thread_local uint64_t sSeenCr3OvEpoch = 0;
+            static thread_local uint64_t sSeenKstructEpoch = 0;
             if (sLastProtUc != Uc) {
                 sLastProtUc = Uc;
                 sSeenProtEpoch = 0;
                 sSeenCr3OvEpoch = 0;
+                sSeenKstructEpoch = 0;
+            }
+            if (!KevlarGlobal::ProfileKstructPath.empty()) {
+                const uint64_t CurKsEpoch = UnicornEmu::KstructWatchEpoch.load(std::memory_order_acquire);
+                if (sSeenKstructEpoch != CurKsEpoch) {
+                    sSeenKstructEpoch = CurKsEpoch;
+                    UnicornEmu::SyncKstructWatchesOnEngine(Uc);
+                }
             }
             if (sSeenProtEpoch != UnicornMem::GetProtectionEpoch()) {
                 if (UnicornMem::SyncEngineProtections(Uc, sSeenProtEpoch, Addr)) {

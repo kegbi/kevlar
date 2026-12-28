@@ -7,8 +7,11 @@
 #include <Logger/Logger.h>
 #include "core/memory/unicorn_memory.h"
 #include "core/diagnostics/diag_center.h"
+#include "core/process/unicorn_threading.h"
 #include "host/providers/provider.h"
 #include <PEMapper/pefile.h>
+#include <algorithm>
+#include <shared_mutex>
 
 void UnicornEmu::Hooks::OnNtoskrnlRead(uc_engine* Uc, uc_mem_type Type, uint64_t Addr, int Size, int64_t Value, void* UserData) {
     NtoskrnlReadCount.fetch_add(1, std::memory_order_relaxed);
@@ -333,6 +336,166 @@ void UnicornEmu::Hooks::OnSysModRead(uc_engine* Uc, uc_mem_type Type, uint64_t A
     }
 }
 
+namespace {
+struct KstructNamedRange {
+    uint64_t Base = 0;
+    uint64_t Size = 0;
+    std::string Name;
+};
+
+std::shared_mutex gKstructWatchLock;
+std::vector<KstructNamedRange> gDynamicKstructRanges;
+std::vector<std::pair<uint64_t, uint64_t>> gDynamicKstructHookRegions;
+std::mutex gKstructEngineLock;
+std::unordered_map<uc_engine*, size_t> gEngineKstructHookCount;
+
+bool IsKstructSyncSafeOnCurrentThread(uc_engine* Uc) {
+    if (!Uc) return false;
+    return (Uc == UnicornThread::GetCurrentEngine()) ||
+           (Uc == UnicornEmu::PrimaryEngine && UnicornEmu::IsPrimaryEngineSafeOnCurrentThread());
+}
+
+void OnDynamicKstructProfile(uc_engine* Uc, uc_mem_type Type, uint64_t Addr, int Size, int64_t Value, void* UserData) {
+    (void)UserData;
+    if (KevlarGlobal::ProfileKstructPath.empty()) return;
+
+    std::string MatchedName;
+    uint64_t Offset = 0;
+    {
+        std::shared_lock<std::shared_mutex> Guard(gKstructWatchLock);
+        auto It = std::upper_bound(
+            gDynamicKstructRanges.begin(),
+            gDynamicKstructRanges.end(),
+            Addr,
+            [](uint64_t Target, const KstructNamedRange& R) { return Target < R.Base; });
+        if (It == gDynamicKstructRanges.begin()) return;
+        --It;
+        if (Addr < It->Base || Addr >= It->Base + It->Size) return;
+        MatchedName = It->Name;
+        Offset = Addr - It->Base;
+    }
+
+    const bool IsWrite = (Type == UC_MEM_WRITE);
+    uint64_t Val = 0;
+    if (IsWrite) {
+        Val = (uint64_t)Value;
+    } else if (Size > 0 && Size <= 8) {
+        void* HostPtr = UnicornMem::UcToHost(Addr);
+        if (HostPtr) memcpy(&Val, HostPtr, (size_t)Size);
+    }
+    uint64_t Rip = 0;
+    uc_reg_read(Uc, UC_X86_REG_RIP, &Rip);
+    const uint64_t CallerRva = (Rip >= DRIVER_BASE_UC && Rip < DRIVER_BASE_UC + 0x10000000ULL) ? (Rip - DRIVER_BASE_UC) : Rip;
+    KevlarTelemetry::RecordKstructAccess(MatchedName.c_str(), Offset, (uint32_t)Size, IsWrite, Val, CallerRva);
+}
+} // namespace
+
+std::atomic<uint64_t> UnicornEmu::KstructWatchEpoch{ 0 };
+
+void UnicornEmu::SyncKstructWatchesOnEngine(uc_engine* Uc) {
+    if (!Uc || KevlarGlobal::ProfileKstructPath.empty()) return;
+
+    std::vector<std::pair<uint64_t, uint64_t>> Pending;
+    size_t TotalCount = 0;
+    {
+        std::lock_guard<std::mutex> EngGuard(gKstructEngineLock);
+        std::shared_lock<std::shared_mutex> WatchGuard(gKstructWatchLock);
+        TotalCount = gDynamicKstructHookRegions.size();
+        size_t StartIdx = 0;
+        auto It = gEngineKstructHookCount.find(Uc);
+        if (It != gEngineKstructHookCount.end()) StartIdx = It->second;
+        if (StartIdx >= TotalCount) return;
+        Pending.assign(gDynamicKstructHookRegions.begin() + (ptrdiff_t)StartIdx, gDynamicKstructHookRegions.end());
+        gEngineKstructHookCount[Uc] = TotalCount;
+    }
+
+    using KstructFn = void(*)(uc_engine*, uc_mem_type, uint64_t, int, int64_t, void*);
+    static KstructFn DynKstructPtr = OnDynamicKstructProfile;
+    for (const auto& Reg : Pending) {
+        if (Reg.first == 0 || Reg.second == 0) continue;
+        uc_hook Hh = 0;
+        uc_hook_add(Uc, &Hh, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void*)DynKstructPtr, nullptr,
+            Reg.first, Reg.first + Reg.second - 1);
+    }
+}
+
+void UnicornEmu::RegisterKstructWatchHookRegion(uc_engine* Uc, uint64_t BaseUc, uint64_t Size) {
+    if (KevlarGlobal::ProfileKstructPath.empty() || !BaseUc || Size == 0) return;
+    {
+        std::unique_lock<std::shared_mutex> Guard(gKstructWatchLock);
+        gDynamicKstructHookRegions.emplace_back(BaseUc, Size);
+    }
+    KstructWatchEpoch.fetch_add(1, std::memory_order_release);
+    if (IsKstructSyncSafeOnCurrentThread(Uc)) {
+        SyncKstructWatchesOnEngine(Uc);
+    }
+}
+
+void UnicornEmu::RegisterKstructWatch(uc_engine* Uc, uint64_t BaseUc, uint64_t Size, const std::string& Name, bool InstallHookRegion) {
+    if (KevlarGlobal::ProfileKstructPath.empty() || !BaseUc || Size == 0 || Name.empty()) return;
+    {
+        std::unique_lock<std::shared_mutex> Guard(gKstructWatchLock);
+        auto It = std::lower_bound(
+            gDynamicKstructRanges.begin(),
+            gDynamicKstructRanges.end(),
+            BaseUc,
+            [](const KstructNamedRange& R, uint64_t Target) { return R.Base < Target; });
+        if (It != gDynamicKstructRanges.end() && It->Base == BaseUc) {
+            It->Size = Size;
+            It->Name = Name;
+        } else {
+            gDynamicKstructRanges.insert(It, KstructNamedRange{ BaseUc, Size, Name });
+        }
+        if (InstallHookRegion) {
+            gDynamicKstructHookRegions.emplace_back(BaseUc, Size);
+        }
+    }
+    KstructWatchEpoch.fetch_add(1, std::memory_order_release);
+    if (InstallHookRegion && IsKstructSyncSafeOnCurrentThread(Uc)) {
+        SyncKstructWatchesOnEngine(Uc);
+    }
+}
+
+void UnicornEmu::UnregisterKstructWatch(uint64_t BaseUc) {
+    if (KevlarGlobal::ProfileKstructPath.empty() || !BaseUc) return;
+    bool Removed = false;
+    {
+        std::unique_lock<std::shared_mutex> Guard(gKstructWatchLock);
+        auto It = std::lower_bound(
+            gDynamicKstructRanges.begin(),
+            gDynamicKstructRanges.end(),
+            BaseUc,
+            [](const KstructNamedRange& R, uint64_t Target) { return R.Base < Target; });
+        if (It != gDynamicKstructRanges.end() && It->Base == BaseUc) {
+            gDynamicKstructRanges.erase(It);
+            Removed = true;
+        }
+    }
+    if (Removed) {
+        KstructWatchEpoch.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void UnicornEmu::ClearEngineKstructWatches(uc_engine* Uc) {
+    std::lock_guard<std::mutex> EngGuard(gKstructEngineLock);
+    if (!Uc) {
+        gEngineKstructHookCount.clear();
+    } else {
+        gEngineKstructHookCount.erase(Uc);
+    }
+}
+
+void UnicornEmu::ResetKstructWatches() {
+    {
+        std::lock_guard<std::mutex> EngGuard(gKstructEngineLock);
+        std::unique_lock<std::shared_mutex> WatchGuard(gKstructWatchLock);
+        gDynamicKstructRanges.clear();
+        gDynamicKstructHookRegions.clear();
+        gEngineKstructHookCount.clear();
+    }
+    KstructWatchEpoch.fetch_add(1, std::memory_order_release);
+}
+
 void UnicornEmu::InstallDiagTraceAndWatchHooks(uc_engine* Uc) {
     if (!KevlarGlobal::ProfileKstructPath.empty()) {
         static auto OnKstructProfile = [](uc_engine* Uc, uc_mem_type Type, uint64_t Addr, int Size, int64_t Value, void* UserData) {
@@ -377,5 +540,6 @@ void UnicornEmu::InstallDiagTraceAndWatchHooks(uc_engine* Uc) {
         uc_hook_add(Uc, &HhKs1, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void*)KstructPtr, nullptr, KPCR_BASE_UC, REGISTRY_PATH_BASE_UC - 1);
         uc_hook_add(Uc, &HhKs2, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void*)KstructPtr, nullptr, GDT_BASE_UC, IDT_BASE_UC + 0x1000ULL - 1);
         uc_hook_add(Uc, &HhKs3, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, (void*)KstructPtr, nullptr, KUSD_BASE_UC, KUSD_BASE_UC + 0x1000ULL - 1);
+        SyncKstructWatchesOnEngine(Uc);
     }
 }

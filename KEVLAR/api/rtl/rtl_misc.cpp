@@ -12,15 +12,20 @@ static uc_engine* GetActiveEngineForMisc() {
     return Uc ? Uc : UnicornEmu::PrimaryEngine;
 }
 
+static uint32_t KernelRtlRandomStep(uint32_t Seed) {
+    // NT kernel RtlRandomEx LCG: (0x7FFFFFED * Seed + 0x7FFFFFC3) % 0x7FFFFFFF.
+    // Preserves kernel-mode invariants: return value in [0, 0x7FFFFFFE] (bit 31 clear)
+    // and *Seed == return value.
+    return (uint32_t)((0x7FFFFFEDULL * (uint64_t)Seed + 0x7FFFFFC3ULL) % 0x7FFFFFFFULL);
+}
+
 uint64_t h_RtlRandom(unsigned long* seed) {
     if (!seed) return 0;
     ULONG LocalSeed = 0;
     if (!UnicornMem::ReadGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &LocalSeed, sizeof(LocalSeed)))
         return 0;
-    typedef ULONG(NTAPI* FnRtlRandom)(PULONG);
-    static auto Fn = (FnRtlRandom)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRandom");
-    ULONG Result = Fn ? Fn(&LocalSeed) : 0;
-    UnicornMem::WriteGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &LocalSeed, sizeof(LocalSeed));
+    const ULONG Result = KernelRtlRandomStep(LocalSeed);
+    UnicornMem::WriteGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &Result, sizeof(Result));
     return (uint32_t)Result;
 }
 
@@ -29,9 +34,9 @@ uint64_t h_RtlRandomEx(unsigned long* seed) {
     ULONG LocalSeed = 0;
     if (!UnicornMem::ReadGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &LocalSeed, sizeof(LocalSeed)))
         return 0;
-    auto ret = __NtRoutine("RtlRandomEx", &LocalSeed);
-    UnicornMem::WriteGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &LocalSeed, sizeof(LocalSeed));
-    return (uint32_t)ret;
+    const ULONG Result = KernelRtlRandomStep(LocalSeed);
+    UnicornMem::WriteGuestBytes(GetActiveEngineForMisc(), (uint64_t)seed, &Result, sizeof(Result));
+    return (uint32_t)Result;
 }
 
 NTSTATUS h_RtlGetVersion(RTL_OSVERSIONINFOW* lpVersionInformation) {

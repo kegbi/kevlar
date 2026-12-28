@@ -289,6 +289,7 @@ void UnicornEmu::Shutdown() {
     }
     EdgeCoverage::Reset();
     ExecTrace::Reset();
+    ResetKstructWatches();
 
     {
         std::unique_lock<std::shared_mutex> Guard(EngineLock);
@@ -362,6 +363,7 @@ void UnicornEmu::SetEngineIrql(uc_engine* Uc, uint8_t Irql) {
 
 void UnicornEmu::ClearEngineIrql(uc_engine* Uc) {
     ClearCr8HookSitesForEngine(Uc);
+    ClearEngineKstructWatches(Uc);
     std::lock_guard<std::mutex> G(gEngineIrqlLock);
     if (!Uc) gEngineIrqlMap.clear();
     else gEngineIrqlMap.erase(Uc);
@@ -897,6 +899,8 @@ void UnicornEmu::SetupMsrs(uc_engine* Uc) {
 
     MsrEntry MsrTable[] = {
         { 0x3A,        0x1 },
+        { 0x1C8,       0 },
+        { 0x1C9,       0 },
         { 0x1D9,       0 },
         { 0x122,       0 },
         { 0x1DB,       0 },
