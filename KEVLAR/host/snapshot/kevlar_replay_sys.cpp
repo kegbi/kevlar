@@ -3,6 +3,7 @@
 #include "api/ke/ke_misc.h"
 #include "api/ke/ke_timer.h"
 #include "api/ob/cm_callback.h"
+#include "api/ps/ci_policy.h"
 #include "core/exec/timing_spoof.h"
 #include "core/memory/unicorn_memory.h"
 #include <Logger/Logger.h>
@@ -36,7 +37,7 @@ std::wstring ToWideAsciiSys(const std::string& S) {
 
 bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq) {
     if (Op != "fire_cm_callback" && Op != "fire_nmi" && Op != "fire_bound_callback" &&
-        Op != "tick_timers" && Op != "flush_dpcs") {
+        Op != "tick_timers" && Op != "flush_dpcs" && Op != "set_ci_policy") {
         return false;
     }
 
@@ -160,6 +161,15 @@ bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::
         h_KeFlushQueuedDpcs();
         Rec.Status = 0u;
         Logger::Log("{GRN}[REPLAY] flush_dpcs -> OK{RESET}\n");
+    } else if (Op == "set_ci_policy") {
+        bool DummyFound = false;
+        const bool Reset = OpObj.GetBoolOrInt("reset", false, DummyFound);
+        const bool Ok = CiPolicy::ApplyConfigObject(OpObj, Reset);
+        Rec.Status = Ok ? 0u : (uint32_t)STATUS_INVALID_PARAMETER;
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = Rec.Status;
+        Logger::Log("{GRN}[REPLAY] set_ci_policy: reset=%d -> status=0x%08x{RESET}\n",
+            Reset ? 1 : 0, (unsigned)Rec.Status);
     }
 
     QueryPerformanceCounter(&T1);

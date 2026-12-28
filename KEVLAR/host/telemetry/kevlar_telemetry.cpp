@@ -1,5 +1,6 @@
 #include "host/config/kevlar_telemetry.h"
 #include "host/config/mini_json.h"
+#include "api/ps/ci_policy.h"
 #include "core/coverage/edge_coverage.h"
 #include "core/diagnostics/exec_trace.h"
 
@@ -423,6 +424,13 @@ bool LoadProfileJson(const std::string& Path) {
     Prof.BaseBoardProduct = PickFw("baseboard_product", Type2Obj, "product");
     Prof.BaseBoardSerial = PickFw("baseboard_serial", Type2Obj, "serial");
     if (Prof.BaseBoardSerial.empty() && Type2Obj) Prof.BaseBoardSerial = Type2Obj->GetString("serial_number");
+
+    if (const MiniJson::Value* CiObj = FindObj(Root, "ci")) {
+        if (!CiPolicy::ApplyConfigObject(*CiObj, /*ResetExisting=*/false)) {
+            fprintf(stderr, "Profile JSON invalid \"ci\" section (%s)\n", Path.c_str());
+            return false;
+        }
+    }
 
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);

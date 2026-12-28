@@ -35,6 +35,7 @@
 #include "api/io/io_device.h"
 #include "api/io/flt_filter.h"
 #include "api/ke/ke_timer.h"
+#include "api/ps/ci_policy.h"
 #include "api/tbs/tbs_tpm.h"
 
 __forceinline void InitExeDir() {
@@ -106,6 +107,13 @@ int main(int Argc, char* Argv[]) {
     if (!KevlarGlobal::TimingModelJsonPath.empty()) {
         if (!KevlarTelemetry::LoadTimingModelJson(KevlarGlobal::TimingModelJsonPath)) {
             fprintf(stderr, "Failed to load timing model JSON: %s\n", KevlarGlobal::TimingModelJsonPath.c_str());
+            fflush(nullptr);
+            return 1;
+        }
+    }
+    if (!KevlarGlobal::CiConfigJsonPath.empty()) {
+        if (!CiPolicy::LoadConfigJson(KevlarGlobal::CiConfigJsonPath)) {
+            fprintf(stderr, "Failed to load CI policy config JSON: %s\n", KevlarGlobal::CiConfigJsonPath.c_str());
             fflush(nullptr);
             return 1;
         }

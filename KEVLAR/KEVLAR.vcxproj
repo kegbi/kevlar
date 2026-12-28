@@ -228,6 +228,7 @@
     <ClCompile Include="api\ps\se_sddl.cpp" />
     <ClCompile Include="api\ps\se_security_ops.cpp" />
     <ClCompile Include="api\ps\ci_hal_counters.cpp" />
+    <ClCompile Include="api\ps\ci_policy.cpp" />
     <ClCompile Include="api\ps\ob_se_ext.cpp" />
     <ClCompile Include="api\cng\cng_bcrypt.cpp" />
     <ClCompile Include="api\tbs\tbs_tpm.cpp" />
@@ -349,6 +350,7 @@
     <ClInclude Include="api\ps\se_sddl.h" />
     <ClInclude Include="api\ps\se_security_ops.h" />
     <ClInclude Include="api\ps\ci_hal_counters.h" />
+    <ClInclude Include="api\ps\ci_policy.h" />
     <ClInclude Include="api\ps\ob_se_ext.h" />
     <ClInclude Include="api\cng\cng_bcrypt.h" />
     <ClInclude Include="api\tbs\tbs_tpm.h" />

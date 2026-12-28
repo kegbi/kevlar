@@ -426,6 +426,9 @@
     <ClCompile Include="api\ps\ci_hal_counters.cpp">
       <Filter>api\ps</Filter>
     </ClCompile>
+    <ClCompile Include="api\ps\ci_policy.cpp">
+      <Filter>api\ps</Filter>
+    </ClCompile>
     <ClCompile Include="api\ps\ob_se_ext.cpp">
       <Filter>api\ps</Filter>
     </ClCompile>
@@ -783,6 +786,9 @@
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\ps\ci_hal_counters.h">
+      <Filter>api\ps</Filter>
+    </ClInclude>
+    <ClInclude Include="api\ps\ci_policy.h">
       <Filter>api\ps</Filter>
     </ClInclude>
     <ClInclude Include="api\ps\ob_se_ext.h">

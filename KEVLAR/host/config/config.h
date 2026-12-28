@@ -30,6 +30,7 @@ namespace KevlarGlobal {
     inline unsigned int IoctlWaitTimeoutMs = 30000;
     inline std::string SummaryJsonPath;
     inline std::string ProfileJsonPath;
+    inline std::string CiConfigJsonPath;
     inline std::string TimingModelJsonPath;
     inline std::string ProfileKstructPath;
     inline std::string DumpSysinfoPath;

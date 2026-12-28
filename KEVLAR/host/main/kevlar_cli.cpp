@@ -140,6 +140,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --host-proc-name <name>           Synthetic host process name (default: client_app.exe)\n");
     fprintf(stdout, "  --host-proc-path <path>           Synthetic host process NT path\n");
     fprintf(stdout, "  --profile <path>                  Apply hardware/CPUID/SMBIOS JSON profile\n");
+    fprintf(stdout, "  --ci-config <path>                Apply Code Integrity (CiValidateFileObject) policy/cert JSON config\n");
     fprintf(stdout, "  --timing-model <path>             Apply calibrated CPUID/RDTSC timing model JSON\n");
     fprintf(stdout, "  --profile-kstruct <path>          Record KPCR/ETHREAD/EPROCESS/IDT/KUSD accesses to JSON\n");
     fprintf(stdout, "  --dump-sysinfo <path>             Write mapped system module bases and loader list to JSON\n");
@@ -280,6 +281,9 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             } else if (Arg == "--profile") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 KevlarGlobal::ProfileJsonPath = Val;
+            } else if (Arg == "--ci-config") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::CiConfigJsonPath = Val;
             } else if (Arg == "--timing-model") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 KevlarGlobal::TimingModelJsonPath = Val;

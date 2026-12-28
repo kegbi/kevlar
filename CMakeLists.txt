@@ -176,6 +176,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ps/se_security_ops.cpp
     KEVLAR/api/ps/ci_hal_counters.cpp
     KEVLAR/api/ps/ci_hal_counters.h
+    KEVLAR/api/ps/ci_policy.cpp
+    KEVLAR/api/ps/ci_policy.h
     KEVLAR/api/ps/ob_se_ext.cpp
     KEVLAR/api/ps/ob_se_ext.h
     KEVLAR/api/cng/cng_bcrypt.cpp

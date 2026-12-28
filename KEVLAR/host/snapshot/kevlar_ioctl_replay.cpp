@@ -268,7 +268,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
             _EPROCESS* LookedUpProc = nullptr;
             LookupProcessByProcessIdInternal((HANDLE)(uintptr_t)Pid, &LookedUpProc);
             uint64_t ProcUc = LookedUpProc ? (uint64_t)LookedUpProc : UnicornMem::AllocateVariable(Uc, sizeof(_EPROCESS), "NotifyEPROCESS");
-            uint64_t NotifyUc = IsCreate ? UnicornMem::AllocateVariable(Uc, 0x600, "PsCreateNotifyInfo") : 0ULL;
+            uint64_t NotifyUc = IsCreate ? UnicornMem::AllocateVariable(Uc, 0x800, "PsCreateNotifyInfo") : 0ULL;
             if (!ProcUc || (IsCreate && !NotifyUc)) {
                 Logger::Log("{RED}[REPLAY] fire_process_notify allocation failed{RESET}\n");
                 continue;
@@ -292,7 +292,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
 
             if (IsCreate && NotifyUc) {
                 auto* HostNotify = (uint8_t*)UnicornMem::UcToHost(NotifyUc);
-                memset(HostNotify, 0, 0x600);
+                memset(HostNotify, 0, 0x800);
                 std::wstring ImgStr = KevlarGlobal::HostProcPathW.empty()
                     ? L"\\??\\C:\\Program Files\\App\\client_app.exe" : KevlarGlobal::HostProcPathW;
                 std::string Narrow = OpObj.GetString("image_name");
@@ -316,12 +316,21 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 uint64_t CmdBufUc = NotifyUc + 0x300;
                 memcpy(HostNotify + 0x60, &CmdLen, 2); memcpy(HostNotify + 0x62, &CmdMax, 2); memcpy(HostNotify + 0x68, &CmdBufUc, 8);
 
+                uint64_t NotifyFileObjUc = NotifyUc + 0x600;
+                auto* NotifyFo = (_FILE_OBJECT*)(HostNotify + 0x600);
+                NotifyFo->Type = 5; // IO_TYPE_FILE
+                NotifyFo->Size = (SHORT)sizeof(_FILE_OBJECT);
+                NotifyFo->DeviceObject = (_DEVICE_OBJECT*)DevUcAddr;
+                NotifyFo->FileName.Length = ImgLen;
+                NotifyFo->FileName.MaximumLength = ImgMax;
+                NotifyFo->FileName.Buffer = (PWSTR)ImgBufUc;
+
                 uint64_t NiSize = 0x48ULL, CtidProc = ParentPid, CtidThread = 8ULL;
                 uint32_t NiFlags = 1u;
                 uint64_t ImgUsUc = NotifyUc + 0x50, CmdUsUc = NotifyUc + 0x60;
                 memcpy(HostNotify + 0x00, &NiSize, 8); memcpy(HostNotify + 0x08, &NiFlags, 4);
                 memcpy(HostNotify + 0x10, &ParentPid, 8); memcpy(HostNotify + 0x18, &CtidProc, 8);
-                memcpy(HostNotify + 0x20, &CtidThread, 8); memcpy(HostNotify + 0x28, &FileObjUcAddr, 8);
+                memcpy(HostNotify + 0x20, &CtidThread, 8); memcpy(HostNotify + 0x28, &NotifyFileObjUc, 8);
                 memcpy(HostNotify + 0x30, &ImgUsUc, 8); memcpy(HostNotify + 0x38, &CmdUsUc, 8);
             }
 

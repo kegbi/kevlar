@@ -223,30 +223,58 @@ class TestCpuCiRtlAndMsrPerf(KevlarTestBase):
         # +0x220: FsAttrBuf (0x40B)
 
         def code(a: Asm64, iat: dict[str, int]) -> int:
-            _prolog(a, 0x50)
+            _prolog(a, 0x60)
             a.mov_reg_reg(RBX, RCX)  # DriverObject as non-null FileObject stand-in
 
-            # 1. CiValidateFileObject(FileObject, 0, 0, PolicyInfo, SigningTime, Hash, &HashSize, &HashAlgId)
+            # 1. CiValidateFileObject(FileObject, 0, 0, PolicyInfo, TimeStampPolicyInfo, SigningTime, Hash, &HashSize, &HashAlgId)
             a.mov_reg_reg(RCX, RBX)
             a.xor_reg_reg(RDX)
             a.xor_reg_reg(R8)
             a.lea_reg_rva(R9, 0x3000)
-            a.lea_reg_rva(RAX, 0x3050)
+            a.lea_reg_rva(RAX, 0x3260)
             a.mov_rsp_off_reg(0x20, RAX)
-            a.lea_reg_rva(RAX, 0x3060)
+            a.lea_reg_rva(RAX, 0x3050)
             a.mov_rsp_off_reg(0x28, RAX)
-            a.lea_reg_rva(RAX, 0x3090)
+            a.lea_reg_rva(RAX, 0x3060)
             a.mov_rsp_off_reg(0x30, RAX)
-            a.lea_reg_rva(RAX, 0x3098)
+            a.lea_reg_rva(RAX, 0x3090)
             a.mov_rsp_off_reg(0x38, RAX)
+            a.lea_reg_rva(RAX, 0x3098)
+            a.mov_rsp_off_reg(0x40, RAX)
             a.call_iat(iat["ci.dll!CiValidateFileObject"])
             a.fail_if_nonzero_eax(1, "epilog")
             _load_dword_rva(a, RAX, 0x3098)
             _fail_if_ne_imm32(a, 0x800C, 2)  # CALG_SHA_256
+            _load_dword_rva(a, RAX, 0x3000)
+            _fail_if_ne_imm32(a, 0x30, 30)  # PolicyInfo.Size == 0x30
+            _load_qword_rva(a, R12, 0x3010)  # R12 = PolicyInfo.pCertChainInfo
+            a.mov_reg_reg(RAX, R12)
+            a.fail_if_zero(31, "epilog")
+            a.emit(b"\x41\x8B\x04\x24")  # mov eax, [r12] (BufferSize)
+            a.emit(b"\x83\xF8\x48")      # cmp eax, 0x48
+            a.emit(b"\x73")              # jae _hdr_sz_ok
+            _jae_pos = len(a.buf)
+            a.emit(b"\x00")
+            a.mov_reg_imm64(RAX, 0xC0000E20)
+            a.jmp_label("epilog")
+            a.buf[_jae_pos] = len(a.buf) - (_jae_pos + 1)
+            a.emit(b"\x41\x8B\x44\x24\x30")  # mov eax, [r12 + 0x30] (NumberOfCertChainMembers)
+            a.fail_if_zero(33, "epilog")
+            a.emit(b"\x4D\x8B\x6C\x24\x28")  # mov r13, [r12 + 0x28] (PtrToCertChainMembers)
+            a.mov_reg_reg(RAX, R13)
+            a.fail_if_zero(34, "epilog")
+            a.emit(b"\x41\x8B\x45\x00")      # mov eax, [r13 + 0x00] (DigestIdentifier)
+            _fail_if_ne_imm32(a, 0x800C, 35)
+            a.emit(b"\x41\x8B\x45\x04")      # mov eax, [r13 + 0x04] (DigestSize)
+            _fail_if_ne_imm32(a, 32, 36)
 
-            # 2. CiFreePolicyInfo
+            # 2. CiFreePolicyInfo on both PolicyInfo and TimeStampPolicyInfo
             a.lea_reg_rva(RCX, 0x3000)
             a.call_iat(iat["ci.dll!CiFreePolicyInfo"])
+            a.lea_reg_rva(RCX, 0x3260)
+            a.call_iat(iat["ci.dll!CiFreePolicyInfo"])
+            _load_dword_rva(a, RAX, 0x3000)
+            a.fail_if_nonzero_eax(37, "epilog")
 
             # 3. HalAllocateHardwareCounters & HalFreeHardwareCounters
             a.xor_reg_reg(RCX)
@@ -378,7 +406,7 @@ class TestCpuCiRtlAndMsrPerf(KevlarTestBase):
             a.fail_if_zero(25, "epilog")
 
             a.xor_reg_reg(RAX)
-            _epilog(a, "epilog", 0x50)
+            _epilog(a, "epilog", 0x60)
             return 0x1000
 
         sys_bytes = _build_multi_dll_sys(dll_imports, code, bytes(data))
