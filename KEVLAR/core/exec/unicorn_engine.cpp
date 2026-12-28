@@ -457,6 +457,9 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
         uc_hook_add(Uc, &Hh, UC_HOOK_MEM_READ, (void*)Hooks::OnHypervisorSharedPageRead, nullptr,
             HYPERVISOR_SHARED_PAGE_BASE_UC, HYPERVISOR_SHARED_PAGE_BASE_UC + 0x1000 - 1);
         InstallBatchExecutionHooks(Uc);
+        if (!KevlarGlobal::WatchRvas.empty()) {
+            ExecTrace::InstallWatchRvaHooks(Uc, KevlarGlobal::WatchRvas);
+        }
         GdbStub::AttachEngine(Uc);
     }
 

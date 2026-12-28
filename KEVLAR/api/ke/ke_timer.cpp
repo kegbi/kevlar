@@ -5,12 +5,15 @@
 #include "core/process/unicorn_threading.h"
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
+#include <ostream>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace {
 struct ActiveVirtualTimerDeadline {
     uint64_t Generation = 0;
+    uint64_t DpcUc = 0;
     bool IsSystemTimeDeadline = false;
     int64_t VirtDeadline100Ns = 0;
     int64_t Period100Ns = 0;
@@ -522,7 +525,7 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t ReqPeri
     {
         std::lock_guard<std::mutex> GenGuard(gTimerStateLock);
         gActiveTimerDeadlines[(uint64_t)Timer] = ActiveVirtualTimerDeadline{
-            MyGen, IsSysDeadline, VirtDeadline100Ns, Period100Ns
+            MyGen, (uint64_t)Dpc, IsSysDeadline, VirtDeadline100Ns, Period100Ns
         };
     }
 
@@ -549,14 +552,14 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t ReqPeri
             gActiveTimerDeadlines.erase(It);
         }
     };
-    static auto UpdatePeriodicDeadlineIfMatch = [](_KTIMER* T, uint64_t Gen, int64_t NextIntDeadline100Ns, int64_t Per100Ns) -> bool {
+    static auto UpdatePeriodicDeadlineIfMatch = [](_KTIMER* T, uint64_t Gen, uint64_t DpcUc, int64_t NextIntDeadline100Ns, int64_t Per100Ns) -> bool {
         {
             std::lock_guard<std::mutex> GenGuard(gTimerStateLock);
             auto GenIt = gTimerGeneration.find((uint64_t)T);
             if (GenIt == gTimerGeneration.end() || GenIt->second != Gen)
                 return false;
             gActiveTimerDeadlines[(uint64_t)T] = ActiveVirtualTimerDeadline{
-                Gen, false, NextIntDeadline100Ns, Per100Ns
+                Gen, DpcUc, false, NextIntDeadline100Ns, Per100Ns
             };
         }
         std::lock_guard<std::mutex> Guard(TimerManager::TimerLock);
@@ -680,7 +683,7 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t ReqPeri
                 int64_t NowInt = GetVirtualInterruptTime100Ns();
                 int64_t BaseInt = CurIsSys ? NowInt : CurVirtDeadline;
                 int64_t NextIntDeadline = (std::max)(BaseInt + FI->Period100Ns, NowInt + FI->Period100Ns);
-                if (!UpdatePeriodicDeadlineIfMatch(FI->Timer, FI->Generation, NextIntDeadline, FI->Period100Ns)) {
+                if (!UpdatePeriodicDeadlineIfMatch(FI->Timer, FI->Generation, (uint64_t)FI->Dpc, NextIntDeadline, FI->Period100Ns)) {
                     if (HasDpc) EndInFlightTimerDpc();
                     break;
                 }
@@ -708,7 +711,9 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t ReqPeri
             }
         }
 
-        ClearTimerDeadlineIfMatch(TimerKey, FI->Generation);
+        if (!KevlarGlobal::StopRequested) {
+            ClearTimerDeadlineIfMatch(TimerKey, FI->Generation);
+        }
         FinishTimerThread();
         delete FI;
         return 0;
@@ -722,4 +727,33 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t ReqPeri
     }
 
     return WasQueued ? TRUE : FALSE;
+}
+
+void KeExportTimerSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> GenGuard(gTimerStateLock);
+    char Buf[256] = {};
+    for (const auto& [TimerUc, Dl] : gActiveTimerDeadlines) {
+        auto GenIt = gTimerGeneration.find(TimerUc);
+        if (GenIt == gTimerGeneration.end() || GenIt->second != Dl.Generation)
+            continue;
+        snprintf(Buf, sizeof(Buf), "ktimer\t0x%llx\t0x%llx\t%u\t%lld\t%lld\n",
+            (unsigned long long)TimerUc,
+            (unsigned long long)Dl.DpcUc,
+            Dl.IsSystemTimeDeadline ? 1u : 0u,
+            (long long)Dl.VirtDeadline100Ns,
+            (long long)Dl.Period100Ns);
+        Out << Buf;
+    }
+}
+
+void KeImportTimerSnapshotRow(uint64_t TimerUc, uint64_t DpcUc, uint32_t IsSysTime, int64_t VirtDeadline100Ns, int64_t Period100Ns) {
+    if (!TimerUc) return;
+    LARGE_INTEGER Due{};
+    if (IsSysTime != 0) {
+        Due.QuadPart = VirtDeadline100Ns;
+    } else {
+        int64_t Rem = VirtDeadline100Ns - GetVirtualInterruptTime100Ns();
+        Due.QuadPart = -(Rem > 1LL ? Rem : 1LL);
+    }
+    KeSetTimerEx100Ns((_KTIMER*)TimerUc, Due, Period100Ns, (_KDPC*)DpcUc);
 }

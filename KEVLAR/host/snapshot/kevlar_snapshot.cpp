@@ -13,8 +13,10 @@
 #include "core/debug/dbg_print.h"
 #include "api/io/io_device.h"
 #include "api/io/flt_filter.h"
+#include "api/net/net_wfp_wsk.h"
 #include "api/ke/ke_apc.h"
 #include "api/ke/ke_misc.h"
+#include "api/ke/ke_timer.h"
 #include "api/ex/ex_misc.h"
 #include "api/mm/mm_virtual.h"
 #include "api/nt/nt_memory.h"
@@ -324,11 +326,16 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
             ObCallbackManager::ExportSnapshot(CbOut);
             CmCallbackManager::ExportSnapshot(CbOut);
             FltExportSnapshot(CbOut);
+            NetWfpWsk::ExportSnapshot(CbOut);
             ExCallbackExportSnapshot(CbOut);
             IoExportShutdownSnapshot(CbOut);
             IoExportPnpSnapshot(CbOut);
             KeExportBoundCallbacksSnapshot(CbOut);
+            KeExportNmiCallbacksSnapshot(CbOut);
             KeExportProcessorChangeSnapshot(CbOut);
+            UnicornThread::ExportSnapshot(CbOut);
+            ExExportTimerSnapshot(CbOut);
+            KeExportTimerSnapshot(CbOut);
             {
                 char ClockLine[128] = {};
                 snprintf(ClockLine, sizeof(ClockLine), "sys_time_offset\t%lld\ntimer_res\t%u\n",
@@ -672,8 +679,11 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
             ObCallbackManager::ResetAll();
             CmCallbackManager::ResetAll();
             FltResetSnapshotState();
+            NetWfpWsk::ResetAll();
             ExCallbackResetSnapshotState();
+            KeDrainAllTimersAndDpcs(200);
             ExResetTimerSubsystem();
+            UnicornThread::ResetSnapshotThreads();
             IoResetDeviceStackAndShutdownState();
             IoResetPnpAndDeviceInterfaces();
             IoResetCsqAndReinitState();
@@ -736,10 +746,76 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
                 } else if (Kind == "flt") {
                     std::string SFilter, SUnload, SInvoked;
                     if (CIss >> SFilter >> SUnload >> SInvoked) {
+                        std::string SDrv, SStarted, SFlags, SVer;
+                        uint64_t DrvObjUc = 0;
+                        bool Started = false;
+                        uint32_t Flags = 0;
+                        uint16_t Ver = 0x0202;
+                        if (CIss >> SDrv >> SStarted >> SFlags >> SVer) {
+                            DrvObjUc = _strtoui64(SDrv.c_str(), nullptr, 16);
+                            Started = (strtoul(SStarted.c_str(), nullptr, 16) != 0);
+                            Flags = (uint32_t)strtoul(SFlags.c_str(), nullptr, 16);
+                            Ver = (uint16_t)strtoul(SVer.c_str(), nullptr, 16);
+                        }
                         FltImportSnapshotRow(
                             _strtoui64(SFilter.c_str(), nullptr, 16),
                             _strtoui64(SUnload.c_str(), nullptr, 16),
-                            strtoul(SInvoked.c_str(), nullptr, 16) != 0);
+                            strtoul(SInvoked.c_str(), nullptr, 16) != 0,
+                            DrvObjUc, Started, Flags, Ver);
+                    }
+                } else if (Kind == "flt_op") {
+                    std::string SFilter, SMajor, SFlags, SPre, SPost;
+                    if (CIss >> SFilter >> SMajor >> SFlags >> SPre >> SPost) {
+                        FltImportOpSnapshotRow(
+                            _strtoui64(SFilter.c_str(), nullptr, 16),
+                            (uint8_t)strtoul(SMajor.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SFlags.c_str(), nullptr, 16),
+                            _strtoui64(SPre.c_str(), nullptr, 16),
+                            _strtoui64(SPost.c_str(), nullptr, 16));
+                    }
+                } else if (Kind == "flt_vol") {
+                    std::string SVol, SDisk, SDevType, SFsType, SHexName;
+                    if (CIss >> SVol >> SDisk >> SDevType >> SFsType >> SHexName) {
+                        FltImportVolumeSnapshotRow(
+                            _strtoui64(SVol.c_str(), nullptr, 16),
+                            _strtoui64(SDisk.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SDevType.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SFsType.c_str(), nullptr, 16),
+                            SHexName);
+                    }
+                } else if (Kind == "flt_inst") {
+                    std::string SInst, SFilter, SVol, SAttached;
+                    if (CIss >> SInst >> SFilter >> SVol >> SAttached) {
+                        FltImportInstanceSnapshotRow(
+                            _strtoui64(SInst.c_str(), nullptr, 16),
+                            _strtoui64(SFilter.c_str(), nullptr, 16),
+                            _strtoui64(SVol.c_str(), nullptr, 16),
+                            strtoul(SAttached.c_str(), nullptr, 16) != 0);
+                    }
+                } else if (Kind == "flt_port") {
+                    std::string SPort, SFilter, SCookie, SConn, SDis, SMsg, SMax, SHexName;
+                    if (CIss >> SPort >> SFilter >> SCookie >> SConn >> SDis >> SMsg >> SMax >> SHexName) {
+                        FltImportPortSnapshotRow(
+                            _strtoui64(SPort.c_str(), nullptr, 16),
+                            _strtoui64(SFilter.c_str(), nullptr, 16),
+                            _strtoui64(SCookie.c_str(), nullptr, 16),
+                            _strtoui64(SConn.c_str(), nullptr, 16),
+                            _strtoui64(SDis.c_str(), nullptr, 16),
+                            _strtoui64(SMsg.c_str(), nullptr, 16),
+                            (int32_t)strtol(SMax.c_str(), nullptr, 10),
+                            SHexName);
+                    }
+                } else if (Kind == "wfp_callout") {
+                    std::string SId, SVer, SFlags, SCls, SNot, SDel, SGuid;
+                    if (CIss >> SId >> SVer >> SFlags >> SCls >> SNot >> SDel >> SGuid) {
+                        NetWfpWsk::ImportSnapshotRow(
+                            (uint32_t)strtoul(SId.c_str(), nullptr, 10),
+                            (uint32_t)strtoul(SVer.c_str(), nullptr, 10),
+                            (uint32_t)strtoul(SFlags.c_str(), nullptr, 16),
+                            _strtoui64(SCls.c_str(), nullptr, 16),
+                            _strtoui64(SNot.c_str(), nullptr, 16),
+                            _strtoui64(SDel.c_str(), nullptr, 16),
+                            SGuid);
                     }
                 } else if (Kind == "ex_named") {
                     std::string SCoUc, SHexName;
@@ -787,6 +863,41 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
                         KeImportBoundCallbackSnapshotRow(
                             _strtoui64(SHandle.c_str(), nullptr, 16),
                             _strtoui64(SRoutine.c_str(), nullptr, 16));
+                    }
+                } else if (Kind == "nmi_cb") {
+                    std::string SHandle, SRoutine, SCtx;
+                    if (CIss >> SHandle >> SRoutine >> SCtx) {
+                        KeImportNmiCallbackSnapshotRow(
+                            _strtoui64(SHandle.c_str(), nullptr, 16),
+                            _strtoui64(SRoutine.c_str(), nullptr, 16),
+                            _strtoui64(SCtx.c_str(), nullptr, 16));
+                    }
+                } else if (Kind == "snap_thread") {
+                    std::string STid, SEth, SOwnerPid;
+                    if (CIss >> STid >> SEth >> SOwnerPid) {
+                        UnicornThread::ImportSnapshotRow(
+                            _strtoui64(STid.c_str(), nullptr, 16),
+                            _strtoui64(SEth.c_str(), nullptr, 16),
+                            _strtoui64(SOwnerPid.c_str(), nullptr, 16));
+                    }
+                } else if (Kind == "ex_timer") {
+                    std::string STimer, SCb, SCtx, SAttr;
+                    if (CIss >> STimer >> SCb >> SCtx >> SAttr) {
+                        ExImportTimerSnapshotRow(
+                            _strtoui64(STimer.c_str(), nullptr, 16),
+                            _strtoui64(SCb.c_str(), nullptr, 16),
+                            _strtoui64(SCtx.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SAttr.c_str(), nullptr, 16));
+                    }
+                } else if (Kind == "ktimer") {
+                    std::string STimer, SDpc, SIsSys, SDead, SPer;
+                    if (CIss >> STimer >> SDpc >> SIsSys >> SDead >> SPer) {
+                        KeImportTimerSnapshotRow(
+                            _strtoui64(STimer.c_str(), nullptr, 16),
+                            _strtoui64(SDpc.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SIsSys.c_str(), nullptr, 10),
+                            _strtoi64(SDead.c_str(), nullptr, 10),
+                            _strtoi64(SPer.c_str(), nullptr, 10));
                     }
                 } else if (Kind == "proc_change") {
                     std::string SHandle, SFn, SCtx, SFlags;

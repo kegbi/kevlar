@@ -2,6 +2,8 @@
 
 #include "include/common.h"
 #include <cstdint>
+#include <iosfwd>
+#include <string>
 #include <vector>
 
 namespace NetWfpWsk {
@@ -18,6 +20,15 @@ struct ClassifyDispatchResult {
 
 void RegisterExports();
 void ResetAll();
+void ExportSnapshot(std::ostream& Out);
+void ImportSnapshotRow(
+    uint32_t Id,
+    uint32_t Version,
+    uint32_t Flags,
+    uint64_t ClassifyFn,
+    uint64_t NotifyFn,
+    uint64_t FlowDeleteFn,
+    const std::string& GuidHex);
 
 ClassifyDispatchResult DispatchClassify(
     uint32_t CalloutId,

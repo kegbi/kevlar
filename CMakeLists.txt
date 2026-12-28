@@ -151,6 +151,7 @@ set(KEVLAR_SOURCES
     KEVLAR/api/io/io_misc_ext.cpp
     KEVLAR/api/io/io_misc_ext.h
     KEVLAR/api/io/flt_filter.cpp
+    KEVLAR/api/io/flt_snapshot.cpp
     KEVLAR/api/io/flt_comm_and_context.cpp
     KEVLAR/api/io/flt_ecp_and_info.cpp
     KEVLAR/api/io/flt_pushlock_name.cpp
@@ -219,6 +220,7 @@ set(KEVLAR_SOURCES
     KEVLAR/host/snapshot/kevlar_replay_flt.cpp
     KEVLAR/host/snapshot/kevlar_replay_net.cpp
     KEVLAR/host/snapshot/kevlar_replay_ob.cpp
+    KEVLAR/host/snapshot/kevlar_replay_sys.cpp
     KEVLAR/host/telemetry/kevlar_telemetry.cpp
     KEVLAR/host/providers/provider.cpp
     KEVLAR/host/providers/ntoskrnl_provider.cpp

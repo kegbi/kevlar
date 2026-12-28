@@ -207,6 +207,7 @@
     <ClCompile Include="api\io\io_workitem.cpp" />
     <ClCompile Include="api\io\io_misc_ext.cpp" />
     <ClCompile Include="api\io\flt_filter.cpp" />
+    <ClCompile Include="api\io\flt_snapshot.cpp" />
     <ClCompile Include="api\io\flt_comm_and_context.cpp" />
     <ClCompile Include="api\io\flt_ecp_and_info.cpp" />
     <ClCompile Include="api\io\flt_pushlock_name.cpp" />
@@ -265,6 +266,7 @@
     <ClCompile Include="host\snapshot\kevlar_replay_flt.cpp" />
     <ClCompile Include="host\snapshot\kevlar_replay_net.cpp" />
     <ClCompile Include="host\snapshot\kevlar_replay_ob.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_replay_sys.cpp" />
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp" />
     <ClCompile Include="host\providers\provider.cpp" />
     <ClCompile Include="host\providers\ntoskrnl_provider.cpp" />

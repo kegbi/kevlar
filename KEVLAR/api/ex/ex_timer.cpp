@@ -4,7 +4,9 @@
 #include "core/exec/timing_spoof.h"
 #include "host/config/kevlar_telemetry.h"
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
+#include <ostream>
 #include <unordered_map>
 
 namespace {
@@ -342,4 +344,35 @@ void ExResetTimerSubsystem() {
     for (uint64_t TimerUc : ActiveTimers) {
         KeDestroyTimerWin32Event((_KTIMER*)TimerUc);
     }
+}
+
+void ExExportTimerSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> Guard(gExTimerLock);
+    char Buf[192] = {};
+    for (const auto& [TimerUc, St] : gExTimers) {
+        if (St.Deleting) continue;
+        snprintf(Buf, sizeof(Buf), "ex_timer\t0x%llx\t0x%llx\t0x%llx\t0x%x\n",
+            (unsigned long long)TimerUc,
+            (unsigned long long)St.CallbackUc,
+            (unsigned long long)St.ContextUc,
+            (unsigned)St.Attributes);
+        Out << Buf;
+    }
+}
+
+void ExImportTimerSnapshotRow(uint64_t TimerUc, uint64_t CallbackUc, uint64_t ContextUc, uint32_t Attributes) {
+    if (!TimerUc) return;
+    if (CallbackUc != 0) {
+        if (auto* HostEx = (KevlarGuestExTimer*)UnicornMem::UcToHost(TimerUc)) {
+            HostEx->InternalDpc.DeferredRoutine = (decltype(HostEx->InternalDpc.DeferredRoutine))GetExpTimerDpcSentinel();
+            HostEx->InternalDpc.DeferredContext = (PVOID)TimerUc;
+        }
+    }
+    std::lock_guard<std::mutex> Guard(gExTimerLock);
+    ExTimerHostState St{};
+    St.TimerUc = TimerUc;
+    St.CallbackUc = CallbackUc;
+    St.ContextUc = ContextUc;
+    St.Attributes = Attributes;
+    gExTimers[TimerUc] = St;
 }

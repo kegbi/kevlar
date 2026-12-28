@@ -7,8 +7,11 @@
 #include "include/ntoskrnl_struct.h"
 #include <Logger/Logger.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <ostream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -768,6 +771,60 @@ void ResetAll() {
     gWskDispatchUc = 0;
     memset(gWskSentinels, 0, sizeof(gWskSentinels));
     gNextWskClient = 0x57534B0000000001ULL;
+}
+
+void ExportSnapshot(std::ostream& Out) {
+    static const char kHex[] = "0123456789abcdef";
+    std::lock_guard<std::mutex> G(gWfpMu);
+    char Buf[256] = {};
+    for (const auto& [Id, Entry] : gCallouts) {
+        char GuidHex[33] = {};
+        const auto* Raw = (const uint8_t*)&Entry.Key;
+        for (size_t I = 0; I < 16; ++I) {
+            GuidHex[I * 2] = kHex[(Raw[I] >> 4) & 0xFu];
+            GuidHex[I * 2 + 1] = kHex[Raw[I] & 0xFu];
+        }
+        snprintf(Buf, sizeof(Buf), "wfp_callout\t%u\t%u\t0x%x\t0x%llx\t0x%llx\t0x%llx\t%s\n",
+            Id,
+            Entry.Version,
+            Entry.Flags,
+            (unsigned long long)Entry.ClassifyFn,
+            (unsigned long long)Entry.NotifyFn,
+            (unsigned long long)Entry.FlowDeleteFn,
+            GuidHex);
+        Out << Buf;
+    }
+}
+
+void ImportSnapshotRow(
+    uint32_t Id,
+    uint32_t Version,
+    uint32_t Flags,
+    uint64_t ClassifyFn,
+    uint64_t NotifyFn,
+    uint64_t FlowDeleteFn,
+    const std::string& GuidHex)
+{
+    if (!Id) return;
+    GUID Key{};
+    auto Nib = [](char C) -> int {
+        if (C >= '0' && C <= '9') return C - '0';
+        if (C >= 'a' && C <= 'f') return C - 'a' + 10;
+        if (C >= 'A' && C <= 'F') return C - 'A' + 10;
+        return -1;
+    };
+    if (GuidHex.size() == 32) {
+        auto* Raw = (uint8_t*)&Key;
+        for (size_t I = 0; I < 16; ++I) {
+            int Hi = Nib(GuidHex[I * 2]), Lo = Nib(GuidHex[I * 2 + 1]);
+            if (Hi >= 0 && Lo >= 0) Raw[I] = (uint8_t)((Hi << 4) | Lo);
+        }
+    }
+    std::lock_guard<std::mutex> G(gWfpMu);
+    gCallouts[Id] = CalloutEntry{ Id, Version, Key, Flags, ClassifyFn, NotifyFn, FlowDeleteFn };
+    if (Id >= gNextCalloutId) {
+        gNextCalloutId = Id + 1u;
+    }
 }
 
 } // namespace NetWfpWsk

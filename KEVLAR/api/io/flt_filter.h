@@ -2,6 +2,7 @@
 #include "include/common.h"
 #include <cstdint>
 #include <iosfwd>
+#include <string>
 #include <vector>
 
 NTSTATUS h_FltRegisterFilter(PVOID Driver, PVOID Registration, PVOID* RetFilter);
@@ -33,7 +34,13 @@ NTSTATUS h_FltCreateFileEx(PVOID Filter, PVOID Instance, PHANDLE FileHandle, PVO
 
 bool FltTriggerFilterUnload(ULONG Flags = 1u);
 void FltExportSnapshot(std::ostream& Out);
-void FltImportSnapshotRow(uint64_t FilterUc, uint64_t UnloadCallbackUc, bool UnloadInvoked);
+void FltImportSnapshotRow(uint64_t FilterUc, uint64_t UnloadCallbackUc, bool UnloadInvoked,
+    uint64_t DriverObjUc = 0, bool FilteringStarted = false, uint32_t Flags = 0, uint16_t Version = 0x0202);
+void FltImportOpSnapshotRow(uint64_t FilterUc, uint8_t MajorFunction, uint32_t Flags, uint64_t PreOpUc, uint64_t PostOpUc);
+void FltImportVolumeSnapshotRow(uint64_t VolumeUc, uint64_t DiskDevUc, uint32_t DevType, uint32_t FsType, const std::string& HexName);
+void FltImportInstanceSnapshotRow(uint64_t InstanceUc, uint64_t FilterUc, uint64_t VolumeUc, bool Attached);
+void FltImportPortSnapshotRow(uint64_t ServerPortUc, uint64_t FilterUc, uint64_t Cookie,
+    uint64_t ConnectCb, uint64_t DisconnectCb, uint64_t MessageCb, int32_t MaxConn, const std::string& HexPortName);
 void FltResetSnapshotState();
 
 namespace FltMgr {

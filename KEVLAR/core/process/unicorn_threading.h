@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 
 struct _ETHREAD;
@@ -63,6 +64,9 @@ _ETHREAD* GetCurrentEthread();
 uint64_t GetCurrentEthreadUc();
 uc_engine* GetCurrentEngine();
 uc_engine* SetTempEngineOverride(uc_engine* NewEngine);
+void ExportSnapshot(std::ostream& Out);
+void ResetSnapshotThreads();
+void ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid);
 
 struct ScopedEngineOverride {
     uc_engine* Prev = nullptr;

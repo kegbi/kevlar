@@ -17,14 +17,28 @@
 namespace KevlarSnapshot::detail {
 namespace {
 
-uint64_t FindOrCreateReplayProcess(uc_engine* Uc, uint64_t Pid, uint64_t ParentPid, const std::string& ImageName) {
+uint64_t FindOrCreateReplayProcess(
+    uc_engine* Uc,
+    uint64_t Pid,
+    uint64_t ParentPid,
+    const std::string& ImageName,
+    uint64_t SectionBase = 0,
+    bool HasProtection = false,
+    uint8_t Protection = 0)
+{
     if (Pid == 0 || Pid == 4ULL) return EPROCESS_BASE_UC;
     _EPROCESS* LookedUp = nullptr;
     LookupProcessByProcessIdInternal((HANDLE)(uintptr_t)Pid, &LookedUp);
     if (LookedUp) {
-        if (!ImageName.empty()) {
-            if (auto* HostProc = (_EPROCESS*)UnicornMem::UcToHost((uint64_t)LookedUp)) {
+        if (auto* HostProc = (_EPROCESS*)UnicornMem::UcToHost((uint64_t)LookedUp)) {
+            if (!ImageName.empty()) {
                 OsLayout::SetProcessImageFileName(HostProc, ImageName.c_str());
+            }
+            if (SectionBase != 0) {
+                OsLayout::SetProcessSectionBase(HostProc, SectionBase);
+            }
+            if (HasProtection) {
+                OsLayout::SetProcessProtectionLevel(HostProc, Protection);
             }
         }
         return (uint64_t)LookedUp;
@@ -42,6 +56,25 @@ uint64_t FindOrCreateReplayProcess(uc_engine* Uc, uint64_t Pid, uint64_t ParentP
     uint64_t WlhUc = ProcUc + offsetof(_EPROCESS, Pcb.Header.WaitListHead);
     HostProc->Pcb.Header.WaitListHead.Flink = (PLIST_ENTRY)WlhUc;
     HostProc->Pcb.Header.WaitListHead.Blink = (PLIST_ENTRY)WlhUc;
+
+    if (auto* SysHost = (_EPROCESS*)UnicornMem::UcToHost(EPROCESS_BASE_UC)) {
+        if (const auto* SysTok = OsLayout::GetProcessTokenRef(SysHost)) {
+            if (auto* NewTok = OsLayout::GetProcessTokenRef(HostProc)) {
+                NewTok->Value = SysTok->Value;
+            }
+        }
+    }
+    if (auto* Tlh = OsLayout::GetProcessThreadListHead(HostProc)) {
+        uint64_t TlhUc = ProcUc + OsLayout::GetProcessThreadListHeadOffset();
+        Tlh->Flink = (PLIST_ENTRY)TlhUc;
+        Tlh->Blink = (PLIST_ENTRY)TlhUc;
+    }
+    OsLayout::SetProcessActiveThreads(HostProc, 1u);
+    OsLayout::SetProcessSectionBase(HostProc, SectionBase ? SectionBase : 0x00007FF600000000ULL);
+    if (HasProtection) {
+        OsLayout::SetProcessProtectionLevel(HostProc, Protection);
+    }
+
     std::string Name = !ImageName.empty()
         ? ImageName
         : (KevlarGlobal::HostProcName.empty() ? "client_app.exe" : KevlarGlobal::HostProcName);
@@ -74,7 +107,14 @@ bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::V
         uint64_t Pid = OpObj.GetU64Or("pid", 4ULL);
         uint64_t ParentPid = OpObj.GetU64Or("parent_pid", 4ULL);
         std::string ImgName = OpObj.GetString("image_name");
-        uint64_t ProcUc = FindOrCreateReplayProcess(Uc, Pid, ParentPid, ImgName);
+        uint64_t SectionBase = 0;
+        OpObj.TryGetU64Field("section_base", SectionBase);
+        uint64_t ProtVal = 0;
+        const bool HasProt = OpObj.TryGetU64Field("protection", ProtVal);
+        uint64_t PrevMode = 0;
+        const bool HasPrevMode = OpObj.TryGetU64Field("previous_mode", PrevMode);
+        uint64_t ProcUc = FindOrCreateReplayProcess(
+            Uc, Pid, ParentPid, ImgName, SectionBase, HasProt, (uint8_t)(ProtVal & 0xFFu));
         if (!ProcUc) {
             Rec.Status = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;
         } else {
@@ -82,6 +122,9 @@ bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::V
                 HostEth->Tcb.Process = (_KPROCESS*)ProcUc;
                 HostEth->Tcb.ApcState.Process = (_KPROCESS*)ProcUc;
                 OsLayout::SetThreadCid(HostEth, Pid ? Pid : 4ULL, 8ULL);
+                if (HasPrevMode) {
+                    HostEth->Tcb.PreviousMode = (CHAR)(PrevMode & 1u);
+                }
             }
             Rec.Status = 0;
             Rec.Information = Pid;

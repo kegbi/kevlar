@@ -4,6 +4,7 @@
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
 #include <cstdint>
+#include <iosfwd>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -253,6 +254,11 @@ bool LookupInstanceFilterAndVolume(uint64_t InstanceUc, uint64_t& OutFilterUc, u
 void CloseOwnedPortsForFilter(uint64_t FilterUc);
 void ReleaseContextsForTarget(uint64_t TargetUc, uint16_t ContextType);
 void ResetCommAndContextState();
+void ExportPortsSnapshot(std::ostream& Out);
+void ImportPortSnapshotRow(uint64_t ServerPortUc, uint64_t FilterUc, uint64_t Cookie,
+    uint64_t ConnectCb, uint64_t DisconnectCb, uint64_t MessageCb, int32_t MaxConn, const std::string& HexPortName);
+std::string EncodeWideHexFlt(const std::wstring& W);
+std::wstring DecodeWideHexFlt(const std::string& H);
 void RegisterCommAndContextExports();
 void RegisterFileAndWorkItemExports();
 

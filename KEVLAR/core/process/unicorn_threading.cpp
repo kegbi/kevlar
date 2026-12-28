@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <malloc.h>
 #include <cstdio>
+#include <ostream>
+#include <vector>
 
 namespace UnicornThread {
     std::unordered_map<DWORD, ThreadContext*> ThreadMap;
@@ -33,6 +35,7 @@ namespace UnicornThread {
 
 static thread_local ThreadContext* TlsContext = nullptr;
 static thread_local uc_engine* TlsEngineOverride = nullptr;
+static std::vector<ThreadContext*> gSnapshotThreads;
 
 static DWORD ThreadEntryCore(ThreadStartInfo* Info) {
     auto Ctx = Info->Context;
@@ -445,6 +448,7 @@ static ThreadContext* CreateThreadInternal(
         return nullptr;
     }
 
+    HandleManager::RegisterOwnedHostHandle(Ctx->HostThread);
     HandleManager::SetMap((uintptr_t)Ctx->EthreadUcAddr, (uintptr_t)Ctx->HostThread);
     HandleManager::SetMap((uintptr_t)Ctx->ThreadId, (uintptr_t)Ctx->HostThread);
     {
@@ -510,6 +514,9 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
         Ctx->Engine = nullptr;
         Ctx->HostThread = nullptr;
         ThreadByIdMap.erase(Ctx->ThreadId);
+        gSnapshotThreads.erase(
+            std::remove(gSnapshotThreads.begin(), gSnapshotThreads.end(), Ctx),
+            gSnapshotThreads.end());
         for (auto It = ThreadMap.begin(); It != ThreadMap.end(); ++It) {
             if (It->second == Ctx) {
                 ThreadMap.erase(It);
@@ -524,6 +531,9 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     }
 
     if (SavedHostThread) {
+        if (Ctx->EthreadUcAddr) HandleManager::RemoveMap((uintptr_t)Ctx->EthreadUcAddr);
+        HandleManager::RemoveMap((uintptr_t)Ctx->ThreadId);
+        HandleManager::UnregisterOwnedHostHandle(SavedHostThread);
         CloseHandle(SavedHostThread);
     }
     if (SavedEngine) {
@@ -621,4 +631,84 @@ uc_engine* UnicornThread::SetTempEngineOverride(uc_engine* NewEngine) {
     uc_engine* Prev = TlsEngineOverride;
     TlsEngineOverride = NewEngine;
     return Prev;
+}
+
+void UnicornThread::ExportSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> Lock(ThreadLock);
+    char Buf[160] = {};
+    for (const auto& [Tid, Ctx] : ThreadByIdMap) {
+        if (!Ctx) continue;
+        snprintf(Buf, sizeof(Buf), "snap_thread\t0x%llx\t0x%llx\t0x%llx\n",
+            (unsigned long long)Tid,
+            (unsigned long long)Ctx->EthreadUcAddr,
+            (unsigned long long)Ctx->OwnerPid);
+        Out << Buf;
+    }
+}
+
+void UnicornThread::ResetSnapshotThreads() {
+    std::vector<ThreadContext*> ToDelete;
+    {
+        std::lock_guard<std::mutex> Lock(ThreadLock);
+        ToDelete.swap(gSnapshotThreads);
+        for (ThreadContext* Ctx : ToDelete) {
+            if (!Ctx) continue;
+            auto It = ThreadByIdMap.find(Ctx->ThreadId);
+            if (It != ThreadByIdMap.end() && It->second == Ctx) {
+                ThreadByIdMap.erase(It);
+            }
+        }
+    }
+    for (ThreadContext* Ctx : ToDelete) {
+        if (!Ctx) continue;
+        if (Ctx->EthreadUcAddr) HandleManager::RemoveMap((uintptr_t)Ctx->EthreadUcAddr);
+        HandleManager::RemoveMap((uintptr_t)Ctx->ThreadId);
+        {
+            std::lock_guard<std::mutex> TmGuard(Environment::ThreadManager::ThreadManagerLock);
+            if (Ctx->HostThread) Environment::ThreadManager::environment_threads.erase((uintptr_t)Ctx->HostThread);
+            Environment::ThreadManager::environment_threads.erase((uintptr_t)Ctx->ThreadId);
+        }
+        if (Ctx->HostThread) {
+            HandleManager::UnregisterOwnedHostHandle(Ctx->HostThread);
+            CloseHandle(Ctx->HostThread);
+            Ctx->HostThread = nullptr;
+        }
+        delete Ctx;
+    }
+}
+
+void UnicornThread::ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid) {
+    if (!ThreadId || !EthreadUc) return;
+    HANDLE Ev = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (!Ev) return;
+    HandleManager::RegisterOwnedHostHandle(Ev);
+
+    auto* Ctx = new ThreadContext();
+    Ctx->ThreadId = ThreadId;
+    Ctx->EthreadUcAddr = EthreadUc;
+    Ctx->EthreadHostPtr = (_ETHREAD*)UnicornMem::UcToHost(EthreadUc);
+    Ctx->OwnerPid = OwnerPid ? OwnerPid : 4ULL;
+    Ctx->HostThread = Ev;
+    Ctx->Running = false;
+    Ctx->Terminated.store(true, std::memory_order_release);
+    Ctx->Finished.store(true, std::memory_order_release);
+
+    if (Ctx->EthreadHostPtr) {
+        Ctx->EthreadHostPtr->Tcb.Header.SignalState = 1;
+    }
+
+    HandleManager::SetMap((uintptr_t)EthreadUc, (uintptr_t)Ev);
+    HandleManager::SetMap((uintptr_t)ThreadId, (uintptr_t)Ev);
+    if (Ctx->EthreadHostPtr) {
+        std::lock_guard<std::mutex> TmGuard(Environment::ThreadManager::ThreadManagerLock);
+        Environment::ThreadManager::environment_threads[(uintptr_t)Ev] = Ctx->EthreadHostPtr;
+        Environment::ThreadManager::environment_threads[(uintptr_t)ThreadId] = Ctx->EthreadHostPtr;
+    }
+
+    std::lock_guard<std::mutex> Lock(ThreadLock);
+    ThreadByIdMap[ThreadId] = Ctx;
+    gSnapshotThreads.push_back(Ctx);
+    if (ThreadId >= NextThreadId) {
+        NextThreadId = ThreadId + 1ULL;
+    }
 }

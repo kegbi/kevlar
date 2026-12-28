@@ -823,6 +823,8 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("KeQueryLogicalProcessorRelationship", h_KeQueryLogicalProcessorRelationship);
     Provider::AddFuncImpl("KeRegisterBoundCallback", h_KeRegisterBoundCallback);
     Provider::AddFuncImpl("KeDeregisterBoundCallback", h_KeDeregisterBoundCallback);
+    Provider::AddFuncImpl("KeRegisterNmiCallback", h_KeRegisterNmiCallback);
+    Provider::AddFuncImpl("KeDeregisterNmiCallback", h_KeDeregisterNmiCallback);
 
     Provider::AddFuncImpl("IoUnregisterPlugPlayNotification", h_IoUnregisterPlugPlayNotification);
     Provider::AddFuncImpl("IoRegisterDeviceInterface", h_IoRegisterDeviceInterface);

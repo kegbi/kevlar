@@ -37,11 +37,20 @@ struct BoundCallbackEntry {
     uint64_t RoutineUc = 0;
 };
 
+struct NmiCallbackEntry {
+    uint64_t HandleUc = 0;
+    uint64_t RoutineUc = 0;
+    uint64_t ContextUc = 0;
+};
+
 std::mutex gAffinityLock;
 std::unordered_map<uint64_t, ThreadCpuAffinityState> gThreadAffinityMap;
 
 std::mutex gBoundCbLock;
 std::vector<BoundCallbackEntry> gBoundCallbacks;
+
+std::mutex gNmiCbLock;
+std::vector<NmiCallbackEntry> gNmiCallbacks;
 
 uc_engine* GetActiveAffinityEngine() {
     auto* Uc = UnicornThread::GetCurrentEngine();
@@ -377,4 +386,97 @@ void KeResetAffinityAndBoundState() {
         std::lock_guard<std::mutex> Guard(gBoundCbLock);
         gBoundCallbacks.clear();
     }
+    {
+        std::lock_guard<std::mutex> Guard(gNmiCbLock);
+        gNmiCallbacks.clear();
+    }
+}
+
+PVOID h_KeRegisterNmiCallback(PVOID CallbackRoutine, PVOID Context) {
+    if (!CallbackRoutine)
+        return nullptr;
+    uc_engine* Uc = GetActiveAffinityEngine();
+    if (!Uc)
+        return nullptr;
+    uint64_t HandleUc = UnicornMem::AllocatePoolWithTag(Uc, 24, 'mNeK');
+    if (!HandleUc)
+        return nullptr;
+    if (auto* HostPtr = (uint64_t*)UnicornMem::UcToHost(HandleUc)) {
+        HostPtr[0] = 0x4E4D4943424B564BULL; // 'KVKBIMN'
+        HostPtr[1] = (uint64_t)CallbackRoutine;
+        HostPtr[2] = (uint64_t)Context;
+    }
+    {
+        std::lock_guard<std::mutex> Guard(gNmiCbLock);
+        gNmiCallbacks.push_back(NmiCallbackEntry{ HandleUc, (uint64_t)CallbackRoutine, (uint64_t)Context });
+    }
+    KevlarTelemetry::RecordCallback("NmiCallback", (uint64_t)CallbackRoutine, HandleUc, "registered");
+    Logger::Log("{GRN}\tKeRegisterNmiCallback: fn=%p ctx=%p -> handle=0x%llx{RESET}\n",
+        CallbackRoutine, Context, HandleUc);
+    return (PVOID)HandleUc;
+}
+
+NTSTATUS h_KeDeregisterNmiCallback(PVOID Handle) {
+    if (!Handle)
+        return (NTSTATUS)0xC0000008L;
+    const uint64_t HandleUc = (uint64_t)Handle;
+    bool Found = false;
+    {
+        std::lock_guard<std::mutex> Guard(gNmiCbLock);
+        for (auto It = gNmiCallbacks.begin(); It != gNmiCallbacks.end(); ++It) {
+            if (It->HandleUc == HandleUc) {
+                gNmiCallbacks.erase(It);
+                Found = true;
+                break;
+            }
+        }
+    }
+    if (!Found)
+        return (NTSTATUS)0xC0000008L;
+    if (UnicornMem::IsTracked(HandleUc)) {
+        UnicornMem::FreePool(GetActiveAffinityEngine(), HandleUc);
+    }
+    Logger::Log("{CYN}\tKeDeregisterNmiCallback: handle=0x%llx -> STATUS_SUCCESS{RESET}\n", HandleUc);
+    return STATUS_SUCCESS;
+}
+
+bool KeDispatchNmiCallbacks(bool InitialHandled, uint32_t* OutInvokedCount) {
+    std::vector<NmiCallbackEntry> Copy;
+    {
+        std::lock_guard<std::mutex> Guard(gNmiCbLock);
+        Copy = gNmiCallbacks;
+    }
+    bool Handled = InitialHandled;
+    uint32_t Invoked = 0;
+    for (const auto& Ent : Copy) {
+        uint64_t RawRet = 0;
+        if (!UnicornEmu::InvokeGuestFunction(
+                Ent.RoutineUc, Ent.ContextUc, Handled ? 1ULL : 0ULL, 0, 0, 2, &RawRet, 15u /*HIGH_LEVEL*/)) {
+            continue;
+        }
+        Invoked++;
+        if ((RawRet & 0xFFu) != 0) Handled = true;
+        KevlarTelemetry::RecordCallback("NmiCallback", Ent.RoutineUc, (uint32_t)(RawRet & 0xFFu), "executed");
+    }
+    if (OutInvokedCount) *OutInvokedCount = Invoked;
+    return Handled;
+}
+
+void KeExportNmiCallbacksSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> Guard(gNmiCbLock);
+    for (const auto& Ent : gNmiCallbacks) {
+        char Buf[160] = {};
+        snprintf(Buf, sizeof(Buf), "nmi_cb\t0x%llx\t0x%llx\t0x%llx\n",
+            (unsigned long long)Ent.HandleUc,
+            (unsigned long long)Ent.RoutineUc,
+            (unsigned long long)Ent.ContextUc);
+        Out << Buf;
+    }
+}
+
+void KeImportNmiCallbackSnapshotRow(uint64_t HandleUc, uint64_t RoutineUc, uint64_t ContextUc) {
+    if (!HandleUc || !RoutineUc)
+        return;
+    std::lock_guard<std::mutex> Guard(gNmiCbLock);
+    gNmiCallbacks.push_back(NmiCallbackEntry{ HandleUc, RoutineUc, ContextUc });
 }

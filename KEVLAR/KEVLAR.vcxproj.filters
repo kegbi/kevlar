@@ -363,6 +363,9 @@
     <ClCompile Include="api\io\flt_filter.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
+    <ClCompile Include="api\io\flt_snapshot.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
     <ClCompile Include="api\io\flt_comm_and_context.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
@@ -535,6 +538,9 @@
       <Filter>host\snapshot</Filter>
     </ClCompile>
     <ClCompile Include="host\snapshot\kevlar_replay_ob.cpp">
+      <Filter>host\snapshot</Filter>
+    </ClCompile>
+    <ClCompile Include="host\snapshot\kevlar_replay_sys.cpp">
       <Filter>host\snapshot</Filter>
     </ClCompile>
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp">

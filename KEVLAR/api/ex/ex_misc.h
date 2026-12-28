@@ -40,6 +40,8 @@ NTSTATUS h_ZwQueryTimerResolution(PULONG MaximumResolution, PULONG MinimumResolu
 NTSTATUS h_ZwQuerySystemTime(PLARGE_INTEGER SystemTime);
 NTSTATUS h_ZwSetSystemTime(PLARGE_INTEGER SystemTime, PLARGE_INTEGER PreviousTime);
 void ExResetTimerSubsystem();
+void ExExportTimerSnapshot(std::ostream& Out);
+void ExImportTimerSnapshotRow(uint64_t TimerUc, uint64_t CallbackUc, uint64_t ContextUc, uint32_t Attributes);
 NTSTATUS h_ExRegisterExtension(uint64_t OutExtensionPtrUc, uint32_t RegistrationVersion, uint64_t RegistrationInfoUc);
 void h_ExUnregisterExtension(uint64_t ExtensionUc);
 NTSTATUS h_KseRegisterShim(uint64_t ShimUc, uint64_t DriverObjectUc, uint64_t ContextUc);

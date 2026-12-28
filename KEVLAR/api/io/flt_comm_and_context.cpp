@@ -4,8 +4,10 @@
 #include "api/ob/ob_directory.h"
 #include "host/config/kevlar_telemetry.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <ostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -801,6 +803,51 @@ NTSTATUS DispatchPortDisconnect(const std::wstring& PortName, uint64_t ClientPor
 } // namespace FltMgr
 
 namespace FltDetail {
+
+void ExportPortsSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> Guard(gFltPortMu);
+    char Buf[256] = {};
+    for (const auto& [PortUc, St] : gFltServerPorts) {
+        snprintf(Buf, sizeof(Buf), "flt_port\t0x%llx\t0x%llx\t0x%llx\t0x%llx\t0x%llx\t0x%llx\t%d\t",
+            (unsigned long long)PortUc,
+            (unsigned long long)St.FilterUc,
+            (unsigned long long)St.ServerPortCookie,
+            (unsigned long long)St.ConnectNotifyCb,
+            (unsigned long long)St.DisconnectNotifyCb,
+            (unsigned long long)St.MessageNotifyCb,
+            St.MaxConnections);
+        Out << Buf << EncodeWideHexFlt(St.PortName) << "\n";
+    }
+}
+
+void ImportPortSnapshotRow(uint64_t ServerPortUc, uint64_t FilterUc, uint64_t Cookie,
+    uint64_t ConnectCb, uint64_t DisconnectCb, uint64_t MessageCb, int32_t MaxConn, const std::string& HexPortName)
+{
+    if (!ServerPortUc) return;
+    {
+        std::lock_guard<std::mutex> Guard(gFltPortMu);
+        FltServerPortState St;
+        St.ServerPortUc = ServerPortUc;
+        St.FilterUc = FilterUc;
+        St.PortName = DecodeWideHexFlt(HexPortName);
+        St.ServerPortCookie = Cookie;
+        St.ConnectNotifyCb = ConnectCb;
+        St.DisconnectNotifyCb = DisconnectCb;
+        St.MessageNotifyCb = MessageCb;
+        St.MaxConnections = (MaxConn > 0) ? MaxConn : 1;
+        gFltServerPorts[ServerPortUc] = std::move(St);
+    }
+    if (FilterUc) {
+        std::lock_guard<std::mutex> Guard(gFltStateMu);
+        auto Fit = gFltFilters.find(FilterUc);
+        if (Fit != gFltFilters.end()) {
+            auto& V = Fit->second.ServerPorts;
+            if (std::find(V.begin(), V.end(), ServerPortUc) == V.end()) {
+                V.push_back(ServerPortUc);
+            }
+        }
+    }
+}
 
 void RegisterCommAndContextExports() {
     RegisterFltExport("FltCreateCommunicationPort", (PVOID)h_FltCreateCommunicationPort);

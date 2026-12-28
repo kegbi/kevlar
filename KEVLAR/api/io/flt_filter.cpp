@@ -809,35 +809,6 @@ PVOID h_FltGetRoutineAddress(const char* FltRoutineName) {
     return (PVOID)It->second;
 }
 
-void FltExportSnapshot(std::ostream& Out) {
-    std::lock_guard<std::mutex> Guard(gFltStateMu);
-    char Buf[160] = {};
-    for (const auto& [FilterUc, Ent] : gFltFilters) {
-        snprintf(Buf, sizeof(Buf), "flt\t0x%llx\t0x%llx\t0x%x\n",
-            (unsigned long long)FilterUc,
-            (unsigned long long)Ent.UnloadCallbackUc,
-            Ent.UnloadInvoked ? 1u : 0u);
-        Out << Buf;
-    }
-}
-
-void FltImportSnapshotRow(uint64_t FilterUc, uint64_t UnloadCallbackUc, bool UnloadInvoked) {
-    if (!FilterUc) return;
-    {
-        std::lock_guard<std::mutex> Guard(gFltStateMu);
-        FltFilterState St;
-        St.FilterUc = FilterUc;
-        St.UnloadCallbackUc = UnloadCallbackUc;
-        St.UnloadInvoked = UnloadInvoked;
-        gFltFilters[FilterUc] = std::move(St);
-    }
-    KevlarTelemetry::RecordFltFilter(FilterUc);
-}
-
-void FltResetSnapshotState() {
-    FltMgr::ResetAll();
-}
-
 namespace FltMgr {
 
 OpDispatchResult DispatchOperation(uint8_t MajorFunction, uint8_t MinorFunction, uint32_t Flags, const std::wstring& FilePath) {

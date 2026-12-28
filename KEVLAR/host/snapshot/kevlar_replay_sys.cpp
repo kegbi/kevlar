@@ -1,0 +1,171 @@
+#include "host/snapshot/kevlar_snapshot_internal.h"
+#include "host/config/kevlar_telemetry.h"
+#include "api/ke/ke_misc.h"
+#include "api/ke/ke_timer.h"
+#include "api/ob/cm_callback.h"
+#include "core/exec/timing_spoof.h"
+#include "core/memory/unicorn_memory.h"
+#include <Logger/Logger.h>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace KevlarSnapshot::detail {
+namespace {
+
+std::vector<uint8_t> ParseSysHexBytes(const std::string& Hex) {
+    std::vector<uint8_t> Out;
+    for (size_t I = 0; I + 1 < Hex.size();) {
+        if (Hex[I] == ' ' || Hex[I] == '\t') { I++; continue; }
+        char ByteStr[3] = { Hex[I], Hex[I + 1], 0 };
+        Out.push_back((uint8_t)strtoul(ByteStr, nullptr, 16));
+        I += 2;
+    }
+    return Out;
+}
+
+std::wstring ToWideAsciiSys(const std::string& S) {
+    std::wstring W;
+    W.reserve(S.size());
+    for (char C : S) W.push_back((wchar_t)(unsigned char)C);
+    return W;
+}
+
+} // namespace
+
+bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq) {
+    if (Op != "fire_cm_callback" && Op != "fire_nmi" && Op != "fire_bound_callback" &&
+        Op != "tick_timers" && Op != "flush_dpcs") {
+        return false;
+    }
+
+    LARGE_INTEGER T0, T1;
+    QueryPerformanceCounter(&T0);
+    KevlarTelemetry::IoctlReplayRecord Rec;
+    Rec.Op = Op;
+
+    if (Op == "fire_cm_callback") {
+        if (!CmCallbackManager::HasRegisteredCallbacks()) {
+            Rec.Status = (uint32_t)STATUS_NOT_IMPLEMENTED;
+            Rec.HasOutputU32 = true;
+            Rec.OutputU32 = Rec.Status;
+        } else {
+            std::string Action = OpObj.GetString("action");
+            if (Action.empty()) Action = "open_key";
+            std::string PathStr = OpObj.GetString("path");
+            if (PathStr.empty()) PathStr = "\\Registry\\Machine\\Software\\Test";
+            std::string ValNameStr = OpObj.GetString("value_name");
+            if (ValNameStr.empty()) ValNameStr = "TestValue";
+            std::wstring WPath = ToWideAsciiSys(PathStr);
+            std::wstring WValName = ToWideAsciiSys(ValNameStr);
+            ACCESS_MASK DesiredAccess = (ACCESS_MASK)OpObj.GetU64Or("desired_access", 0x20019ULL);
+            ULONG ValueType = (ULONG)OpObj.GetU64Or("value_type", 4ULL);
+            auto InBytes = ParseSysHexBytes(OpObj.GetString("in_hex"));
+            if (Action == "set_value" && InBytes.empty()) {
+                InBytes.assign(4u, 0u);
+            }
+
+            const HANDLE SynthKeyHandle = (HANDLE)0x000000007C000001ULL;
+            CmCallbackManager::CmPreResult Pre;
+            NTSTATUS FinalStatus = STATUS_SUCCESS;
+
+            if (Action == "create_key" || Action == "open_key") {
+                bool IsCreate = (Action == "create_key");
+                Pre = CmCallbackManager::NotifyPreCreateOrOpenKeyEx(IsCreate, WPath.c_str(), DesiredAccess);
+                FinalStatus = Pre.ShouldAbort()
+                    ? Pre.Status
+                    : CmCallbackManager::NotifyPostCreateOrOpenKeyEx(Pre, SynthKeyHandle, WPath, STATUS_SUCCESS);
+            } else if (Action == "set_value") {
+                Pre = CmCallbackManager::NotifyPreSetValueKey(
+                    SynthKeyHandle, WPath, WValName, 0, ValueType,
+                    InBytes.empty() ? nullptr : InBytes.data(), (ULONG)InBytes.size());
+                FinalStatus = Pre.ShouldAbort()
+                    ? Pre.Status
+                    : CmCallbackManager::NotifyPostSetValueKey(Pre, STATUS_SUCCESS);
+            } else if (Action == "query_value") {
+                uint64_t InfoUc = UnicornMem::AllocatePoolWithTag(Uc, 0x100u, 'qCmR');
+                uint64_t ResLenUc = UnicornMem::AllocatePoolWithTag(Uc, 4u, 'lCmR');
+                if (InfoUc) {
+                    if (auto* P = UnicornMem::UcToHost(InfoUc)) memset(P, 0, 0x100u);
+                }
+                if (ResLenUc) {
+                    if (auto* P = (uint32_t*)UnicornMem::UcToHost(ResLenUc)) *P = 0;
+                }
+                Pre = CmCallbackManager::NotifyPreQueryValueKey(
+                    SynthKeyHandle, WPath, WValName, 2u /*KeyValuePartialInformation*/, InfoUc, 0x100u, ResLenUc);
+                FinalStatus = Pre.ShouldAbort()
+                    ? Pre.Status
+                    : CmCallbackManager::NotifyPostQueryValueKey(Pre, STATUS_SUCCESS);
+                if (InfoUc && UnicornMem::IsTracked(InfoUc)) UnicornMem::FreePool(Uc, InfoUc);
+                if (ResLenUc && UnicornMem::IsTracked(ResLenUc)) UnicornMem::FreePool(Uc, ResLenUc);
+            } else if (Action == "delete_value") {
+                Pre = CmCallbackManager::NotifyPreDeleteValueKey(SynthKeyHandle, WPath, WValName);
+                FinalStatus = Pre.ShouldAbort()
+                    ? Pre.Status
+                    : CmCallbackManager::NotifyPostDeleteValueKey(Pre, STATUS_SUCCESS);
+            } else if (Action == "delete_key") {
+                Pre = CmCallbackManager::NotifyPreDeleteKey(SynthKeyHandle, WPath);
+                FinalStatus = Pre.ShouldAbort()
+                    ? Pre.Status
+                    : CmCallbackManager::NotifyPostDeleteKey(Pre, STATUS_SUCCESS);
+            } else {
+                FinalStatus = STATUS_INVALID_PARAMETER;
+            }
+
+            Rec.Status = (uint32_t)FinalStatus;
+            Rec.Information = (Pre.Kind == CmCallbackManager::CmPreKind::Bypass)
+                ? 2ULL
+                : (Pre.Kind == CmCallbackManager::CmPreKind::Error ? 1ULL : 0ULL);
+            Rec.HasOutputU32 = true;
+            Rec.OutputU32 = (uint32_t)FinalStatus;
+            Logger::Log("{GRN}[REPLAY] fire_cm_callback: action=%s path=%s val=%s -> status=0x%08x kind=%llu{RESET}\n",
+                Action.c_str(), PathStr.c_str(), ValNameStr.c_str(),
+                (unsigned)Rec.Status, (unsigned long long)Rec.Information);
+        }
+    } else if (Op == "fire_nmi") {
+        bool DummyFound = false;
+        bool InitialHandled = OpObj.GetBoolOrInt("handled", false, DummyFound);
+        uint32_t InvokedCount = 0;
+        bool FinalHandled = KeDispatchNmiCallbacks(InitialHandled, &InvokedCount);
+        Rec.Status = (InvokedCount > 0) ? 0u : (uint32_t)STATUS_NOT_IMPLEMENTED;
+        Rec.Information = ((uint64_t)InvokedCount << 32) | (FinalHandled ? 1ULL : 0ULL);
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = FinalHandled ? 1u : 0u;
+        Logger::Log("{GRN}[REPLAY] fire_nmi: invoked=%u handled=%d -> status=0x%08x{RESET}\n",
+            InvokedCount, FinalHandled ? 1 : 0, (unsigned)Rec.Status);
+    } else if (Op == "fire_bound_callback") {
+        uint32_t Res = KeDispatchBoundCallbacks();
+        Rec.Status = 0u;
+        Rec.Information = (uint64_t)Res;
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = Res;
+        Logger::Log("{GRN}[REPLAY] fire_bound_callback -> result=%u{RESET}\n", Res);
+    } else if (Op == "tick_timers") {
+        int64_t Delta100Ns = 0;
+        if (OpObj.Contains("delta_100ns")) {
+            Delta100Ns = (int64_t)OpObj.GetU64Or("delta_100ns", 0ULL);
+        } else {
+            int64_t Ms = (int64_t)OpObj.GetU64Or("ms", 100ULL);
+            Delta100Ns = Ms * 10000LL;
+        }
+        DWORD WaitMs = (DWORD)OpObj.GetU64Or("wait_ms", 500ULL);
+        AdvanceVirtualSleep100Ns(Delta100Ns);
+        KeDrainDueTimersOnClockAdvance(WaitMs);
+        Rec.Status = 0u;
+        Rec.Information = (uint64_t)Delta100Ns;
+        Logger::Log("{GRN}[REPLAY] tick_timers: delta_100ns=%lld wait_ms=%u{RESET}\n",
+            (long long)Delta100Ns, (unsigned)WaitMs);
+    } else if (Op == "flush_dpcs") {
+        h_KeFlushQueuedDpcs();
+        Rec.Status = 0u;
+        Logger::Log("{GRN}[REPLAY] flush_dpcs -> OK{RESET}\n");
+    }
+
+    QueryPerformanceCounter(&T1);
+    Rec.ElapsedMs = (double)(T1.QuadPart - T0.QuadPart) * 1000.0 / (double)Freq.QuadPart;
+    KevlarTelemetry::RecordIoctlReplay(Rec);
+    return true;
+}
+
+} // namespace KevlarSnapshot::detail

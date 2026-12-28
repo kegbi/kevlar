@@ -1,5 +1,6 @@
 #pragma once
 #include "include/common.h"
+#include <iosfwd>
 
 BOOLEAN h_KeSetTimer(_KTIMER* Timer, LARGE_INTEGER DueTime, _KDPC* Dpc);
 void h_KeInitializeTimer(_KTIMER* Timer);
@@ -21,3 +22,5 @@ bool KeHasActiveVirtualTimers();
 void KeNotifyTimerVirtualClockAdvanced();
 void KeDrainDueTimersOnClockAdvance(DWORD MaxWaitMs = 250);
 void KeDrainAllTimersAndDpcs(DWORD MaxWaitMs = 2000);
+void KeExportTimerSnapshot(std::ostream& Out);
+void KeImportTimerSnapshotRow(uint64_t TimerUc, uint64_t DpcUc, uint32_t IsSysTime, int64_t VirtDeadline100Ns, int64_t Period100Ns);

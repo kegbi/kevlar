@@ -685,6 +685,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
         if (detail::TryHandleFltReplayOp(Uc, Op, OpObj, Freq)) continue;
         if (detail::TryHandleNetReplayOp(Uc, Op, OpObj, Freq)) continue;
         if (detail::TryHandleObReplayOp(Uc, Op, OpObj, Freq)) continue;
+        if (detail::TryHandleSysReplayOp(Uc, Op, OpObj, Freq)) continue;
 
         if (Op == "patch_drv") {
             uint64_t Rva = OpObj.GetU64Or("rva", 0ULL);
