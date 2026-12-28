@@ -298,7 +298,10 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 std::string Narrow = OpObj.GetString("image_name");
                 if (!Narrow.empty()) ImgStr = std::wstring(Narrow.begin(), Narrow.end());
                 std::wstring DosImg = (ImgStr.rfind(L"\\??\\", 0) == 0) ? ImgStr.substr(4) : ImgStr;
-                std::wstring CmdStr = L"\"" + DosImg + L"\"";
+                std::string CmdNarrow = OpObj.GetString("command_line");
+                std::wstring CmdStr = CmdNarrow.empty()
+                    ? (L"\"" + DosImg + L"\"")
+                    : std::wstring(CmdNarrow.begin(), CmdNarrow.end());
                 if (ImgStr.size() > 220) ImgStr.resize(220);
                 if (CmdStr.size() > 220) CmdStr.resize(220);
                 memcpy(HostNotify + 0x80, ImgStr.c_str(), (ImgStr.size() + 1) * sizeof(wchar_t));
