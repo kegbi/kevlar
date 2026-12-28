@@ -512,6 +512,16 @@ NTSTATUS h_NtTraceControl(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS h_EtwEnableTrace(
+    ULONG Enable,
+    ULONG EnableFlag,
+    ULONG EnableLevel,
+    PVOID ControlGuid,
+    uint64_t TraceHandle) {
+    (void)Enable; (void)EnableFlag; (void)EnableLevel; (void)ControlGuid; (void)TraceHandle;
+    return STATUS_SUCCESS;
+}
+
 } // namespace
 
 namespace EtwTrace {
@@ -529,6 +539,7 @@ void RegisterEtwTraceExports() {
     Provider::AddFuncImpl("EtwActivityIdControl", h_EtwActivityIdControl);
     Provider::AddFuncImpl("EtwRegisterClassicProvider", h_EtwRegisterClassicProvider);
     Provider::AddFuncImpl("EtwUnregisterClassicProvider", h_EtwUnregisterClassicProvider);
+    Provider::AddFuncImpl("EtwEnableTrace", h_EtwEnableTrace);
     Provider::AddFuncImpl("NtTraceControl", h_NtTraceControl);
     Provider::AddFuncImpl("ZwTraceControl", h_NtTraceControl);
 }

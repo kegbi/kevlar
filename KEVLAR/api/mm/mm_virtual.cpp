@@ -33,6 +33,9 @@ BOOLEAN h_MmIsAddressValid(PVOID VirtualAddress) {
     if (BlockedByPte || GuestPageTables::IsEnginePageBlockedByGuestPte(Uc, Va))
         return FALSE;
 
+    if (GuestPageTables::IsSelfRefVa(Va))
+        return GuestPageTables::ResolveSelfRefVa(Uc, Va) != nullptr ? TRUE : FALSE;
+
     if (UnicornMem::IsTracked(Va))
         return TRUE;
     if (ProcessVmManager::ResolveVaToHostPtr(Va) != nullptr)

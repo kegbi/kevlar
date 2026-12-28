@@ -46,3 +46,5 @@ void ExImportTimerSnapshotRow(uint64_t TimerUc, uint64_t CallbackUc, uint64_t Co
 NTSTATUS h_ExRegisterExtension(uint64_t OutExtensionPtrUc, uint32_t RegistrationVersion, uint64_t RegistrationInfoUc);
 void h_ExUnregisterExtension(uint64_t ExtensionUc);
 NTSTATUS h_KseRegisterShim(uint64_t ShimUc, uint64_t DriverObjectUc, uint64_t ContextUc);
+PVOID h_FirstEntrySList(PVOID ListHead);
+void h_ExCleanupRundownProtectionCacheAware(PVOID RunRefCacheAware);

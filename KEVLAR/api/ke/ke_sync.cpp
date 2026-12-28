@@ -2,6 +2,8 @@
 #include "ke_sync.h"
 #include "ke_misc.h"
 #include "api/rtl/crt_string.h"
+#include "core/memory/guest_page_tables.h"
+#include "host/config/kevlar_telemetry.h"
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
@@ -563,8 +565,271 @@ void KeAbandonThreadMutants(uint64_t ExitingEthreadUc) {
     }
 }
 
-void h_KeCapturePersistentThreadState(PVOID Thread, ULONG BugCheckCode, ULONG BugCheckParameter1, ULONG BugCheckParameter2, ULONG BugCheckParameter3, ULONG BugCheckParameter4, PVOID Context) {
-    Logger::Log("{GRY}\tKeCapturePersistentThreadState: thread=%p bugcheck=0x%x{RESET}\n", Thread, BugCheckCode);
+ULONG h_KeCapturePersistentThreadState(
+    PVOID Context,
+    PVOID Thread,
+    ULONG BugCheckCode,
+    ULONG_PTR BugCheckParameter1,
+    ULONG_PTR BugCheckParameter2,
+    ULONG_PTR BugCheckParameter3,
+    ULONG_PTR BugCheckParameter4,
+    PVOID DumpHeader) {
+    Logger::Log("{GRY}\tKeCapturePersistentThreadState: ctx=%p thread=%p bugcheck=0x%x dumpHdr=%p{RESET}\n",
+        Context, Thread, BugCheckCode, DumpHeader);
+
+    const uint64_t DumpHeaderUc = (uint64_t)(uintptr_t)DumpHeader;
+    if (!DumpHeaderUc) {
+        return 0;
+    }
+
+    uint8_t* DumpHost = (uint8_t*)UnicornMem::UcToHost(DumpHeaderUc);
+    if (!DumpHost) {
+        return 0;
+    }
+
+    constexpr uint64_t kMaxDumpSize = 0x40000ULL;
+    uint64_t Span = 0;
+    while (Span < kMaxDumpSize) {
+        const uint64_t CurVa = DumpHeaderUc + Span;
+        const uint64_t PageRem = 0x1000ULL - (CurVa & 0xFFFULL);
+        const uint64_t Step = (kMaxDumpSize - Span < PageRem) ? (kMaxDumpSize - Span) : PageRem;
+        uint8_t* CurHost = (uint8_t*)UnicornMem::UcToHost(CurVa);
+        if (!CurHost || CurHost != DumpHost + Span) {
+            break;
+        }
+        if (Step > 1 && (uint8_t*)UnicornMem::UcToHost(CurVa + Step - 1ULL) != DumpHost + Span + Step - 1ULL) {
+            break;
+        }
+        Span += Step;
+    }
+    if (Span < 0x1000ULL) {
+        return 0;
+    }
+
+    auto WriteU32 = [&](uint64_t Off, uint32_t Val) {
+        if (Off + sizeof(Val) <= Span) memcpy(DumpHost + Off, &Val, sizeof(Val));
+    };
+    auto WriteU64 = [&](uint64_t Off, uint64_t Val) {
+        if (Off + sizeof(Val) <= Span) memcpy(DumpHost + Off, &Val, sizeof(Val));
+    };
+    auto MeasureContigHost = [](uint64_t Va, uint64_t MaxLen) -> const uint8_t* {
+        if (!Va) return nullptr;
+        const uint8_t* Base = (const uint8_t*)UnicornMem::ResolveGuestToHost(Va);
+        if (!Base) return nullptr;
+        return Base;
+    };
+    auto CopyGuestSpan = [&](uint64_t SrcVa, uint64_t DstOff, uint64_t Len, uc_engine* Uc) -> bool {
+        if (!SrcVa || DstOff + Len > Span) return false;
+        const uint8_t* Base = (const uint8_t*)UnicornMem::ResolveGuestToHost(SrcVa);
+        if (Base && (const uint8_t*)UnicornMem::ResolveGuestToHost(SrcVa + Len - 1ULL) == Base + Len - 1ULL) {
+            memcpy(DumpHost + DstOff, Base, (size_t)Len);
+            return true;
+        }
+        if (Uc && uc_mem_read(Uc, SrcVa, DumpHost + DstOff, (size_t)Len) == UC_ERR_OK) {
+            return true;
+        }
+        return false;
+    };
+
+    const uint64_t FillEnd = (Span < 0x2000ULL) ? Span : 0x2000ULL;
+    const uint32_t PageSig = 0x45474150u; // 'PAGE'
+    for (uint64_t Off = 0; Off + 4 <= FillEnd; Off += 4) {
+        memcpy(DumpHost + Off, &PageSig, sizeof(PageSig));
+    }
+    if (Span > FillEnd) {
+        memset(DumpHost + FillEnd, 0, (size_t)(Span - FillEnd));
+    }
+
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+
+    const uint64_t ThreadUc = Thread ? (uint64_t)(uintptr_t)Thread : UnicornThread::GetCurrentEthreadUc();
+    const uint8_t* ThreadHost = MeasureContigHost(ThreadUc, 0x798ULL);
+    uint64_t ProcUc = 0;
+    if (ThreadHost && (const uint8_t*)UnicornMem::ResolveGuestToHost(ThreadUc + 0xBFULL) == ThreadHost + 0xBFULL) {
+        memcpy(&ProcUc, ThreadHost + 0xB8, sizeof(ProcUc));
+    }
+    if (!ProcUc) ProcUc = EPROCESS_BASE_UC;
+
+    const uint8_t* ProcHost = MeasureContigHost(ProcUc, 0x840ULL);
+    uint64_t DirTableBase = 0;
+    if (ProcHost && (const uint8_t*)UnicornMem::ResolveGuestToHost(ProcUc + 0x2FULL) == ProcHost + 0x2FULL) {
+        memcpy(&DirTableBase, ProcHost + 0x28, sizeof(DirTableBase));
+        DirTableBase &= ~0xFFFULL;
+    }
+    if (!DirTableBase && Uc) {
+        uint64_t Cr3 = 0;
+        if (uc_reg_read(Uc, UC_X86_REG_CR3, &Cr3) == UC_ERR_OK) {
+            DirTableBase = Cr3 & ~0xFFFULL;
+        }
+    }
+    if (!DirTableBase) DirTableBase = 0x1AD000ULL;
+
+    uint64_t NtosBaseUc = 0;
+    uint64_t NtosSize = 0;
+    const uint8_t* NtosHost = nullptr;
+    uint64_t KdbgRva = 0;
+    uint32_t KdbgSize = 0x3A0u;
+    uint64_t PsActiveProcessHeadUc = 0;
+    uint64_t PfnDatabaseVal = 0;
+
+    for (const auto& Mod : UnicornEmu::MappedSysMods) {
+        if (_stricmp(Mod.Name.c_str(), "ntoskrnl.exe") != 0) continue;
+        NtosBaseUc = Mod.UcBase;
+        NtosSize = Mod.Size;
+        NtosHost = (const uint8_t*)UnicornMem::UcToHost(Mod.UcBase);
+        if (Mod.Pe && NtosHost) {
+            const uint64_t CaptureRva = Mod.Pe->GetExport(std::string("KeCapturePersistentThreadState"));
+            if (CaptureRva && CaptureRva < Mod.Size) {
+                const uint64_t ScanEnd = (CaptureRva + 0x400ULL < Mod.Size) ? (CaptureRva + 0x400ULL) : Mod.Size;
+                for (uint64_t Off = CaptureRva; Off + 14 <= ScanEnd; ++Off) {
+                    const uint8_t* P = NtosHost + Off;
+                    // lea rax, [rip+disp32]; mov [rbx+0x80], rax
+                    if (!KdbgRva && P[0] == 0x48 && P[1] == 0x8D && P[2] == 0x05 &&
+                        P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x83 &&
+                        P[10] == 0x80 && P[11] == 0x00 && P[12] == 0x00 && P[13] == 0x00) {
+                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
+                        if (Target > 0 && (uint64_t)Target < Mod.Size) {
+                            KdbgRva = (uint64_t)Target;
+                            for (uint64_t K = 14; K + 10 <= 38 && Off + K + 10 <= ScanEnd; ++K) {
+                                const uint8_t* S = NtosHost + Off + K;
+                                // mov dword ptr [rbx+0x2074], imm32
+                                if (S[0] == 0xC7 && S[1] == 0x83 &&
+                                    S[2] == 0x74 && S[3] == 0x20 && S[4] == 0x00 && S[5] == 0x00) {
+                                    uint32_t ParsedSize = 0;
+                                    memcpy(&ParsedSize, S + 6, sizeof(ParsedSize));
+                                    if (ParsedSize >= 0x200u && ParsedSize <= 0x1000u) {
+                                        KdbgSize = ParsedSize;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // lea rax, [rip+disp32]; mov [rbx+0x28], rax (PsActiveProcessHead)
+                    if (!PsActiveProcessHeadUc && Off + 11 <= ScanEnd &&
+                        P[0] == 0x48 && P[1] == 0x8D && P[2] == 0x05 &&
+                        P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x28) {
+                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
+                        if (Target > 0 && (uint64_t)Target < Mod.Size) {
+                            PsActiveProcessHeadUc = NtosBaseUc + (uint64_t)Target;
+                        }
+                    }
+                    // mov rax, [rip+disp32]; mov [rbx+0x18], rax (MmPfnDatabase)
+                    if (!PfnDatabaseVal && Off + 11 <= ScanEnd &&
+                        P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
+                        P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x18) {
+                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
+                        if (Target > 0 && (uint64_t)Target + 8 <= Mod.Size) {
+                            memcpy(&PfnDatabaseVal, NtosHost + (uint64_t)Target, sizeof(PfnDatabaseVal));
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    const uint64_t LoadedModListUc = (uint64_t)Environment::PsLoadedModuleList;
+    const uint64_t EffectivePfnBase = PfnDatabaseVal ? PfnDatabaseVal : 0xFFFFFA8000000000ULL;
+    const uint64_t ContextUc = (uint64_t)(uintptr_t)Context;
+    uint64_t ContextRip = 0;
+
+    WriteU32(0x000, 0x45474150u); // 'PAGE'
+    WriteU32(0x004, 0x34365544u); // 'DU64' -> "PAGEDU64"
+    WriteU32(0x008, 0xFu);
+    WriteU32(0x00C, KevlarTelemetry::GetEffectiveOsVersion().Build & 0xFFFFu);
+    WriteU64(0x010, DirTableBase);
+    WriteU64(0x018, EffectivePfnBase);
+    WriteU64(0x020, LoadedModListUc);
+    WriteU64(0x028, PsActiveProcessHeadUc);
+    WriteU32(0x030, 0x8664u);
+    WriteU32(0x034, (uint32_t)KevlarGlobal::GetVirtualProcessorCount());
+    WriteU32(0x038, BugCheckCode);
+    WriteU64(0x040, (uint64_t)BugCheckParameter1);
+    WriteU64(0x048, (uint64_t)BugCheckParameter2);
+    WriteU64(0x050, (uint64_t)BugCheckParameter3);
+    WriteU64(0x058, (uint64_t)BugCheckParameter4);
+    WriteU64(0x080, KdbgRva ? (NtosBaseUc + KdbgRva) : (DumpHeaderUc + 0x2080ULL));
+
+    if (CopyGuestSpan(ContextUc, 0x348ULL, 0x4D0ULL, Uc)) {
+        memcpy(&ContextRip, DumpHost + 0x348ULL + 0xF8ULL, sizeof(ContextRip));
+    }
+
+    WriteU32(0xF00, 0x80000003u);
+    WriteU32(0xF04, 1u);
+    WriteU64(0xF08, 0ULL);
+    WriteU64(0xF10, ContextRip);
+    WriteU32(0xF18, 0u);
+    WriteU32(0xF98, 4u); // DUMP_TYPE_TRIAGE
+    WriteU64(0xFA0, kMaxDumpSize);
+
+    uint64_t SystemTime = 0;
+    uint64_t InterruptTime = 0;
+    if (const uint8_t* Kusd = (const uint8_t*)UnicornMem::UcToHost(KUSD_BASE_UC)) {
+        memcpy(&InterruptTime, Kusd + 0x08, sizeof(InterruptTime));
+        memcpy(&SystemTime, Kusd + 0x14, sizeof(SystemTime));
+    }
+    WriteU64(0xFA8, SystemTime);
+    WriteU64(0x1030, InterruptTime);
+    WriteU32(0x1038, 0x49Fu);
+    WriteU32(0x1050, 0x18u);
+
+    WriteU32(0x2000, 1u);
+    WriteU32(0x2004, (uint32_t)kMaxDumpSize);
+    WriteU32(0x2008, 0x3FFFCu);
+    WriteU32(0x200C, 0x348u);
+    WriteU32(0x2010, 0xF00u);
+    WriteU32(0x201C, 0x2420u);
+    WriteU32(0x2020, 0xF320u);
+    WriteU32(0x2024, 0xFB60u);
+    WriteU32(0x2070, 0x2080u);
+    WriteU32(0x2074, KdbgSize);
+
+    if (0x2080ULL + KdbgSize <= Span) {
+        if (KdbgRva && NtosHost && KdbgRva + KdbgSize <= NtosSize) {
+            memcpy(DumpHost + 0x2080ULL, NtosHost + KdbgRva, KdbgSize);
+        } else {
+            memset(DumpHost + 0x2080ULL, 0, KdbgSize);
+        }
+        WriteU32(0x2080ULL + 0x10ULL, 0x4742444Bu); // 'KDBG'
+        WriteU32(0x2080ULL + 0x14ULL, KdbgSize);
+        WriteU64(0x2080ULL + 0x18ULL, NtosBaseUc);
+        WriteU64(0x2080ULL + 0x48ULL, LoadedModListUc);
+        if (PsActiveProcessHeadUc) {
+            WriteU64(0x2080ULL + 0x50ULL, PsActiveProcessHeadUc);
+        }
+        if (KdbgSize >= 0x368u) {
+            WriteU64(0x2080ULL + 0x360ULL, GuestPageTables::kPteBaseVa);
+        }
+    }
+
+    if (Span >= 0x10300ULL) {
+        uint64_t KprcbUc = 0;
+        if (Uc) {
+            uint64_t GsBase = 0;
+            if (uc_reg_read(Uc, UC_X86_REG_GS_BASE, &GsBase) == UC_ERR_OK && GsBase >= 0xFFFF800000000000ULL) {
+                if (const uint8_t* KpcrHost = (const uint8_t*)UnicornMem::UcToHost(GsBase)) {
+                    memcpy(&KprcbUc, KpcrHost + 0x20, sizeof(KprcbUc));
+                }
+            }
+        }
+        if (!KprcbUc) KprcbUc = KPCR_BASE_UC + 0x180ULL;
+        CopyGuestSpan(KprcbUc, 0x2420ULL, 0xCF00ULL, Uc);
+        CopyGuestSpan(ProcUc, 0xF320ULL, 0x840ULL, Uc);
+        CopyGuestSpan(ThreadUc, 0xFB60ULL, 0x798ULL, Uc);
+    }
+
+    if (Span >= kMaxDumpSize) {
+        WriteU32(0x3FFFCULL, 0x44475254u); // 'TRGD'
+    }
+
+    Logger::Log("{GRN}\tKeCapturePersistentThreadState: wrote PAGEDU64 span=0x%llx cr3=0x%llx kdbgRva=0x%llx{RESET}\n",
+        (unsigned long long)Span, (unsigned long long)DirTableBase, (unsigned long long)KdbgRva);
+    return (ULONG)(Span >= kMaxDumpSize ? kMaxDumpSize : Span);
 }
 
 void h_KeLeaveCriticalRegionThread(_KTHREAD* A1) {
@@ -578,4 +843,41 @@ void h_KeLeaveCriticalRegionThread(_KTHREAD* A1) {
             KeNotifyThreadApcUnmasked((uint64_t)A1);
         }
     }
+}
+
+void h_KeGenericCallDpc(PVOID Routine, PVOID Context) {
+    if (!Routine) return;
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (!Uc) return;
+    uint64_t ScratchUc = UnicornMem::AllocatePoolWithTag(Uc, 0x80, 'cpDG');
+    auto* ScratchHost = ScratchUc ? (uint8_t*)UnicornMem::UcToHost(ScratchUc) : nullptr;
+    if (!ScratchUc || !ScratchHost) return;
+    memset(ScratchHost, 0, 0x80);
+    *(LONG*)(ScratchHost + 0x40) = 1; // Done counter
+    *(LONG*)(ScratchHost + 0x44) = 1; // Barrier counter
+    UnicornEmu::InvokeGuestFunction(
+        (uint64_t)(uintptr_t)Routine,
+        ScratchUc,
+        (uint64_t)(uintptr_t)Context,
+        ScratchUc + 0x40,
+        ScratchUc + 0x44,
+        4);
+    UnicornMem::FreePool(Uc, ScratchUc);
+}
+
+void h_KeSignalCallDpcDone(PVOID SystemArgument1) {
+    if (!SystemArgument1) return;
+    if (auto* HostDone = (volatile LONG*)UcPtr((LONG*)SystemArgument1)) {
+        InterlockedDecrement(HostDone);
+    }
+}
+
+BOOLEAN h_KeSignalCallDpcSynchronize(PVOID SystemArgument2) {
+    if (SystemArgument2) {
+        if (auto* HostBarrier = (volatile LONG*)UcPtr((LONG*)SystemArgument2)) {
+            InterlockedDecrement(HostBarrier);
+        }
+    }
+    return TRUE;
 }

@@ -697,6 +697,80 @@ void UnicornEmu::PatchSystemModuleExports() {
                 }
                 break;
             }
+            // Locate and initialize ntoskrnl!MmUnloadedDrivers (MM_UNLOADED_DRIVER[50] = 0x7D0 bytes)
+            // and MmLastUnloadedDriver via MiRememberUnloadedDriver's 'MmDT' pool allocation sequence.
+            if (PrimaryEngine) {
+                bool PatchedUnloaded = false;
+                for (WORD S = 0; S < Nt->FileHeader.NumberOfSections && !PatchedUnloaded; ++S) {
+                    if ((Section[S].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+                        continue;
+                    const uint64_t SecVa = Section[S].VirtualAddress;
+                    const uint64_t SecSize = max(Section[S].Misc.VirtualSize, Section[S].SizeOfRawData);
+                    if (SecVa >= Mod.Size || SecSize < 0x40 || SecVa + SecSize > Mod.Size)
+                        continue;
+                    const uint8_t* Code = HostBase + SecVa;
+                    for (uint64_t Off = 16; Off + 48 <= SecSize; ++Off) {
+                        // mov r8d, 'MmDT' (0x54446D4D)
+                        if (Code[Off] != 0x41 || Code[Off + 1] != 0xB8 ||
+                            Code[Off + 2] != 0x4D || Code[Off + 3] != 0x6D ||
+                            Code[Off + 4] != 0x44 || Code[Off + 5] != 0x54)
+                            continue;
+                        // Preceded within 16 bytes by mov edx, 0x7D0
+                        bool HasSize = false;
+                        for (uint64_t Back = 5; Back <= 16 && Back <= Off; ++Back) {
+                            const uint8_t* P = Code + (Off - Back);
+                            if (P[0] == 0xBA && P[1] == 0xD0 && P[2] == 0x07 && P[3] == 0x00 && P[4] == 0x00) {
+                                HasSize = true;
+                                break;
+                            }
+                        }
+                        if (!HasSize)
+                            continue;
+                        // Followed within 24 bytes by mov [rip+disp32], rax (48 89 05 <disp>)
+                        for (uint64_t Fwd = 6; Fwd <= 24 && Off + Fwd + 7 <= SecSize; ++Fwd) {
+                            const uint8_t* M = Code + (Off + Fwd);
+                            if (M[0] != 0x48 || M[1] != 0x89 || M[2] != 0x05)
+                                continue;
+                            const int32_t Disp = *(const int32_t*)(M + 3);
+                            const int64_t PtrRvaSigned = (int64_t)(SecVa + Off + Fwd + 7) + (int64_t)Disp;
+                            if (PtrRvaSigned <= 0 || (PtrRvaSigned & 7) != 0 || (uint64_t)PtrRvaSigned + 8 > Mod.Size)
+                                continue;
+                            const uint64_t PtrRva = (uint64_t)PtrRvaSigned;
+                            if (!IsRvaInWritableSection(HostBase, (uint32_t)PtrRva))
+                                continue;
+                            uint64_t UnloadedUc = UnicornMem::AllocateVariable(PrimaryEngine, 0x7D0, "MmUnloadedDrivers");
+                            void* UnloadedHost = UnloadedUc ? UnicornMem::UcToHost(UnloadedUc) : nullptr;
+                            if (UnloadedUc && UnloadedHost) {
+                                memset(UnloadedHost, 0, 0x7D0);
+                                *(uint64_t*)(HostBase + PtrRva) = UnloadedUc;
+                                uint64_t LastRva = 0;
+                                const uint64_t MovEnd = Off + Fwd + 7;
+                                for (uint64_t K = 0; K + 9 <= 48 && MovEnd + K + 9 <= SecSize; ++K) {
+                                    const uint8_t* C = Code + (MovEnd + K);
+                                    if (C[0] == 0x8B && C[1] == 0x05 &&
+                                        C[6] == 0x83 && C[7] == 0xF8 && C[8] == 0x32) {
+                                        const int32_t LDisp = *(const int32_t*)(C + 2);
+                                        const int64_t LRvaSigned = (int64_t)(SecVa + MovEnd + K + 6) + (int64_t)LDisp;
+                                        if (LRvaSigned > 0 && (LRvaSigned & 3) == 0 &&
+                                            (uint64_t)LRvaSigned + 4 <= Mod.Size &&
+                                            IsRvaInWritableSection(HostBase, (uint32_t)LRvaSigned)) {
+                                            LastRva = (uint64_t)LRvaSigned;
+                                            *(uint32_t*)(HostBase + LastRva) = 0u;
+                                        }
+                                        break;
+                                    }
+                                }
+                                Logger::Log("{CYN}  Patched MmUnloadedDrivers at RVA 0x%llx -> UC 0x%llx (MmLastUnloadedDriver RVA=0x%llx){RESET}\n",
+                                    (unsigned long long)PtrRva, (unsigned long long)UnloadedUc, (unsigned long long)LastRva);
+                                PatchedUnloaded = true;
+                            }
+                            break;
+                        }
+                        if (PatchedUnloaded)
+                            break;
+                    }
+                }
+            }
         }
     }
     ResolveNtoskrnlIat(PrimaryEngine);

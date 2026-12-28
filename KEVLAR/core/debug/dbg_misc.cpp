@@ -1,7 +1,10 @@
 #include "include/common.h"
 #include "dbg_misc.h"
 #include "core/debug/gdb_stub.h"
+#include "core/exception/seh_dispatch.h"
+#include "core/memory/unicorn_memory.h"
 #include "host/config/config.h"
+#include "host/providers/static_export_provider.h"
 #include "core/exec/unicorn_engine.h"
 #include <mutex>
 #include <unordered_map>
@@ -12,8 +15,42 @@ std::unordered_map<uint64_t, bool> gDbgFilterStates;
 } // namespace
 
 ULONG h_DbgPrompt(PCCH Prompt, PCH Response, ULONG Length) {
+    (void)Response;
+    (void)Length;
     auto HostPrompt = UcPtr(Prompt);
     Logger::Log("{MAG}\tDbgPrompt: \"%s\"{RESET}\n", HostPrompt ? HostPrompt : "(null)");
+    if (KdDebuggerEnabled == 0) {
+        uc_engine* Uc = UnicornThread::GetCurrentEngine();
+        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+        if (Uc) {
+            uint64_t OrigRsp = 0, OrigRip = 0, RetRip = 0;
+            if (uc_reg_read(Uc, UC_X86_REG_RSP, &OrigRsp) == UC_ERR_OK &&
+                uc_reg_read(Uc, UC_X86_REG_RIP, &OrigRip) == UC_ERR_OK &&
+                OrigRsp != 0) {
+                if (const auto* HostSp = (const uint64_t*)UnicornMem::UcToHost(OrigRsp)) {
+                    RetRip = *HostSp;
+                } else {
+                    uc_mem_read(Uc, OrigRsp, &RetRip, sizeof(RetRip));
+                }
+                if (RetRip != 0) {
+                    uint64_t UnwindRsp = OrigRsp + 8ULL;
+                    uint64_t ScopeRip = (RetRip > 0) ? (RetRip - 1ULL) : RetRip;
+                    uc_reg_write(Uc, UC_X86_REG_RSP, &UnwindRsp);
+                    uc_reg_write(Uc, UC_X86_REG_RIP, &ScopeRip);
+                    if (SehDispatch::DispatchException(Uc, 0x80000003u /*STATUS_BREAKPOINT*/, RetRip, 0)) {
+                        uint64_t TargetRip = 0;
+                        uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+                        UnicornEmu::GetPendingSehResume().Active = true;
+                        UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
+                        uc_emu_stop(Uc);
+                        return 0;
+                    }
+                    uc_reg_write(Uc, UC_X86_REG_RSP, &OrigRsp);
+                    uc_reg_write(Uc, UC_X86_REG_RIP, &OrigRip);
+                }
+            }
+        }
+    }
     return 0;
 }
 

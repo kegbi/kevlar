@@ -218,6 +218,55 @@ LONGLONG h_PsGetThreadCreateTime(_ETHREAD* Thread) {
     return (Val != 0) ? Val : GetBootSystemTime100Ns();
 }
 
+PVOID h_PsGetCurrentProcessWow64Process() {
+    return h_PsGetProcessWow64Process(h_PsGetCurrentProcess());
+}
+
+NTSTATUS h_PsGetThreadExitStatus(_ETHREAD* Thread) {
+    if (!Thread || !UcPtr(Thread))
+        return STATUS_INVALID_PARAMETER;
+    return (NTSTATUS)0x00000103L; // STATUS_PENDING
+}
+
+ULONG h_PsGetProcessSessionId(_EPROCESS* Process) {
+    if (!Process || h_PsIsSystemProcess(Process))
+        return 0u;
+    return 1u;
+}
+
+BOOLEAN h_PsIsProtectedProcessLight(_EPROCESS* Process) {
+    if (!Process) return FALSE;
+    auto* HostProc = UcPtr(Process);
+    if (!HostProc) return FALSE;
+    const uint32_t ProtOff = OsLayout::GetActiveKernelOffsets().EpProtection;
+    const uint8_t Prot = *((const uint8_t*)HostProc + ProtOff);
+    return ((Prot & 7u) == 1u) ? TRUE : FALSE;
+}
+
+NTSTATUS h_PsSetContextThread(_ETHREAD* Thread, PVOID ThreadContext, UCHAR Mode) {
+    (void)Mode;
+    if (!Thread || !UcPtr(Thread) || !ThreadContext || !UcPtr((uint8_t*)ThreadContext))
+        return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN h_ObFindHandleForObject(
+    _EPROCESS* Process,
+    PVOID Object,
+    PVOID ObjectType,
+    PVOID HandleInfo,
+    PHANDLE Handle) {
+    (void)Process;
+    (void)Object;
+    (void)ObjectType;
+    (void)HandleInfo;
+    if (Handle) {
+        if (auto* HostHandle = UcPtr(Handle))
+            *HostHandle = nullptr;
+    }
+    return FALSE;
+}
+
 } // namespace
 
 namespace ObSeExt {
@@ -227,6 +276,7 @@ void RegisterExports() {
     Provider::AddFuncImpl("ObReferenceObjectByPointerWithTag", h_ObReferenceObjectByPointerWithTag);
     Provider::AddFuncImpl("ObDereferenceObjectDeferDeleteWithTag", h_ObDereferenceObjectDeferDeleteWithTag);
     Provider::AddFuncImpl("ObCloseHandle", h_ObCloseHandle);
+    Provider::AddFuncImpl("ObFindHandleForObject", h_ObFindHandleForObject);
     Provider::AddFuncImpl("SeLocateProcessImageName", h_SeLocateProcessImageName);
     Provider::AddFuncImpl("SeAssignSecurity", h_SeAssignSecurity);
     Provider::AddFuncImpl("SeAssignSecurityEx", h_SeAssignSecurityEx);
@@ -235,6 +285,11 @@ void RegisterExports() {
     Provider::AddFuncImpl("PsIsProcessBeingDebugged", h_PsIsProcessBeingDebugged);
     Provider::AddFuncImpl("PsGetProcessSignatureLevel", h_PsGetProcessSignatureLevel);
     Provider::AddFuncImpl("PsGetThreadCreateTime", h_PsGetThreadCreateTime);
+    Provider::AddFuncImpl("PsGetCurrentProcessWow64Process", h_PsGetCurrentProcessWow64Process);
+    Provider::AddFuncImpl("PsGetThreadExitStatus", h_PsGetThreadExitStatus);
+    Provider::AddFuncImpl("PsGetProcessSessionId", h_PsGetProcessSessionId);
+    Provider::AddFuncImpl("PsIsProtectedProcessLight", h_PsIsProtectedProcessLight);
+    Provider::AddFuncImpl("PsSetContextThread", h_PsSetContextThread);
 }
 
 void ResetAll() {}

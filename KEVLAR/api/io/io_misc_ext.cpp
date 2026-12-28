@@ -558,6 +558,30 @@ NTSTATUS h_IoEnumerateDeviceObjectList(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS h_FsRtlQueryKernelEaFile(
+    PVOID FileObject,
+    PVOID ReturnedEaData,
+    ULONG Length,
+    BOOLEAN ReturnSingleEntry,
+    PVOID EaList,
+    ULONG EaListLength,
+    PULONG EaIndex,
+    BOOLEAN RestartScan,
+    PULONG LengthReturned) {
+    (void)FileObject; (void)ReturnedEaData; (void)Length; (void)ReturnSingleEntry;
+    (void)EaList; (void)EaListLength; (void)EaIndex; (void)RestartScan;
+    if (LengthReturned) {
+        if (auto* HostLen = UcPtr(LengthReturned))
+            *HostLen = 0;
+    }
+    return (NTSTATUS)0xC0000052L; // STATUS_NO_EAS_ON_FILE
+}
+
+NTSTATUS h_FsRtlSetKernelEaFile(PVOID FileObject, PVOID EaBuffer, ULONG Length) {
+    (void)FileObject; (void)EaBuffer; (void)Length;
+    return STATUS_SUCCESS;
+}
+
 } // namespace
 
 namespace IoMiscExt {
@@ -629,6 +653,8 @@ void RegisterExports() {
     Provider::AddFuncImpl("HalExamineMBR", h_HalExamineMBR);
     Provider::AddFuncImpl("IoEnumerateDeviceObjectList", h_IoEnumerateDeviceObjectList);
     Provider::AddFuncImpl("FsRtlIsTotalDeviceFailure", h_FsRtlIsTotalDeviceFailure);
+    Provider::AddFuncImpl("FsRtlQueryKernelEaFile", h_FsRtlQueryKernelEaFile);
+    Provider::AddFuncImpl("FsRtlSetKernelEaFile", h_FsRtlSetKernelEaFile);
 }
 
 void ResetAll() {

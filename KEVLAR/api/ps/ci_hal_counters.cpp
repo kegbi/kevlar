@@ -49,6 +49,68 @@ void h_CiFreePolicyInfo(PVOID PolicyInfo) {
     CiPolicy::FreePolicyInfo(Uc, (uint64_t)(uintptr_t)PolicyInfo);
 }
 
+static void WriteMinimalCiPolicyInfo(uc_engine* Uc, uint64_t PolicyInfoUc) {
+    if (!Uc || !PolicyInfoUc) return;
+    uint32_t CbSize = 0;
+    if (auto* HostPi = (uint8_t*)UnicornMem::UcToHost(PolicyInfoUc)) {
+        memcpy(&CbSize, HostPi, sizeof(CbSize));
+        if (CbSize < 0x10 || CbSize > 0x200) CbSize = 0x38;
+        memset(HostPi, 0, CbSize);
+        memcpy(HostPi, &CbSize, sizeof(CbSize));
+    } else {
+        uint8_t Buf[0x38] = {};
+        CbSize = 0x38;
+        memcpy(Buf, &CbSize, sizeof(CbSize));
+        UnicornMem::WriteGuestBytes(Uc, PolicyInfoUc, Buf, sizeof(Buf));
+    }
+}
+
+NTSTATUS h_CiCheckSignedFile(
+    PVOID DigestBuffer,
+    ULONG DigestSize,
+    ULONG DigestIdentifier,
+    PVOID WinCert,
+    ULONG SizeOfSecurityDirectory,
+    PVOID PolicyInfoForSigner,
+    PLARGE_INTEGER SigningTime,
+    PVOID PolicyInfoForTimestampingAuthority) {
+    (void)DigestBuffer; (void)DigestSize; (void)DigestIdentifier;
+    (void)WinCert; (void)SizeOfSecurityDirectory;
+    uc_engine* Uc = CurrentUc();
+    WriteMinimalCiPolicyInfo(Uc, (uint64_t)(uintptr_t)PolicyInfoForSigner);
+    if (PolicyInfoForTimestampingAuthority)
+        WriteMinimalCiPolicyInfo(Uc, (uint64_t)(uintptr_t)PolicyInfoForTimestampingAuthority);
+    if (SigningTime) {
+        if (auto* HostTime = UcPtr(SigningTime))
+            HostTime->QuadPart = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_CiVerifyHashInCatalog(
+    PVOID DigestBuffer,
+    ULONG DigestSize,
+    ULONG DigestIdentifier,
+    ULONG AlwaysZero,
+    ULONG SecureProcess,
+    ULONG AcceptRoots,
+    PVOID PolicyInfoForSigner,
+    PUNICODE_STRING CatalogName,
+    PLARGE_INTEGER SigningTime,
+    PVOID PolicyInfoForTimestampingAuthority) {
+    (void)DigestBuffer; (void)DigestSize; (void)DigestIdentifier;
+    (void)AlwaysZero; (void)SecureProcess; (void)AcceptRoots; (void)CatalogName;
+    uc_engine* Uc = CurrentUc();
+    WriteMinimalCiPolicyInfo(Uc, (uint64_t)(uintptr_t)PolicyInfoForSigner);
+    if (PolicyInfoForTimestampingAuthority)
+        WriteMinimalCiPolicyInfo(Uc, (uint64_t)(uintptr_t)PolicyInfoForTimestampingAuthority);
+    if (SigningTime) {
+        if (auto* HostTime = UcPtr(SigningTime))
+            HostTime->QuadPart = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS h_HalAllocateHardwareCounters(
     PVOID GroupAffinities,
     ULONG GroupCount,
@@ -95,6 +157,8 @@ namespace CiHalCounters {
 void RegisterExports() {
     RegisterWithPrefixes("CiValidateFileObject", "ci.dll!", "CI.dll!", h_CiValidateFileObject);
     RegisterWithPrefixes("CiFreePolicyInfo", "ci.dll!", "CI.dll!", h_CiFreePolicyInfo);
+    RegisterWithPrefixes("CiCheckSignedFile", "ci.dll!", "CI.dll!", h_CiCheckSignedFile);
+    RegisterWithPrefixes("CiVerifyHashInCatalog", "ci.dll!", "CI.dll!", h_CiVerifyHashInCatalog);
     RegisterWithPrefixes("HalAllocateHardwareCounters", "HAL.dll!", "hal.dll!", h_HalAllocateHardwareCounters);
     RegisterWithPrefixes("HalFreeHardwareCounters", "HAL.dll!", "hal.dll!", h_HalFreeHardwareCounters);
 }

@@ -26,7 +26,7 @@ DEFAULT_SYSTEM_MODULES = (
 )
 
 _PROVIDER_RE = re.compile(
-    r'(?:Add(?:Func|Data)Impl(?:Raw)?|RegisterFltExport|RegisterWdfExport|Register\w+Export)\s*\(\s*"([^"]+)"'
+    r'(?:Add(?:Func|Data)Impl(?:Raw)?|RegisterFltExport|RegisterWdfExport|RegisterWithPrefixes|Register\w+Export)\s*\(\s*"([^"]+)"'
 )
 _ASCII_API_RE = re.compile(
     rb"\b((?:Zw|Nt|Ke|Ex|Mm|Io|Ob|Ps|Rtl|Flt|Hal|Se|Cm|Ci|FsRtl|Cc|Po|Wm|Wmi|Etw|"

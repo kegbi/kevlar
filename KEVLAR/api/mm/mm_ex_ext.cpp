@@ -238,8 +238,161 @@ NTSTATUS h_ZwLoadDriver(PUNICODE_STRING DriverServiceName) {
 }
 
 NTSTATUS h_ZwUnloadDriver(PUNICODE_STRING DriverServiceName) {
-    (void)DriverServiceName;
-    return STATUS_PRIVILEGE_NOT_HELD;
+    if (!DriverServiceName)
+        return STATUS_INVALID_PARAMETER;
+    auto* HostUs = UcPtr(DriverServiceName);
+    if (!HostUs)
+        return STATUS_INVALID_PARAMETER;
+    std::wstring Name;
+    if (HostUs->Buffer && HostUs->Length > 0) {
+        if (const auto* HostBuf = UcPtr(HostUs->Buffer)) {
+            Name.assign(HostBuf, HostUs->Length / sizeof(wchar_t));
+        }
+    }
+    Logger::Log("{CYN}\tZwUnloadDriver: %ls -> STATUS_SUCCESS{RESET}\n", Name.c_str());
+    return STATUS_SUCCESS;
+}
+
+PVOID h_MmMapMemoryDumpMdl(PMDL MemoryDumpMdl) {
+    if (!MemoryDumpMdl) return nullptr;
+    auto* HostMdl = UcPtr(MemoryDumpMdl);
+    if (!HostMdl) return nullptr;
+    if (HostMdl->MappedSystemVa)
+        return HostMdl->MappedSystemVa;
+    return (PVOID)((uint64_t)(uintptr_t)HostMdl->StartVa + (uint64_t)HostMdl->ByteOffset);
+}
+
+NTSTATUS h_MmCreateSection(
+    PVOID* SectionObject,
+    ACCESS_MASK DesiredAccess,
+    OBJECT_ATTRIBUTES* ObjectAttributes,
+    PLARGE_INTEGER InputMaximumSize,
+    ULONG SectionPageProtection,
+    ULONG AllocationAttributes,
+    HANDLE FileHandle,
+    PVOID FileObject) {
+    (void)DesiredAccess; (void)ObjectAttributes; (void)InputMaximumSize;
+    (void)SectionPageProtection; (void)AllocationAttributes; (void)FileHandle; (void)FileObject;
+    if (!SectionObject) return STATUS_INVALID_PARAMETER;
+    auto* HostOut = UcPtr(SectionObject);
+    if (!HostOut) return STATUS_INVALID_PARAMETER;
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return (NTSTATUS)0xC0000001L;
+    uint64_t SecUc = UnicornMem::AllocatePoolWithTag(Uc, 0x80, 'ceSM');
+    if (!SecUc) return (NTSTATUS)0xC000009AL;
+    if (auto* SecHost = UnicornMem::UcToHost(SecUc))
+        memset(SecHost, 0, 0x80);
+    *HostOut = (PVOID)SecUc;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_MmMapViewInSessionSpace(PVOID Section, PVOID* MappedBase, PSIZE_T ViewSize) {
+    (void)Section;
+    if (!MappedBase || !ViewSize) return STATUS_INVALID_PARAMETER;
+    auto* HostMappedBase = UcPtr(MappedBase);
+    auto* HostViewSize = UcPtr(ViewSize);
+    if (!HostMappedBase || !HostViewSize) return STATUS_INVALID_PARAMETER;
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return (NTSTATUS)0xC0000001L;
+    constexpr SIZE_T kMaxView = 64u * 1024u * 1024u;
+    SIZE_T WantSize = (*HostViewSize != 0) ? *HostViewSize : 0x1000u;
+    if (WantSize > kMaxView) return (NTSTATUS)0xC0000018L; // STATUS_CONFLICTING_ADDRESSES
+    uint64_t ViewUc = UnicornMem::AllocatePoolWithTag(Uc, WantSize, 'wVmM');
+    if (!ViewUc) return (NTSTATUS)0xC000009AL;
+    if (auto* ViewHost = UnicornMem::UcToHost(ViewUc))
+        memset(ViewHost, 0, WantSize);
+    *HostMappedBase = (PVOID)ViewUc;
+    *HostViewSize = WantSize;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_MmUnmapViewInSessionSpace(PVOID MappedBase) {
+    if (!MappedBase) return STATUS_SUCCESS;
+    const uint64_t Addr = (uint64_t)(uintptr_t)MappedBase;
+    if (UnicornMem::IsTracked(Addr)) {
+        UnicornMem::FreePool(CurrentUc(), Addr);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_ZwQueryObject(
+    HANDLE Handle,
+    ULONG ObjectInformationClass,
+    PVOID ObjectInformation,
+    ULONG ObjectInformationLength,
+    PULONG ReturnLength) {
+    (void)Handle;
+    auto* HostRetLen = ReturnLength ? UcPtr(ReturnLength) : nullptr;
+    auto* HostInfo = ObjectInformation ? UcPtr((uint8_t*)ObjectInformation) : nullptr;
+
+    if (ObjectInformationClass == 0u) { // ObjectBasicInformation
+        constexpr ULONG kReq = 0x38u;
+        if (HostRetLen) *HostRetLen = kReq;
+        if (!HostInfo || ObjectInformationLength < kReq)
+            return (NTSTATUS)0xC0000004L; // STATUS_INFO_LENGTH_MISMATCH
+        memset(HostInfo, 0, kReq);
+        *(uint32_t*)(HostInfo + 0x04) = 0x001F0003u; // GrantedAccess
+        *(uint32_t*)(HostInfo + 0x08) = 1u;          // HandleCount
+        *(uint32_t*)(HostInfo + 0x0C) = 2u;          // PointerCount
+        return STATUS_SUCCESS;
+    }
+    if (ObjectInformationClass == 1u) { // ObjectNameInformation
+        const wchar_t kName[] = L"\\Device\\Null";
+        constexpr USHORT kNameBytes = (USHORT)(sizeof(kName) - sizeof(wchar_t));
+        constexpr ULONG kReq = (ULONG)(sizeof(UNICODE_STRING) + kNameBytes + sizeof(wchar_t));
+        if (HostRetLen) *HostRetLen = kReq;
+        if (!HostInfo || ObjectInformationLength < kReq)
+            return (NTSTATUS)0xC0000004L;
+        memset(HostInfo, 0, kReq);
+        auto* Us = (UNICODE_STRING*)HostInfo;
+        Us->Length = kNameBytes;
+        Us->MaximumLength = kNameBytes + sizeof(wchar_t);
+        Us->Buffer = (PWSTR)((uint64_t)(uintptr_t)ObjectInformation + sizeof(UNICODE_STRING));
+        memcpy(HostInfo + sizeof(UNICODE_STRING), kName, kNameBytes + sizeof(wchar_t));
+        return STATUS_SUCCESS;
+    }
+    if (ObjectInformationClass == 2u) { // ObjectTypeInformation
+        const wchar_t kTypeName[] = L"Object";
+        constexpr USHORT kTypeBytes = (USHORT)(sizeof(kTypeName) - sizeof(wchar_t));
+        constexpr ULONG kHdr = 0x68u;
+        constexpr ULONG kReq = kHdr + kTypeBytes + sizeof(wchar_t);
+        if (HostRetLen) *HostRetLen = kReq;
+        if (!HostInfo || ObjectInformationLength < kReq)
+            return (NTSTATUS)0xC0000004L;
+        memset(HostInfo, 0, kReq);
+        auto* Us = (UNICODE_STRING*)HostInfo;
+        Us->Length = kTypeBytes;
+        Us->MaximumLength = kTypeBytes + sizeof(wchar_t);
+        Us->Buffer = (PWSTR)((uint64_t)(uintptr_t)ObjectInformation + kHdr);
+        memcpy(HostInfo + kHdr, kTypeName, kTypeBytes + sizeof(wchar_t));
+        return STATUS_SUCCESS;
+    }
+
+    if (HostRetLen) *HostRetLen = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_ZwSetSystemInformation(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength) {
+    (void)SystemInformation;
+    Logger::Log("{GRY}\tZwSetSystemInformation: class=0x%x len=%u -> STATUS_SUCCESS{RESET}\n",
+        SystemInformationClass, SystemInformationLength);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_ZwDisplayString(PUNICODE_STRING String) {
+    std::wstring Text;
+    if (String) {
+        if (auto* HostUs = UcPtr(String); HostUs && HostUs->Buffer && HostUs->Length > 0) {
+            if (const auto* HostBuf = UcPtr(HostUs->Buffer)) {
+                Text.assign(HostBuf, HostUs->Length / sizeof(wchar_t));
+            }
+        }
+    }
+    Logger::Log("{CYN}\tZwDisplayString: %ls{RESET}\n", Text.c_str());
+    return STATUS_SUCCESS;
 }
 
 } // namespace
@@ -262,6 +415,10 @@ void RegisterExports() {
     Provider::AddFuncImpl("MmQuerySystemSize", h_MmQuerySystemSize);
     Provider::AddFuncImpl("MmSecureVirtualMemory", h_MmSecureVirtualMemory);
     Provider::AddFuncImpl("MmUnsecureVirtualMemory", h_MmUnsecureVirtualMemory);
+    Provider::AddFuncImpl("MmMapMemoryDumpMdl", h_MmMapMemoryDumpMdl);
+    Provider::AddFuncImpl("MmCreateSection", h_MmCreateSection);
+    Provider::AddFuncImpl("MmMapViewInSessionSpace", h_MmMapViewInSessionSpace);
+    Provider::AddFuncImpl("MmUnmapViewInSessionSpace", h_MmUnmapViewInSessionSpace);
     Provider::AddFuncImpl("ZwAllocateLocallyUniqueId", h_ZwAllocateLocallyUniqueId);
     Provider::AddFuncImpl("NtAllocateLocallyUniqueId", h_ZwAllocateLocallyUniqueId);
     Provider::AddFuncImpl("ZwQueryVolumeInformationFile", h_ZwQueryVolumeInformationFile);
@@ -274,6 +431,12 @@ void RegisterExports() {
     Provider::AddFuncImpl("NtLoadDriver", h_ZwLoadDriver);
     Provider::AddFuncImpl("ZwUnloadDriver", h_ZwUnloadDriver);
     Provider::AddFuncImpl("NtUnloadDriver", h_ZwUnloadDriver);
+    Provider::AddFuncImpl("ZwQueryObject", h_ZwQueryObject);
+    Provider::AddFuncImpl("NtQueryObject", h_ZwQueryObject);
+    Provider::AddFuncImpl("ZwSetSystemInformation", h_ZwSetSystemInformation);
+    Provider::AddFuncImpl("NtSetSystemInformation", h_ZwSetSystemInformation);
+    Provider::AddFuncImpl("ZwDisplayString", h_ZwDisplayString);
+    Provider::AddFuncImpl("NtDisplayString", h_ZwDisplayString);
 }
 
 void ResetAll() {

@@ -458,10 +458,21 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
         static DrvSelfReadFn DrvSelfReadPtr = OnDriverSelfRead;
 
         Err = uc_hook_add(Uc, &Hh, UC_HOOK_MEM_READ, (void*)DrvSelfReadPtr, nullptr,
-            DRIVER_BASE_UC, DRIVER_BASE_UC + 0x200000 - 1);
+            DRIVER_BASE_UC, DRIVER_BASE_UC + 0x1000 - 1);
         if (Err == UC_ERR_OK) {
-            Logger::Log("{CYN}Watchpoint: Driver self-reads (0x%llx - 0x%llx){RESET}\n",
-                DRIVER_BASE_UC, DRIVER_BASE_UC + 0x200000 - 1);
+            Logger::Log("{CYN}Watchpoint: Driver self-reads PE header (0x%llx - 0x%llx){RESET}\n",
+                DRIVER_BASE_UC, DRIVER_BASE_UC + 0x1000 - 1);
+        }
+        const uint64_t SelfIatLo = KevlarGlobal::LayoutSpans.IatStartRva;
+        const uint64_t SelfIatHi = KevlarGlobal::LayoutSpans.IatEndRva;
+        if (SelfIatHi > SelfIatLo) {
+            uc_hook HhIat;
+            Err = uc_hook_add(Uc, &HhIat, UC_HOOK_MEM_READ, (void*)DrvSelfReadPtr, nullptr,
+                DRIVER_BASE_UC + SelfIatLo, DRIVER_BASE_UC + SelfIatHi - 1);
+            if (Err == UC_ERR_OK) {
+                Logger::Log("{CYN}Watchpoint: Driver self-reads IAT (0x%llx - 0x%llx){RESET}\n",
+                    DRIVER_BASE_UC + SelfIatLo, DRIVER_BASE_UC + SelfIatHi - 1);
+            }
         }
 
         RipRingIdx = 0;

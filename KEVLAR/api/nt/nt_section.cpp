@@ -319,13 +319,12 @@ NTSTATUS SectionHandleManager::OpenNamedSection(const wchar_t* Name, ACCESS_MASK
         }
     }
 
-    if ((DesiredAccess & kSectionWriteMask) != 0) {
-        Logger::Log("{YEL}\tOpenNamedSection blocked write/extend access 0x%08x on non-guest section %ls{RESET}\n",
-            (uint32_t)DesiredAccess, Name);
-        return (NTSTATUS)0xC0000022L; // STATUS_ACCESS_DENIED
-    }
-
     if (_wcsicmp(Name, L"\\Device\\PhysicalMemory") == 0) {
+        if ((DesiredAccess & kSectionWriteMask) != 0) {
+            Logger::Log("{YEL}\tOpenNamedSection blocked write/extend access 0x%08x on non-guest section %ls{RESET}\n",
+                (uint32_t)DesiredAccess, Name);
+            return (NTSTATUS)0xC0000022L; // STATUS_ACCESS_DENIED
+        }
         std::lock_guard<std::mutex> Lock(SectionHandleMutex);
         uint64_t Handle = SectionHandleCounter++;
         SectionHandleMap[Handle] = SectionHandleMeta{ 0, nullptr, nullptr, L"\\device\\physicalmemory", L"\\Device\\PhysicalMemory", true, true };
@@ -341,6 +340,12 @@ NTSTATUS SectionHandleManager::OpenNamedSection(const wchar_t* Name, ACCESS_MASK
     }
     if (DllBaseName && DllBaseName[0] != L'\0') {
         std::wstring HostDllPath = GetHostSystem32FilePathW(DllBaseName);
+        if (GetFileAttributesW(HostDllPath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            (DesiredAccess & kSectionWriteMask) != 0) {
+            Logger::Log("{YEL}\tOpenNamedSection blocked write/extend access 0x%08x on non-guest section %ls{RESET}\n",
+                (uint32_t)DesiredAccess, Name);
+            return (NTSTATUS)0xC0000022L; // STATUS_ACCESS_DENIED
+        }
         HANDLE HFile = CreateFileW(
             HostDllPath.c_str(),
             GENERIC_READ,

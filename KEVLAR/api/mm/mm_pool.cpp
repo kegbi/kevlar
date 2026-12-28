@@ -2,6 +2,7 @@
 #include "mm_pool.h"
 #include "mm_virtual.h"
 #include "api/nt/nt_memory.h"
+#include "core/memory/guest_page_tables.h"
 #include <atomic>
 
 void* hM_AllocPool(uint32_t pooltype, size_t size);
@@ -67,18 +68,27 @@ unsigned long long h_MmGetPhysicalAddress(uint64_t BaseAddress) {
         Logger::Log("{BLU}\tGetting Physical address for %llx{RESET}\n", BaseAddress);
     }
 
-    if (!h_MmIsAddressValid((PVOID)BaseAddress)) {
+    const uint64_t CanonVa = (uint64_t)(((int64_t)(BaseAddress << 16)) >> 16);
+    if (!h_MmIsAddressValid((PVOID)CanonVa)) {
         if (VerbosePhysLog) {
             Logger::Log("{GRY}\tReturn : 0 (invalid VA){RESET}\n");
         }
         return 0;
     }
 
-    uint64_t PageVa = BaseAddress & ~0xFFFULL;
-    uint64_t ByteOff = BaseAddress & 0xFFFULL;
-    void* HostPagePtr = ProcessVmManager::ResolveVaToHostPtr(PageVa);
+    uint64_t PageVa = CanonVa & ~0xFFFULL;
+    uint64_t ByteOff = CanonVa & 0xFFFULL;
+    void* HostPagePtr = nullptr;
+    if (GuestPageTables::IsSelfRefVa(PageVa)) {
+        uc_engine* Uc = UnicornThread::GetCurrentEngine();
+        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+        HostPagePtr = GuestPageTables::ResolveSelfRefVa(Uc, PageVa);
+    }
     if (!HostPagePtr) {
-        HostPagePtr = ProcessVmManager::ResolveVaToHostPtr(BaseAddress);
+        HostPagePtr = ProcessVmManager::ResolveVaToHostPtr(PageVa);
+    }
+    if (!HostPagePtr) {
+        HostPagePtr = ProcessVmManager::ResolveVaToHostPtr(CanonVa);
         if (HostPagePtr) {
             HostPagePtr = (void*)((uintptr_t)HostPagePtr & ~0xFFFULL);
         }

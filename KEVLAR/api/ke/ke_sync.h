@@ -34,6 +34,17 @@ void h_KeLeaveCriticalRegionThread(_KTHREAD* A1);
 void h_KeInitializeSemaphore(PVOID Semaphore, LONG Count, LONG Limit);
 LONG h_KeReleaseSemaphore(PVOID Semaphore, LONG Increment, LONG Adjustment, BOOLEAN Wait);
 LONG h_KeReadStateSemaphore(PVOID Semaphore);
-void h_KeCapturePersistentThreadState(PVOID Thread, ULONG BugCheckCode, ULONG BugCheckParameter1, ULONG BugCheckParameter2, ULONG BugCheckParameter3, ULONG BugCheckParameter4, PVOID Context);
+ULONG h_KeCapturePersistentThreadState(
+    PVOID Context,
+    PVOID Thread,
+    ULONG BugCheckCode,
+    ULONG_PTR BugCheckParameter1,
+    ULONG_PTR BugCheckParameter2,
+    ULONG_PTR BugCheckParameter3,
+    ULONG_PTR BugCheckParameter4,
+    PVOID DumpHeader);
 bool KeOnDispatcherObjectAcquired(uint64_t ObjectUc, bool WasAbandoned = false);
 void KeAbandonThreadMutants(uint64_t ExitingEthreadUc);
+void h_KeGenericCallDpc(PVOID Routine, PVOID Context);
+void h_KeSignalCallDpcDone(PVOID SystemArgument1);
+BOOLEAN h_KeSignalCallDpcSynchronize(PVOID SystemArgument2);

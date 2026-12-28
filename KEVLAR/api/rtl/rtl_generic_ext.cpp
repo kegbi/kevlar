@@ -798,6 +798,68 @@ PVOID h_RtlEnumerateGenericTableLikeADirectory(
     return Found ? (PVOID)(Found + kAvlHdrBytes) : nullptr;
 }
 
+PVOID h_RtlImageDirectoryEntryToData(PVOID Base, BOOLEAN MappedAsImage, USHORT DirectoryEntry, PULONG Size) {
+    auto* HostSize = Size ? UcPtr(Size) : nullptr;
+    if (HostSize) *HostSize = 0;
+    if (!Base) return nullptr;
+
+    const auto* HostBase = (const uint8_t*)UcPtr((uint8_t*)Base);
+    if (!HostBase) return nullptr;
+
+    const auto* Dos = (const IMAGE_DOS_HEADER*)HostBase;
+    if (Dos->e_magic != IMAGE_DOS_SIGNATURE || Dos->e_lfanew <= 0 || Dos->e_lfanew > 0x100000)
+        return nullptr;
+
+    const uint8_t* NtRaw = HostBase + Dos->e_lfanew;
+    if (*(const uint32_t*)NtRaw != IMAGE_NT_SIGNATURE)
+        return nullptr;
+
+    const auto* FileHdr = (const IMAGE_FILE_HEADER*)(NtRaw + 4);
+    const uint8_t* OptRaw = NtRaw + 4 + sizeof(IMAGE_FILE_HEADER);
+    const uint16_t Magic = *(const uint16_t*)OptRaw;
+    uint32_t NumDirs = 0;
+    const IMAGE_DATA_DIRECTORY* Dirs = nullptr;
+    if (Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        const auto* Opt64 = (const IMAGE_OPTIONAL_HEADER64*)OptRaw;
+        NumDirs = Opt64->NumberOfRvaAndSizes;
+        Dirs = Opt64->DataDirectory;
+    } else if (Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        const auto* Opt32 = (const IMAGE_OPTIONAL_HEADER32*)OptRaw;
+        NumDirs = Opt32->NumberOfRvaAndSizes;
+        Dirs = Opt32->DataDirectory;
+    } else {
+        return nullptr;
+    }
+
+    if (DirectoryEntry >= NumDirs)
+        return nullptr;
+    const uint32_t DirRva = Dirs[DirectoryEntry].VirtualAddress;
+    const uint32_t DirSize = Dirs[DirectoryEntry].Size;
+    if (DirRva == 0 || DirSize == 0)
+        return nullptr;
+
+    if (HostSize) *HostSize = DirSize;
+    if (MappedAsImage) {
+        return (PVOID)((uint64_t)(uintptr_t)Base + DirRva);
+    }
+
+    const auto* Sec = (const IMAGE_SECTION_HEADER*)(OptRaw + FileHdr->SizeOfOptionalHeader);
+    for (uint16_t I = 0; I < FileHdr->NumberOfSections; ++I) {
+        const uint32_t Va = Sec[I].VirtualAddress;
+        const uint32_t Span = (Sec[I].SizeOfRawData > Sec[I].Misc.VirtualSize)
+            ? Sec[I].SizeOfRawData
+            : Sec[I].Misc.VirtualSize;
+        if (DirRva >= Va && DirRva < Va + Span) {
+            const uint32_t Delta = DirRva - Va;
+            if (Delta >= Sec[I].SizeOfRawData)
+                return nullptr;
+            const uint32_t FileOff = Sec[I].PointerToRawData + Delta;
+            return (PVOID)((uint64_t)(uintptr_t)Base + FileOff);
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 namespace RtlGenericExt {
@@ -829,6 +891,7 @@ void RegisterExports() {
     Provider::AddFuncImpl("RtlInsertElementGenericTableFullAvl", h_RtlInsertElementGenericTableFullAvl);
     Provider::AddFuncImpl("RtlLookupFirstMatchingElementGenericTableAvl", h_RtlLookupFirstMatchingElementGenericTableAvl);
     Provider::AddFuncImpl("RtlEnumerateGenericTableLikeADirectory", h_RtlEnumerateGenericTableLikeADirectory);
+    Provider::AddFuncImpl("RtlImageDirectoryEntryToData", h_RtlImageDirectoryEntryToData);
 }
 
 void ResetAll() {}

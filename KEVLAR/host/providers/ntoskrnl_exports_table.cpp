@@ -858,4 +858,9 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("MmIsVerifierEnabled", h_MmIsVerifierEnabled);
     Provider::AddFuncImpl("VfIsVerificationEnabled", h_VfIsVerificationEnabled);
     Provider::AddFuncImpl("RtlPcToFileHeader", h_RtlPcToFileHeader);
+    Provider::AddFuncImpl("KeGenericCallDpc", h_KeGenericCallDpc);
+    Provider::AddFuncImpl("KeSignalCallDpcDone", h_KeSignalCallDpcDone);
+    Provider::AddFuncImpl("KeSignalCallDpcSynchronize", h_KeSignalCallDpcSynchronize);
+    Provider::AddFuncImpl("FirstEntrySList", h_FirstEntrySList);
+    Provider::AddFuncImpl("ExCleanupRundownProtectionCacheAware", h_ExCleanupRundownProtectionCacheAware);
 }

@@ -479,3 +479,15 @@ uint32_t ExFireNamedSystemCallback(const std::wstring& Name, PVOID Argument1, PV
     h_ExNotifyCallback((PVOID)CoUc, Argument1, Argument2);
     return RegCount;
 }
+
+PVOID h_FirstEntrySList(PVOID ListHead) {
+    if (!ListHead) return nullptr;
+    const auto* HostHead = (const uint8_t*)UcPtr((uint8_t*)ListHead);
+    if (!HostHead) return nullptr;
+    const uint64_t Region = *(const uint64_t*)(HostHead + 8);
+    return (PVOID)(Region & ~0xFULL);
+}
+
+void h_ExCleanupRundownProtectionCacheAware(PVOID RunRefCacheAware) {
+    (void)RunRefCacheAware;
+}
