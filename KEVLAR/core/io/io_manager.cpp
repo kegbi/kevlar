@@ -355,7 +355,12 @@ void WaitForIrpDispatchCompletion(
     // Timeout while dispatch routine itself was still executing
     Logger::Log("{YEL}IoManager: IRP 0x%llx timed out after %u ms{RESET}\n", IrpUcAddr, TimeoutMs);
     if (DispatchThread) {
+        DispatchThread->ForceAbort.store(true, std::memory_order_release);
+        DispatchThread->Terminated.store(true, std::memory_order_release);
         if (DispatchThread->Engine) uc_emu_stop(DispatchThread->Engine);
+        if (DispatchThread->HostThreadId != 0) {
+            UnicornEmu::StopTransientEnginesForOsTid(DispatchThread->HostThreadId);
+        }
         if (DispatchThread->HostThread) WaitForSingleObject(DispatchThread->HostThread, 500);
     }
     h_IoCancelIrp((PVOID)IrpUcAddr);

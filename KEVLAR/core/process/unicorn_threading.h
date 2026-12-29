@@ -16,6 +16,7 @@ struct _ETHREAD;
 struct ThreadContext {
     uc_engine* Engine = nullptr;
     HANDLE HostThread = nullptr;
+    DWORD HostThreadId = 0;
     uint64_t ThreadId = 0;
     uint64_t StackBase = 0;
     uint64_t StackSize = 0;
@@ -30,6 +31,7 @@ struct ThreadContext {
     std::atomic<bool> HideFromDebugger{ false };
     NTSTATUS ExitStatus = 0;
     std::atomic<bool> Terminated{ false };
+    std::atomic<bool> ForceAbort{ false };
     std::atomic<bool> Finished{ false };
     bool Running = false;
 };
@@ -59,6 +61,7 @@ ThreadContext* CreateEx(uint64_t StartRoutine, uint64_t Arg1, uint64_t Arg2, uin
 void Resume(ThreadContext* Ctx);
 void Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus);
 ThreadContext* GetCurrent();
+bool IsCurrentForceAborted();
 ThreadContext* FindByThreadId(uint64_t ThreadId);
 _ETHREAD* GetCurrentEthread();
 uint64_t GetCurrentEthreadUc();

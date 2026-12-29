@@ -97,7 +97,7 @@ static void AutoPopulateBcdElement(const std::wstring& LocalRegPath, const wchar
 }
 
 NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes) {
-    auto HostHandle = UcPtr(KeyHandle);
+    if (!KeyHandle || !UcPtr(KeyHandle)) return (NTSTATUS)0xC000000DL;
     OBJECT_ATTRIBUTES LocalOa; UNICODE_STRING LocalName;
     TranslateObjAttr(ObjectAttributes, LocalOa, LocalName);
 
@@ -107,12 +107,17 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
     NTSTATUS PathSt = ResolveRegPathChecked(ObjectAttributes, PathStr, FullPath);
     if (PathSt < 0) return PathSt;
     const wchar_t* ResolvedPath = FullPath.empty() ? PathStr : FullPath.c_str();
-    if (!HostHandle) return (NTSTATUS)0xC000000DL;
 
     auto CmPre = CmCallbackManager::NotifyPreCreateOrOpenKeyEx(false, ResolvedPath, DesiredAccess);
     if (CmPre.ShouldAbort()) return CmPre.Status;
+    if (UnicornThread::IsCurrentForceAborted()) return (NTSTATUS)0xC0000120L; // STATUS_CANCELLED
     std::wstring NtKeyPathStr = ResolvedPath ? std::wstring(ResolvedPath) : L"";
 
+    auto WriteKeyHandle = [&](HANDLE Val) {
+        UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)KeyHandle, &Val, sizeof(Val));
+    };
+
+    HANDLE OutHandle = nullptr;
     std::wstring PreCheckPath = ResolvedPath ? VirtualReg::NtRegPathToLocalW(ResolvedPath) : L"";
     if (ResolvedPath) {
         if (!PreCheckPath.empty() && VirtualReg::IsKeyDeleted(PreCheckPath)) {
@@ -120,16 +125,18 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
             return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, nullptr, NtKeyPathStr, (NTSTATUS)0xC0000034);
         }
         if (!PreCheckPath.empty() && PreferLocalDirKey(ResolvedPath, PreCheckPath)) {
-            *HostHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+            OutHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+            WriteKeyHandle(OutHandle);
             Logger::Log("  {GRN}VReg: preferring local key with values %ls{RESET}\n", PreCheckPath.c_str());
             Logger::Log("  {YEL}Open key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-            return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+            return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
         }
         if (KevlarGlobal::DisableTpm && IsTpmRegistryKeyPath(ResolvedPath)) {
             if (!PreCheckPath.empty() && VirtualReg::KeyExistsLocally(PreCheckPath)) {
-                *HostHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+                OutHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+                WriteKeyHandle(OutHandle);
                 Logger::Log("  {YEL}Open key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
             }
             Logger::Log("  {YEL}Open key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0xC0000034u);
             return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, nullptr, NtKeyPathStr, (NTSTATUS)0xC0000034);
@@ -146,10 +153,10 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
     }
 
     ACCESS_MASK HostAccess = (DesiredAccess & ~(KEY_WRITE | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER | KEY_CREATE_SUB_KEY | KEY_SET_VALUE)) | KEY_READ;
-    auto Ret = __NtRoutine("NtOpenKey", HostHandle, HostAccess, &LocalOa);
-    if (Ret == 0 && HostHandle && *HostHandle) {
-        HandleManager::RegisterOwnedHostHandle(*HostHandle);
-        if (!PreCheckPath.empty()) VRegHandleManager::TrackHostHandlePath(*HostHandle, PreCheckPath);
+    auto Ret = __NtRoutine("NtOpenKey", &OutHandle, HostAccess, &LocalOa);
+    if (Ret == 0 && OutHandle) {
+        HandleManager::RegisterOwnedHostHandle(OutHandle);
+        if (!PreCheckPath.empty()) VRegHandleManager::TrackHostHandlePath(OutHandle, PreCheckPath);
     }
 
     if (Ret != 0 && ResolvedPath) {
@@ -157,7 +164,7 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
         if (!LocalRegPath.empty()) {
             if (VirtualReg::KeyExistsLocally(LocalRegPath)) {
                 Logger::Log("  {GRN}VReg: found local key %ls{RESET}\n", LocalRegPath.c_str());
-                *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                 Ret = 0;
             } else if (Ret == (NTSTATUS)0xC0000034 && _wcsnicmp(ResolvedPath, L"\\Registry\\Machine\\BCD", 21) == 0) {
                 std::error_code Ec;
@@ -165,7 +172,7 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
                 if (!Ec) {
                     Logger::Log("  {GRN}VReg: auto-created BCD key %ls{RESET}\n", LocalRegPath.c_str());
                     AutoPopulateBcdElement(LocalRegPath, ResolvedPath);
-                    *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                    OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                     Ret = 0;
                 }
             } else if (Ret == (NTSTATUS)0xC0000034 && _wcsnicmp(ResolvedPath, L"\\Registry\\User\\", 15) == 0) {
@@ -173,15 +180,19 @@ NTSTATUS h_ZwOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIB
                 std::filesystem::create_directories(VirtualReg::ToLongFsPathW(LocalRegPath), Ec);
                 if (!Ec) {
                     Logger::Log("  {GRN}VReg: auto-created User key %ls{RESET}\n", LocalRegPath.c_str());
-                    *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                    OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                     Ret = 0;
                 }
             }
         }
     }
 
+    if (Ret >= 0) {
+        WriteKeyHandle(OutHandle);
+    }
+
     Logger::Log("  {YEL}Open key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath ? ResolvedPath : L"(null)", Ret);
-    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, (Ret >= 0 && HostHandle) ? *HostHandle : nullptr, NtKeyPathStr, Ret);
+    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, (Ret >= 0) ? OutHandle : nullptr, NtKeyPathStr, Ret);
 }
 
 NTSTATUS h_ZwFlushKey(PHANDLE KeyHandle) {
@@ -209,6 +220,8 @@ NTSTATUS h_ZwSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG Titl
     std::wstring NtKeyPath = RegPath.empty() ? L"" : VirtualReg::LocalRegPathToNtPath(RegPath);
     auto CmPre = CmCallbackManager::NotifyPreSetValueKey(KeyHandle, NtKeyPath, ValNameStr, TitleIndex, Type, HostData, DataSize);
     if (CmPre.ShouldAbort()) return CmPre.Status;
+    if (UnicornThread::IsCurrentForceAborted()) return (NTSTATUS)0xC0000120L; // STATUS_CANCELLED
+    HostData = UcPtr(Data);
 
     NTSTATUS St = (NTSTATUS)0xC0000008L; // STATUS_INVALID_HANDLE
     if (!RegPath.empty()) {
@@ -584,11 +597,9 @@ NTSTATUS h_ZwDeleteValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName) {
 NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes,
     ULONG TitleIndex, PUNICODE_STRING Class, ULONG CreateOptions, PULONG Disposition) {
     (void)TitleIndex; (void)Class; (void)CreateOptions;
-    auto HostHandle = UcPtr(KeyHandle);
-    if (!HostHandle) return (NTSTATUS)0xC000000D;
+    if (!KeyHandle || !UcPtr(KeyHandle)) return (NTSTATUS)0xC000000D;
     OBJECT_ATTRIBUTES LocalOa; UNICODE_STRING LocalName;
     TranslateObjAttr(ObjectAttributes, LocalOa, LocalName);
-    auto HostDisp = UcPtr(Disposition);
 
     const wchar_t* PathStr = LocalOa.ObjectName ? LocalOa.ObjectName->Buffer : nullptr;
     std::wstring FullPath;
@@ -600,7 +611,16 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
 
     auto CmPre = CmCallbackManager::NotifyPreCreateOrOpenKeyEx(true, ResolvedPath, DesiredAccess);
     if (CmPre.ShouldAbort()) return CmPre.Status;
+    if (UnicornThread::IsCurrentForceAborted()) return (NTSTATUS)0xC0000120L; // STATUS_CANCELLED
     std::wstring NtKeyPathStr = ResolvedPath ? std::wstring(ResolvedPath) : L"";
+
+    auto WriteKeyOut = [&](HANDLE H, ULONG Disp) {
+        auto* CurUc = UnicornThread::GetCurrentEngine();
+        UnicornMem::WriteGuestBytes(CurUc, (uint64_t)KeyHandle, &H, sizeof(H));
+        if (Disposition) {
+            UnicornMem::WriteGuestBytes(CurUc, (uint64_t)Disposition, &Disp, sizeof(Disp));
+        }
+    };
 
     std::wstring LocalRegPath = VirtualReg::NtRegPathToLocalW(ResolvedPath);
 
@@ -611,12 +631,12 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
             std::filesystem::create_directories(VirtualReg::ToLongFsPathW(LocalRegPath), Ec);
             DeleteFileW(VirtualReg::ToLongFsPathW(LocalRegPath + L"\\.keydel").c_str());
             if (!Ec) {
-                *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
-                if (HostDisp) *HostDisp = Existed ? 2u : 1u;
+                HANDLE OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                WriteKeyOut(OutHandle, Existed ? 2u : 1u);
                 if (!Existed) NtRegNotify::NotifyPathMutated(NtKeyPathStr, 0x1u);
                 Logger::Log("  {GRN}VReg: created local key (no-tpm) %ls{RESET}\n", LocalRegPath.c_str());
                 Logger::Log("  {YEL}Create key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
             }
         }
     }
@@ -638,9 +658,8 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
         NTSTATUS ProbeSt = __NtRoutine("NtOpenKey", &OpenedHost, ReadOnlyAccess, &LocalOa);
         if (ProbeSt == 0 && OpenedHost) {
             HandleManager::RegisterOwnedHostHandle(OpenedHost);
-            *HostHandle = OpenedHost;
             VRegHandleManager::TrackHostHandlePath(OpenedHost, LocalRegPath);
-            if (HostDisp) *HostDisp = 2u; // REG_OPENED_EXISTING_KEY
+            WriteKeyOut(OpenedHost, 2u); // REG_OPENED_EXISTING_KEY
             Logger::Log("  {YEL}Create key (read-only host + VReg COW): {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
             return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OpenedHost, NtKeyPathStr, 0);
         }
@@ -658,16 +677,16 @@ NTSTATUS h_ZwCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
         return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, nullptr, NtKeyPathStr, (NTSTATUS)0xC0000001);
     }
 
-    *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
-    if (HostDisp) *HostDisp = ExistedLocally ? 2u : 1u;
+    HANDLE OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+    WriteKeyOut(OutHandle, ExistedLocally ? 2u : 1u);
     if (!ExistedLocally) NtRegNotify::NotifyPathMutated(NtKeyPathStr, 0x1u);
     Logger::Log("  {GRN}VReg: created local key %ls (disp=%u){RESET}\n", LocalRegPath.c_str(), ExistedLocally ? 2u : 1u);
     Logger::Log("  {YEL}Create key: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
 }
 
 NTSTATUS h_ZwOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTRIBUTES* ObjectAttributes, ULONG OpenOptions) {
-    auto HostHandle = UcPtr(KeyHandle);
+    if (!KeyHandle || !UcPtr(KeyHandle)) return (NTSTATUS)0xC000000DL;
     OBJECT_ATTRIBUTES LocalOa; UNICODE_STRING LocalName;
     TranslateObjAttr(ObjectAttributes, LocalOa, LocalName);
 
@@ -677,12 +696,17 @@ NTSTATUS h_ZwOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
     NTSTATUS PathSt = ResolveRegPathChecked(ObjectAttributes, PathStr, FullPath);
     if (PathSt < 0) return PathSt;
     const wchar_t* ResolvedPath = FullPath.empty() ? PathStr : FullPath.c_str();
-    if (!HostHandle) return (NTSTATUS)0xC000000DL;
 
     auto CmPre = CmCallbackManager::NotifyPreCreateOrOpenKeyEx(false, ResolvedPath, DesiredAccess);
     if (CmPre.ShouldAbort()) return CmPre.Status;
+    if (UnicornThread::IsCurrentForceAborted()) return (NTSTATUS)0xC0000120L; // STATUS_CANCELLED
     std::wstring NtKeyPathStr = ResolvedPath ? std::wstring(ResolvedPath) : L"";
 
+    auto WriteKeyHandle = [&](HANDLE Val) {
+        UnicornMem::WriteGuestBytes(UnicornThread::GetCurrentEngine(), (uint64_t)KeyHandle, &Val, sizeof(Val));
+    };
+
+    HANDLE OutHandle = nullptr;
     std::wstring PreCheckPath = ResolvedPath ? VirtualReg::NtRegPathToLocalW(ResolvedPath) : L"";
     if (ResolvedPath) {
         if (!PreCheckPath.empty() && VirtualReg::IsKeyDeleted(PreCheckPath)) {
@@ -690,16 +714,18 @@ NTSTATUS h_ZwOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
             return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, nullptr, NtKeyPathStr, (NTSTATUS)0xC0000034);
         }
         if (!PreCheckPath.empty() && PreferLocalDirKey(ResolvedPath, PreCheckPath)) {
-            *HostHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+            OutHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+            WriteKeyHandle(OutHandle);
             Logger::Log("  {GRN}VReg: preferring local key with values %ls{RESET}\n", PreCheckPath.c_str());
             Logger::Log("  {YEL}Open key ex: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-            return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+            return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
         }
         if (KevlarGlobal::DisableTpm && IsTpmRegistryKeyPath(ResolvedPath)) {
             if (!PreCheckPath.empty() && VirtualReg::KeyExistsLocally(PreCheckPath)) {
-                *HostHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+                OutHandle = VRegHandleManager::AllocateHandle(PreCheckPath);
+                WriteKeyHandle(OutHandle);
                 Logger::Log("  {YEL}Open key ex: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0);
-                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, *HostHandle, NtKeyPathStr, 0);
+                return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, OutHandle, NtKeyPathStr, 0);
             }
             Logger::Log("  {YEL}Open key ex: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath, 0xC0000034u);
             return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, nullptr, NtKeyPathStr, (NTSTATUS)0xC0000034);
@@ -716,10 +742,10 @@ NTSTATUS h_ZwOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
     }
 
     ACCESS_MASK HostAccess = (DesiredAccess & ~(KEY_WRITE | KEY_CREATE_LINK | DELETE | WRITE_DAC | WRITE_OWNER | KEY_CREATE_SUB_KEY | KEY_SET_VALUE)) | KEY_READ;
-    auto Ret = __NtRoutine("NtOpenKeyEx", HostHandle, HostAccess, &LocalOa, OpenOptions);
-    if (Ret == 0 && HostHandle && *HostHandle) {
-        HandleManager::RegisterOwnedHostHandle(*HostHandle);
-        if (!PreCheckPath.empty()) VRegHandleManager::TrackHostHandlePath(*HostHandle, PreCheckPath);
+    auto Ret = __NtRoutine("NtOpenKeyEx", &OutHandle, HostAccess, &LocalOa, OpenOptions);
+    if (Ret == 0 && OutHandle) {
+        HandleManager::RegisterOwnedHostHandle(OutHandle);
+        if (!PreCheckPath.empty()) VRegHandleManager::TrackHostHandlePath(OutHandle, PreCheckPath);
     }
 
     if (Ret != 0 && ResolvedPath) {
@@ -727,22 +753,26 @@ NTSTATUS h_ZwOpenKeyEx(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
         if (!LocalRegPath.empty()) {
             if (VirtualReg::KeyExistsLocally(LocalRegPath)) {
                 Logger::Log("  {GRN}VReg: found local key %ls{RESET}\n", LocalRegPath.c_str());
-                *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                 Ret = 0;
             } else if (Ret == (NTSTATUS)0xC0000034 && _wcsnicmp(ResolvedPath, L"\\Registry\\User\\", 15) == 0) {
                 std::error_code Ec;
                 std::filesystem::create_directories(VirtualReg::ToLongFsPathW(LocalRegPath), Ec);
                 if (!Ec) {
                     Logger::Log("  {GRN}VReg: auto-created User key %ls{RESET}\n", LocalRegPath.c_str());
-                    *HostHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
+                    OutHandle = VRegHandleManager::AllocateHandle(LocalRegPath);
                     Ret = 0;
                 }
             }
         }
     }
 
+    if (Ret >= 0) {
+        WriteKeyHandle(OutHandle);
+    }
+
     Logger::Log("  {YEL}Open key ex: {WHT}%ls {GRY}: {WHT}%08x{RESET}\n", ResolvedPath ? ResolvedPath : L"(null)", Ret);
-    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, (Ret >= 0 && HostHandle) ? *HostHandle : nullptr, NtKeyPathStr, Ret);
+    return CmCallbackManager::NotifyPostCreateOrOpenKeyEx(CmPre, (Ret >= 0) ? OutHandle : nullptr, NtKeyPathStr, Ret);
 }
 
 NTSTATUS h_ZwQueryKey(HANDLE KeyHandle, uint32_t KeyInformationClass, PVOID KeyInformation, ULONG Length, PULONG ResultLength) {

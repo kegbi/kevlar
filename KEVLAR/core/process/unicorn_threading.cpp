@@ -188,10 +188,11 @@ static DWORD ThreadEntryCore(ThreadStartInfo* Info) {
 
     uint64_t Rax = 0;
     uc_reg_read(Info->Engine, UC_X86_REG_RAX, &Rax);
-    if (Ctx->EthreadUcAddr) {
+    const bool ForceAborted = Ctx->ForceAbort.load(std::memory_order_acquire);
+    if (!ForceAborted && Ctx->EthreadUcAddr) {
         KeRundownThreadApcs(Ctx->EthreadUcAddr);
     }
-    if (!KevlarGlobal::StopRequested && Ctx->NotifyOnExit.exchange(false, std::memory_order_acq_rel)) {
+    if (!ForceAborted && !KevlarGlobal::StopRequested && Ctx->NotifyOnExit.exchange(false, std::memory_order_acq_rel)) {
         PsNotifyManager::DispatchThreadNotify(Ctx->OwnerPid, Ctx->ThreadId, false, true);
     }
     {
@@ -427,7 +428,7 @@ static ThreadContext* CreateThreadInternal(
         UnicornThread::ThreadByIdMap[Ctx->ThreadId] = Ctx;
     }
 
-    Ctx->HostThread = CreateThread(nullptr, 0, ThreadEntryPoint, StartInfo, CREATE_SUSPENDED, nullptr);
+    Ctx->HostThread = CreateThread(nullptr, 0, ThreadEntryPoint, StartInfo, CREATE_SUSPENDED, &Ctx->HostThreadId);
     if (!Ctx->HostThread) {
         {
             std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
@@ -495,13 +496,50 @@ void UnicornThread::Resume(ThreadContext* Ctx) {
 void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     if (!Ctx) return;
     Ctx->ExitStatus = ExitStatus;
+    Ctx->ForceAbort.store(true, std::memory_order_release);
     Ctx->Terminated.store(true, std::memory_order_release);
     if (Ctx->Running && Ctx->Engine) {
         uc_emu_stop(Ctx->Engine);
     }
+    if (Ctx->HostThreadId != 0) {
+        UnicornEmu::StopTransientEnginesForOsTid(Ctx->HostThreadId);
+    }
 
+    bool ExitedCleanly = true;
     if (Ctx->HostThread) {
-        WaitForSingleObject(Ctx->HostThread, 5000);
+        DWORD WaitRes = WaitForSingleObject(Ctx->HostThread, 5000);
+        if (WaitRes != WAIT_OBJECT_0 && Ctx->HostThreadId != 0) {
+            if (Ctx->Engine) uc_emu_stop(Ctx->Engine);
+            UnicornEmu::StopTransientEnginesForOsTid(Ctx->HostThreadId);
+            WaitRes = WaitForSingleObject(Ctx->HostThread, 2000);
+        }
+        ExitedCleanly = (WaitRes == WAIT_OBJECT_0);
+    }
+    if (!ExitedCleanly) {
+        Logger::Log("{YEL}UnicornThread::Terminate: thread %llu (os_tid=%lu) did not exit within timeout; deferring resource teardown to prevent UAF{RESET}\n",
+            Ctx->ThreadId, (unsigned long)Ctx->HostThreadId);
+        HANDLE SavedHostThread = Ctx->HostThread;
+        {
+            std::lock_guard<std::mutex> Lock(ThreadLock);
+            Ctx->Running = false;
+            Ctx->HostThread = nullptr;
+            ThreadByIdMap.erase(Ctx->ThreadId);
+            gSnapshotThreads.erase(
+                std::remove(gSnapshotThreads.begin(), gSnapshotThreads.end(), Ctx),
+                gSnapshotThreads.end());
+        }
+        {
+            std::lock_guard<std::mutex> TmGuard(Environment::ThreadManager::ThreadManagerLock);
+            if (SavedHostThread) Environment::ThreadManager::environment_threads.erase((uintptr_t)SavedHostThread);
+            Environment::ThreadManager::environment_threads.erase((uintptr_t)Ctx->ThreadId);
+        }
+        if (SavedHostThread) {
+            if (Ctx->EthreadUcAddr) HandleManager::RemoveMap((uintptr_t)Ctx->EthreadUcAddr);
+            HandleManager::RemoveMap((uintptr_t)Ctx->ThreadId);
+            HandleManager::UnregisterOwnedHostHandle(SavedHostThread);
+            CloseHandle(SavedHostThread);
+        }
+        return;
     }
     if (Ctx->EthreadUcAddr) {
         KeRundownThreadApcs(Ctx->EthreadUcAddr);
@@ -603,6 +641,11 @@ ThreadContext* UnicornThread::GetCurrent() {
         return It->second;
 
     return nullptr;
+}
+
+bool UnicornThread::IsCurrentForceAborted() {
+    auto* Ctx = GetCurrent();
+    return Ctx && Ctx->ForceAbort.load(std::memory_order_acquire);
 }
 
 ThreadContext* UnicornThread::FindByThreadId(uint64_t ThreadId) {

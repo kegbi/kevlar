@@ -658,6 +658,188 @@ class TestMmSectionAndFileInfo(KevlarTestBase):
             log_text = (tmp_path / "out" / "kevlar.log").read_text(encoding="utf-8", errors="replace")
             self.assertIn("SysMod sig-match: ntoskrnl.exe!MmSetPageProtection", log_text)
 
+    def _build_shutdown_cm_driver(self, spin_in_cm_cb: bool) -> bytes:
+        imports = [
+            "IoCreateDevice",
+            "IoRegisterShutdownNotification",
+            "CmRegisterCallbackEx",
+            "ZwOpenKey",
+            "ZwClose",
+            "IofCompleteRequest",
+            "IoDeleteDevice",
+            "CmUnRegisterCallback",
+        ]
+        dev_name = r"\Device\KevlarShutCmTest"
+        alt_str = "13371"
+        reg_path = r"\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion"
+        data = bytearray(0x400)
+        dev_us_off, dev_str_off = 0x00, 0x20
+        alt_us_off, alt_str_off = 0x80, 0xA0
+        oa_off, reg_us_off, reg_str_off = 0x100, 0x140, 0x160
+        dev_ptr_off, cookie_off, kh_off = 0x280, 0x288, 0x290
+        cb_hits_off = 0x298
+        _pack_obj_attr_data(data, oa_off, reg_us_off, reg_str_off, reg_path)
+        dev_b = dev_name.encode("utf-16le")
+        data[dev_str_off : dev_str_off + len(dev_b)] = dev_b
+        struct.pack_into("<HH", data, dev_us_off, len(dev_b), len(dev_b) + 2)
+        alt_b = alt_str.encode("utf-16le")
+        data[alt_str_off : alt_str_off + len(alt_b)] = alt_b
+        struct.pack_into("<HH", data, alt_us_off, len(alt_b), len(alt_b) + 2)
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            _prolog(a, 0x60)
+            a.mov_reg_reg(R12, RCX)  # DriverObject
+
+            # DriverUnload (+0x68) & MajorFunction[IRP_MJ_SHUTDOWN=16] (+0xF0)
+            a.lea_reg_label(RAX, "driver_unload")
+            a.emit(b"\x49\x89\x44\x24\x68")
+            a.lea_reg_label(RAX, "dispatch_shutdown")
+            a.emit(b"\x49\x89\x84\x24\xF0\x00\x00\x00")
+
+            # Wire UNICODE_STRING buffers and OBJECT_ATTRIBUTES.ObjectName
+            a.lea_reg_rva(R10, BASE_RVA + dev_us_off)
+            a.lea_reg_rva(RAX, BASE_RVA + dev_str_off)
+            a.emit(b"\x49\x89\x42\x08")
+            a.lea_reg_rva(R10, BASE_RVA + alt_us_off)
+            a.lea_reg_rva(RAX, BASE_RVA + alt_str_off)
+            a.emit(b"\x49\x89\x42\x08")
+            a.lea_reg_rva(R10, BASE_RVA + reg_us_off)
+            a.lea_reg_rva(RAX, BASE_RVA + reg_str_off)
+            a.emit(b"\x49\x89\x42\x08")
+            a.lea_reg_rva(R10, BASE_RVA + oa_off)
+            a.lea_reg_rva(RAX, BASE_RVA + reg_us_off)
+            a.emit(b"\x49\x89\x42\x10")
+
+            # IoCreateDevice(DrvObj, 0, &dev_us, 0x22, 0, 0, &dev_ptr)
+            a.mov_reg_reg(RCX, R12)
+            a.xor_reg_reg(RDX)
+            a.lea_reg_rva(R8, BASE_RVA + dev_us_off)
+            a.mov_reg_imm64(R9, 0x22)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.lea_reg_rva(RAX, BASE_RVA + dev_ptr_off)
+            a.mov_rsp_off_reg(0x30, RAX)
+            a.call_iat(iat["IoCreateDevice"])
+            _fail_if_ne_imm32(a, 0, 1)
+
+            # IoRegisterShutdownNotification(dev_ptr)
+            a.mov_rax_rva64(BASE_RVA + dev_ptr_off)
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["IoRegisterShutdownNotification"])
+            _fail_if_ne_imm32(a, 0, 2)
+
+            # CmRegisterCallbackEx(cm_cb, &alt_us, DrvObj, NULL, &cookie, NULL)
+            a.lea_reg_label(RCX, "cm_cb")
+            a.lea_reg_rva(RDX, BASE_RVA + alt_us_off)
+            a.mov_reg_reg(R8, R12)
+            a.xor_reg_reg(R9)
+            a.lea_reg_rva(RAX, BASE_RVA + cookie_off)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.call_iat(iat["CmRegisterCallbackEx"])
+            _fail_if_ne_imm32(a, 0, 3)
+
+            a.xor_reg_reg(RAX)
+            _epilog(a, "epilog", 0x60)
+
+            # CmRegisterCallbackEx callback: increment counter; optionally spin
+            a.label("cm_cb")
+            a.lea_reg_rva(R10, BASE_RVA + cb_hits_off)
+            a.emit(b"\x49\xFF\x02")  # inc qword ptr [r10]
+            if spin_in_cm_cb:
+                a.label("cm_spin")
+                a.emit(b"\xF3\x90")  # pause
+                a.jmp_label("cm_spin")
+            a.xor_reg_reg(RAX)
+            a.ret()
+
+            # IRP_MJ_SHUTDOWN: ZwOpenKey (triggers nested CmCallback), ZwClose, IofCompleteRequest
+            a.label("dispatch_shutdown")
+            a.push_reg(R12)
+            a.sub_rsp(0x30)
+            a.mov_reg_reg(R12, RDX)  # IRP
+            a.lea_reg_rva(RCX, BASE_RVA + kh_off)
+            a.mov_reg_imm64(RDX, 0x20019)  # KEY_READ
+            a.lea_reg_rva(R8, BASE_RVA + oa_off)
+            a.call_iat(iat["ZwOpenKey"])
+            a.emit(b"\x85\xC0")
+            a.jcc_label(0x88, "shut_no_close")  # js
+            a.mov_rax_rva64(BASE_RVA + kh_off)
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["ZwClose"])
+            a.label("shut_no_close")
+            a.emit(b"\x41\xC7\x44\x24\x30\x00\x00\x00\x00")  # Irp->IoStatus.Status = 0
+            a.emit(b"\x49\xC7\x44\x24\x38\x00\x00\x00\x00")  # Irp->IoStatus.Information = 0
+            a.mov_reg_reg(RCX, R12)
+            a.xor_reg_reg(RDX)
+            a.call_iat(iat["IofCompleteRequest"])
+            a.xor_reg_reg(RAX)
+            a.add_rsp(0x30)
+            a.pop_reg(R12)
+            a.ret()
+
+            # DriverUnload: CmUnRegisterCallback + IoDeleteDevice
+            a.label("driver_unload")
+            a.sub_rsp(0x28)
+            a.mov_rax_rva64(BASE_RVA + cookie_off)
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["CmUnRegisterCallback"])
+            a.mov_rax_rva64(BASE_RVA + dev_ptr_off)
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["IoDeleteDevice"])
+            a.add_rsp(0x28)
+            a.ret()
+            return 0x1000
+
+        return build_synthetic_sys(imports, build_code, data_blob=bytes(data))
+
+    def test_shutdown_irp_with_cm_callback_completes_and_timeout_is_uaf_safe(self) -> None:
+        # Sub-case A: normal completion of IRP_MJ_SHUTDOWN invoking ZwOpenKey + CmRegisterCallbackEx + unload.
+        sys_ok = self._build_shutdown_cm_driver(spin_in_cm_cb=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            replay_json = tmp_path / "replay_ok.json"
+            replay_json.write_text(
+                json.dumps({"ops": [{"op": "shutdown"}, {"op": "unload"}]}),
+                encoding="utf-8",
+            )
+            cp, summary = self.run_kevlar(tmp_path, sys_ok, extra_args=["--replay-ioctl", str(replay_json)])
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["unimplemented_stubs"], [])
+            self.assertTrue(summary.get("driver_unload_executed"), json.dumps(summary, indent=2))
+            ops = {o["op"]: o for o in summary.get("ioctl_replay_results", [])}
+            self.assertIn("shutdown", ops)
+            self.assertEqual(int(ops["shutdown"]["status"], 16), 0)
+            self.assertGreaterEqual(int(ops["shutdown"]["information"]), 1)
+            self.assertIn("unload", ops)
+            self.assertEqual(int(ops["unload"]["status"], 16), 0)
+            log_text = (tmp_path / "out" / "kevlar.log").read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn("HOOK CRASH", log_text)
+            self.assertNotIn("0xc0000005", log_text.lower())
+
+        # Sub-case B: forced IRP_MJ_SHUTDOWN timeout while worker is inside nested CmRegisterCallbackEx GuestCallbackSession.
+        sys_spin = self._build_shutdown_cm_driver(spin_in_cm_cb=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            replay_json = tmp_path / "replay_timeout.json"
+            replay_json.write_text(
+                json.dumps({"ops": [{"op": "shutdown", "timeout_ms": 200}]}),
+                encoding="utf-8",
+            )
+            cp, summary = self.run_kevlar(tmp_path, sys_spin, extra_args=["--replay-ioctl", str(replay_json)])
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["unimplemented_stubs"], [])
+            ops = {o["op"]: o for o in summary.get("ioctl_replay_results", [])}
+            self.assertIn("shutdown", ops)
+            log_text = (tmp_path / "out" / "kevlar.log").read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn("HOOK CRASH", log_text)
+            self.assertNotIn("SYSMOD HOOK CRASH", log_text)
+            self.assertNotIn("0xc0000005", log_text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

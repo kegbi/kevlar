@@ -12,17 +12,26 @@
 #include <Logger/Logger.h>
 #include <algorithm>
 #include <malloc.h>
-#include <unordered_set>
 
 namespace {
 std::mutex gTransientEnginesMu;
-std::unordered_set<uc_engine*> gActiveTransientEngines;
+std::unordered_map<uc_engine*, DWORD> gActiveTransientEngines;
 } // namespace
 
 void UnicornEmu::StopAllActiveTransientEngines() {
     std::lock_guard<std::mutex> G(gTransientEnginesMu);
-    for (uc_engine* E : gActiveTransientEngines) {
-        if (E) uc_emu_stop(E);
+    for (const auto& Entry : gActiveTransientEngines) {
+        if (Entry.first) uc_emu_stop(Entry.first);
+    }
+}
+
+void UnicornEmu::StopTransientEnginesForOsTid(DWORD OsTid) {
+    if (OsTid == 0) return;
+    std::lock_guard<std::mutex> G(gTransientEnginesMu);
+    for (const auto& Entry : gActiveTransientEngines) {
+        if (Entry.first && Entry.second == OsTid) {
+            uc_emu_stop(Entry.first);
+        }
     }
 }
 
@@ -95,7 +104,7 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     uint32_t TargetCpu,
     uint64_t StackSize)
 {
-    if (KevlarGlobal::StopRequested)
+    if (KevlarGlobal::StopRequested || UnicornThread::IsCurrentForceAborted())
         return;
 
     CallerEngine = UnicornThread::GetCurrentEngine();
@@ -231,7 +240,7 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     }
     {
         std::lock_guard<std::mutex> G(gTransientEnginesMu);
-        gActiveTransientEngines.insert(CallUc);
+        gActiveTransientEngines[CallUc] = GetCurrentThreadId();
     }
 }
 
@@ -251,7 +260,10 @@ bool UnicornEmu::GuestCallbackSession::Call(
     uint64_t Arg6,
     uint64_t Arg7)
 {
-    if (!CallUc || !RoutineUc || KevlarGlobal::StopRequested)
+    auto IsCancelled = []() {
+        return KevlarGlobal::StopRequested || UnicornThread::IsCurrentForceAborted();
+    };
+    if (!CallUc || !RoutineUc || IsCancelled())
         return false;
 
     if (UnicornMem::GetProtectionEpoch() != SeenProtEpoch) {
@@ -289,7 +301,7 @@ bool UnicornEmu::GuestCallbackSession::Call(
     uint64_t CurRip = RoutineUc;
     bool Ok = true;
     for (;;) {
-        if (KevlarGlobal::StopRequested) {
+        if (IsCancelled()) {
             Ok = false;
             break;
         }
@@ -298,7 +310,7 @@ bool UnicornEmu::GuestCallbackSession::Call(
             GdbStub::ScopedGuestExec GuestGuard(CallUc);
             Err = uc_emu_start(CallUc, CurRip, SENTINEL_RET_ADDR, 0, 0);
         }
-        if (KevlarGlobal::StopRequested) {
+        if (IsCancelled()) {
             Ok = false;
             break;
         }
@@ -317,7 +329,7 @@ bool UnicornEmu::GuestCallbackSession::Call(
                 bool Redirected = false;
                 uint64_t NewRip = 0;
                 GdbStub::NotifyTrap(CallUc, SseFault.FaultRip, 11 /*SIGSEGV*/, &Redirected, &NewRip);
-                if (Redirected && !KevlarGlobal::StopRequested) {
+                if (Redirected && !IsCancelled()) {
                     ConsumePendingSehResume(CallUc, CurRip);
                     CurRip = NewRip;
                     continue;
@@ -351,7 +363,7 @@ bool UnicornEmu::GuestCallbackSession::Call(
                     bool Redirected = false;
                     uint64_t NewRip = 0;
                     GdbStub::NotifyTrap(CallUc, FaultRip, Sig, &Redirected, &NewRip);
-                    if (Redirected && !KevlarGlobal::StopRequested) {
+                    if (Redirected && !IsCancelled()) {
                         ConsumePendingSehResume(CallUc, CurRip);
                         CurRip = NewRip;
                         continue;
@@ -368,7 +380,7 @@ bool UnicornEmu::GuestCallbackSession::Call(
                 bool Redirected = false;
                 uint64_t NewRip = 0;
                 GdbStub::NotifyTrap(CallUc, FaultRip, 4 /*SIGILL*/, &Redirected, &NewRip);
-                if (Redirected && !KevlarGlobal::StopRequested) {
+                if (Redirected && !IsCancelled()) {
                     ConsumePendingSehResume(CallUc, CurRip);
                     CurRip = NewRip;
                     continue;

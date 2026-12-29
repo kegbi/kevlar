@@ -20,6 +20,7 @@
 #include "include/ntoskrnl_struct.h"
 #include "core/loader/os_layout.h"
 #include <Logger/Logger.h>
+#include <algorithm>
 #include <malloc.h>
 #include <cctype>
 #include <cstdio>
@@ -599,6 +600,9 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
         }
 
         if (Op == "shutdown") {
+            uint32_t OpTimeoutMs = (uint32_t)OpObj.GetU64Or("timeout_ms", 0ULL);
+            uint32_t PrevTimeoutMs = KevlarGlobal::IoctlWaitTimeoutMs;
+            KevlarGlobal::IoctlWaitTimeoutMs = OpTimeoutMs ? OpTimeoutMs : (std::max)(PrevTimeoutMs, 15000u);
             LARGE_INTEGER St0, St1;
             QueryPerformanceCounter(&St0);
             bool PrevStop = KevlarGlobal::StopRequested;
@@ -611,6 +615,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 if (Res.Status >= 0) DispatchedCnt = 1;
             }
             KevlarGlobal::StopRequested = PrevStop;
+            KevlarGlobal::IoctlWaitTimeoutMs = PrevTimeoutMs;
             QueryPerformanceCounter(&St1);
             KevlarTelemetry::IoctlReplayRecord Rec;
             Rec.Op = "shutdown";
@@ -623,6 +628,9 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
         }
 
         if (Op == "unload") {
+            uint32_t OpTimeoutMs = (uint32_t)OpObj.GetU64Or("timeout_ms", 0ULL);
+            uint32_t PrevTimeoutMs = KevlarGlobal::IoctlWaitTimeoutMs;
+            KevlarGlobal::IoctlWaitTimeoutMs = OpTimeoutMs ? OpTimeoutMs : (std::max)(PrevTimeoutMs, 15000u);
             auto* DrvObjHost = (_DRIVER_OBJECT*)UnicornMem::UcToHost(DRIVER_OBJ_BASE_UC);
             uint64_t UnloadFn = DrvObjHost ? (uint64_t)DrvObjHost->DriverUnload : 0;
             KevlarTelemetry::SetDriverUnloadAddr(UnloadFn);
@@ -646,6 +654,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                 }
             }
             KevlarGlobal::StopRequested = PrevStop;
+            KevlarGlobal::IoctlWaitTimeoutMs = PrevTimeoutMs;
             QueryPerformanceCounter(&Ut1);
             KevlarTelemetry::IoctlReplayRecord Rec;
             Rec.Op = "unload";
