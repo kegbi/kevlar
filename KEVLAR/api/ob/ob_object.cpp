@@ -292,7 +292,7 @@ NTSTATUS h_ObQueryNameString(PVOID Object, PVOID ObjectNameInfo, ULONG Length, P
             }
         } else if (OrigHandleVal != 0 && OrigHandleVal < 0x10000000ULL) {
             wchar_t FinalBuf[520] = {};
-            DWORD Len = GetFinalPathNameByHandleW((HANDLE)OrigHandleVal, FinalBuf, 512, 0);
+            DWORD Len = GetFinalPathNameByHandleW(VirtualFs::ResolveVfsHandle((HANDLE)OrigHandleVal), FinalBuf, 512, 0);
             if (Len > 0 && Len < 512) {
                 std::wstring DosP(FinalBuf, Len);
                 if (DosP.rfind(L"\\\\?\\", 0) == 0) DosP = DosP.substr(4);
@@ -498,9 +498,10 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
         ObjectDirectoryManager::IsPermanentEvent((uint64_t)(uintptr_t)handle) ||
         ObjectDirectoryManager::IsPermanentDirectory(handle);
     std::wstring FileNtPath;
-    if (!IsSecHandle && (uintptr_t)handle > 0 && (uintptr_t)handle < 0x10000000ULL && GetFileType(handle) == FILE_TYPE_DISK) {
+    HANDLE DiskHandle = VirtualFs::ResolveVfsHandle(handle);
+    if (!IsSecHandle && (uintptr_t)DiskHandle > 0 && (uintptr_t)DiskHandle < 0x10000000ULL && GetFileType(DiskHandle) == FILE_TYPE_DISK) {
         wchar_t FinalBuf[520] = {};
-        DWORD Len = GetFinalPathNameByHandleW(handle, FinalBuf, 512, 0);
+        DWORD Len = GetFinalPathNameByHandleW(DiskHandle, FinalBuf, 512, 0);
         if (Len > 0 && Len < 512) {
             std::wstring DosP(FinalBuf, Len);
             if (DosP.rfind(L"\\\\?\\", 0) == 0) DosP = DosP.substr(4);

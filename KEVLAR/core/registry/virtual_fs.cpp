@@ -1,4 +1,5 @@
 #include "virtual_fs.h"
+#include "core/object/handle_manager.h"
 #include "include/common.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
@@ -6,12 +7,45 @@
 #include <fstream>
 #include <algorithm>
 #include <mutex>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 static std::wstring VfsRootW;
 static std::wstring VregRootW;
 static std::mutex VfsMutex;
+
+struct TrackedVfsHandle {
+    HANDLE HostHandle = nullptr;
+    std::wstring RelPath;
+    ACCESS_MASK DesiredAccess = 0;
+    ULONG ShareAccess = 0;
+    ULONG CreateOptions = 0;
+    bool IsDir = false;
+};
+static std::mutex gVfsHandleMu;
+static std::unordered_map<uintptr_t, TrackedVfsHandle> gVfsHandles;
+
+static std::wstring StripVfsRootPrefix(const std::wstring& LocalPath) {
+    if (VfsRootW.empty() || LocalPath.size() < VfsRootW.size())
+        return L"";
+    if (_wcsnicmp(LocalPath.c_str(), VfsRootW.c_str(), VfsRootW.size()) != 0)
+        return L"";
+    std::wstring Rel = LocalPath.substr(VfsRootW.size());
+    while (!Rel.empty() && (Rel.front() == L'\\' || Rel.front() == L'/'))
+        Rel.erase(Rel.begin());
+    return Rel;
+}
+
+static void RecordTrackedVfsHandle(HANDLE H, const std::wstring& LocalPath, ACCESS_MASK DesiredAccess,
+    ULONG ShareAccess, ULONG CreateOptions, bool IsDir)
+{
+    if (!H || H == INVALID_HANDLE_VALUE) return;
+    std::wstring Rel = StripVfsRootPrefix(LocalPath);
+    if (Rel.empty()) return;
+    std::lock_guard<std::mutex> G(gVfsHandleMu);
+    gVfsHandles[(uintptr_t)H] = TrackedVfsHandle{ H, Rel, DesiredAccess, ShareAccess, CreateOptions, IsDir };
+}
 
 static std::wstring ToWide(const std::string& S) {
     if (S.empty()) return L"";
@@ -330,6 +364,9 @@ HANDLE VirtualFs::CreateLocalFile(const std::wstring& LocalPath, ACCESS_MASK Des
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
             nullptr);
+        if (H != INVALID_HANDLE_VALUE) {
+            RecordTrackedVfsHandle(H, LocalPath, DesiredAccess, ShareAccess, CreateOptions, true);
+        }
         return H;
     }
 
@@ -358,7 +395,133 @@ HANDLE VirtualFs::CreateLocalFile(const std::wstring& LocalPath, ACCESS_MASK Des
 
     HANDLE H = CreateFileW(LocalPath.c_str(),
         Win32Access, ShareAccess, nullptr, Win32Disp, Attrs, nullptr);
+    if (H != INVALID_HANDLE_VALUE) {
+        RecordTrackedVfsHandle(H, LocalPath, DesiredAccess, ShareAccess, CreateOptions, false);
+    }
     return H;
+}
+
+HANDLE VirtualFs::ResolveVfsHandle(HANDLE GuestHandle) {
+    if (!GuestHandle || GuestHandle == INVALID_HANDLE_VALUE)
+        return GuestHandle;
+    std::lock_guard<std::mutex> G(gVfsHandleMu);
+    auto It = gVfsHandles.find((uintptr_t)GuestHandle);
+    return (It != gVfsHandles.end()) ? It->second.HostHandle : GuestHandle;
+}
+
+bool VirtualFs::CloseTrackedVfsHandle(HANDLE GuestHandle, HANDLE& OutHostHandle) {
+    OutHostHandle = nullptr;
+    if (!GuestHandle || GuestHandle == INVALID_HANDLE_VALUE)
+        return false;
+    std::lock_guard<std::mutex> G(gVfsHandleMu);
+    auto It = gVfsHandles.find((uintptr_t)GuestHandle);
+    if (It == gVfsHandles.end())
+        return false;
+    OutHostHandle = It->second.HostHandle;
+    gVfsHandles.erase(It);
+    return true;
+}
+
+void VirtualFs::ExportVfsHandleSnapshot(std::ostream& Out) {
+    static const char kHex[] = "0123456789abcdef";
+    std::lock_guard<std::mutex> G(gVfsHandleMu);
+    char Buf[192] = {};
+    for (const auto& [GuestH, Entry] : gVfsHandles) {
+        int64_t FileOffset = 0;
+        if (!Entry.IsDir && Entry.HostHandle && Entry.HostHandle != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER Zero{}, CurPos{};
+            if (SetFilePointerEx(Entry.HostHandle, Zero, &CurPos, FILE_CURRENT)) {
+                FileOffset = CurPos.QuadPart;
+            }
+        }
+        std::string HexRel;
+        HexRel.reserve(Entry.RelPath.size() * 4);
+        for (wchar_t Ch : Entry.RelPath) {
+            uint16_t V = (uint16_t)Ch;
+            HexRel.push_back(kHex[(V >> 12) & 0xFu]);
+            HexRel.push_back(kHex[(V >> 8) & 0xFu]);
+            HexRel.push_back(kHex[(V >> 4) & 0xFu]);
+            HexRel.push_back(kHex[V & 0xFu]);
+        }
+        snprintf(Buf, sizeof(Buf), "vfs_handle\t0x%llx\t0x%lx\t0x%lx\t0x%lx\t%u\t%lld\t",
+            (unsigned long long)GuestH,
+            (unsigned long)Entry.DesiredAccess,
+            (unsigned long)Entry.ShareAccess,
+            (unsigned long)Entry.CreateOptions,
+            Entry.IsDir ? 1u : 0u,
+            (long long)FileOffset);
+        Out << Buf << (HexRel.empty() ? "-" : HexRel) << "\n";
+    }
+}
+
+void VirtualFs::ImportVfsHandleSnapshotRow(uint64_t GuestHandle, uint32_t DesiredAccess, uint32_t ShareAccess,
+    uint32_t CreateOptions, bool IsDir, int64_t FileOffset, const std::string& HexRelPath)
+{
+    if (!GuestHandle || VfsRootW.empty() || HexRelPath.empty() || HexRelPath == "-" || (HexRelPath.size() & 3u) != 0)
+        return;
+    auto Nib = [](char C) -> int {
+        if (C >= '0' && C <= '9') return C - '0';
+        if (C >= 'a' && C <= 'f') return 10 + (C - 'a');
+        if (C >= 'A' && C <= 'F') return 10 + (C - 'A');
+        return -1;
+    };
+    std::wstring RelPath;
+    RelPath.reserve(HexRelPath.size() / 4);
+    for (size_t I = 0; I < HexRelPath.size(); I += 4) {
+        int D0 = Nib(HexRelPath[I]), D1 = Nib(HexRelPath[I + 1]), D2 = Nib(HexRelPath[I + 2]), D3 = Nib(HexRelPath[I + 3]);
+        if (D0 < 0 || D1 < 0 || D2 < 0 || D3 < 0) return;
+        RelPath.push_back((wchar_t)((D0 << 12) | (D1 << 8) | (D2 << 4) | D3));
+    }
+    std::wstring SafeRel;
+    if (!NormalizeSafeRelativeSubPath(RelPath, SafeRel) || SafeRel.empty())
+        return;
+    std::wstring FullPath = VfsRootW + SafeRel;
+    std::lock_guard<std::mutex> Lock(VfsMutex);
+    HANDLE NewH = INVALID_HANDLE_VALUE;
+    if (IsDir) {
+        NewH = CreateFileW(FullPath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    } else {
+        EnsureDirectoryExists(FullPath);
+        const bool WantsWrite = (DesiredAccess & (0x40000000u | 0x10000000u | 0x0002u | 0x0004u)) != 0;
+        DWORD Win32Access = WantsWrite ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        NewH = CreateFileW(FullPath.c_str(), Win32Access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (NewH != INVALID_HANDLE_VALUE && FileOffset > 0) {
+            LARGE_INTEGER Seek{};
+            Seek.QuadPart = FileOffset;
+            SetFilePointerEx(NewH, Seek, nullptr, FILE_BEGIN);
+        }
+    }
+    if (NewH == INVALID_HANDLE_VALUE) {
+        Logger::Log("{YEL}VFS snapshot: failed to reopen %ls (err=%lu){RESET}\n", FullPath.c_str(), GetLastError());
+        return;
+    }
+    HandleManager::RegisterOwnedHostHandle(NewH);
+    std::lock_guard<std::mutex> G(gVfsHandleMu);
+    gVfsHandles[(uintptr_t)GuestHandle] = TrackedVfsHandle{ NewH, SafeRel, DesiredAccess, ShareAccess, CreateOptions, IsDir };
+    Logger::Log("{GRN}VFS snapshot: reopened guest=%llx -> host=%p (%ls off=%lld){RESET}\n",
+        (unsigned long long)GuestHandle, NewH, SafeRel.c_str(), (long long)FileOffset);
+}
+
+void VirtualFs::ResetVfsHandles() {
+    std::vector<HANDLE> ToClose;
+    {
+        std::lock_guard<std::mutex> G(gVfsHandleMu);
+        for (const auto& [GuestH, Entry] : gVfsHandles) {
+            (void)GuestH;
+            if (Entry.HostHandle && Entry.HostHandle != INVALID_HANDLE_VALUE) {
+                ToClose.push_back(Entry.HostHandle);
+            }
+        }
+        gVfsHandles.clear();
+    }
+    for (HANDLE H : ToClose) {
+        HandleManager::UnregisterOwnedHostHandle(H);
+        CloseHandle(H);
+    }
 }
 
 void VirtualReg::Initialize(const std::string& ExeDir, const std::string& DriverName) {

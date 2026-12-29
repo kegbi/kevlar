@@ -1,11 +1,15 @@
 #include "host/snapshot/kevlar_snapshot_internal.h"
 #include "api/ob/ob_directory.h"
+#include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/object/handle_manager.h"
 #include <Logger/Logger.h>
+#include <algorithm>
 #include <bcrypt.h>
 #include <cstring>
 #include <fstream>
+#include <malloc.h>
+#include <utility>
 #include <vector>
 
 namespace KevlarSnapshot::detail {
@@ -174,6 +178,125 @@ bool LoadSnapshotV4Sidecars(const fs::path& Root, uint32_t ExpectedPoolCount, ui
             return false;
         }
     }
+    return true;
+}
+
+bool RestoreSnapshotRegionsCoalesced(
+    uc_engine* Uc,
+    const fs::path& Root,
+    const std::vector<SnapshotRegionEntry>& RegionEntries,
+    uint32_t& OutRestored)
+{
+    OutRestored = 0;
+    struct PendingRegion {
+        uint64_t Begin = 0;
+        uint64_t RawSize = 0;
+        uint64_t AlignedSize = 0;
+        uint32_t EffPerms = UC_PROT_ALL;
+        std::vector<uint8_t> Buf;
+    };
+    std::vector<PendingRegion> Pending;
+    for (const auto& RE : RegionEntries) {
+        std::ifstream MemIn(Root / RE.FileName, std::ios::binary);
+        if (!MemIn.is_open()) return false;
+        std::vector<uint8_t> Buf(RE.Size);
+        MemIn.read((char*)Buf.data(), (std::streamsize)RE.Size);
+        if (!MemIn) return false;
+
+        uint32_t EffPerms = (RE.Perms <= UC_PROT_ALL) ? RE.Perms : UC_PROT_ALL;
+        if (uc_mem_write(Uc, RE.Begin, Buf.data(), (size_t)RE.Size) == UC_ERR_OK) {
+            UnicornMem::SetPageProtection(Uc, RE.Begin, RE.Size, EffPerms);
+            OutRestored++;
+        } else {
+            Pending.push_back({ RE.Begin, RE.Size, PAGE_ALIGN_UP(RE.Size), EffPerms, std::move(Buf) });
+        }
+    }
+    if (Pending.empty()) {
+        return true;
+    }
+
+    std::sort(Pending.begin(), Pending.end(), [](const PendingRegion& A, const PendingRegion& B) {
+        return A.Begin < B.Begin;
+    });
+
+    constexpr uint64_t kMaxSlabBytes = 64ULL * 1024ULL * 1024ULL;
+    uint32_t SlabCount = 0;
+    size_t I = 0;
+    while (I < Pending.size()) {
+        const uint64_t RunBegin = Pending[I].Begin;
+        const uint32_t RunPerms = Pending[I].EffPerms;
+        const bool RunHighHalf = (RunBegin >= 0xFFFF000000000000ULL);
+        uint64_t RunEnd = RunBegin + Pending[I].AlignedSize;
+        size_t J = I + 1;
+        while (J < Pending.size()) {
+            const auto& Next = Pending[J];
+            const bool NextHighHalf = (Next.Begin >= 0xFFFF000000000000ULL);
+            if (Next.Begin != RunEnd || Next.EffPerms != RunPerms || NextHighHalf != RunHighHalf)
+                break;
+            if ((RunEnd - RunBegin) + Next.AlignedSize > kMaxSlabBytes)
+                break;
+            RunEnd += Next.AlignedSize;
+            J++;
+        }
+
+        const uint64_t RunSize = RunEnd - RunBegin;
+        void* SlabHost = _aligned_malloc((size_t)RunSize, 0x1000);
+        bool SlabOk = false;
+        if (SlabHost) {
+            memset(SlabHost, 0, (size_t)RunSize);
+            std::vector<std::pair<uint64_t, uint64_t>> SubAllocs;
+            SubAllocs.reserve(J - I);
+            for (size_t K = I; K < J; ++K) {
+                memcpy(static_cast<uint8_t*>(SlabHost) + (Pending[K].Begin - RunBegin),
+                    Pending[K].Buf.data(), (size_t)Pending[K].RawSize);
+                SubAllocs.emplace_back(Pending[K].Begin, Pending[K].AlignedSize);
+            }
+            uc_err MapErr = UC_ERR_OK;
+            {
+                std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                MapErr = uc_mem_map_ptr(Uc, RunBegin, RunSize, RunPerms, SlabHost);
+            }
+            if (MapErr == UC_ERR_OK) {
+                UnicornMem::TrackSnapshotSlab(RunBegin, SlabHost, RunSize, RunPerms, SubAllocs);
+                if (RunPerms != UC_PROT_ALL) {
+                    UnicornMem::SetPageProtection(Uc, RunBegin, RunSize, RunPerms);
+                }
+                OutRestored += (uint32_t)(J - I);
+                SlabCount++;
+                SlabOk = true;
+            } else {
+                _aligned_free(SlabHost);
+            }
+        }
+        if (!SlabOk) {
+            for (size_t K = I; K < J; ++K) {
+                const auto& P = Pending[K];
+                void* HostAlloc = _aligned_malloc((size_t)P.AlignedSize, 0x1000);
+                if (!HostAlloc) continue;
+                memset(HostAlloc, 0, (size_t)P.AlignedSize);
+                memcpy(HostAlloc, P.Buf.data(), (size_t)P.RawSize);
+                uc_err MapErr = UC_ERR_OK;
+                {
+                    std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                    MapErr = uc_mem_map_ptr(Uc, P.Begin, P.AlignedSize, P.EffPerms, HostAlloc);
+                }
+                if (MapErr == UC_ERR_OK) {
+                    UnicornMem::TrackExistingRegion(P.Begin, HostAlloc, P.AlignedSize, "SnapshotRegion", P.EffPerms);
+                    if (P.EffPerms != UC_PROT_ALL) {
+                        UnicornMem::SetPageProtection(Uc, P.Begin, P.AlignedSize, P.EffPerms);
+                    }
+                    OutRestored++;
+                    SlabCount++;
+                } else {
+                    _aligned_free(HostAlloc);
+                }
+            }
+        }
+        I = J;
+    }
+
+    Logger::Log("{GRN}[SNAPSHOT] Coalesced %u unmapped regions into %u slabs{RESET}\n",
+        (unsigned)Pending.size(), (unsigned)SlabCount);
     return true;
 }
 

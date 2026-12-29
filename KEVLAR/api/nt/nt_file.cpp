@@ -360,6 +360,7 @@ NTSTATUS h_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, OBJECT_AT
 
 NTSTATUS h_NtReadFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PVOID IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset, PULONG Key) {
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
     auto* HostIsb = IoStatusBlock ? (_IO_STATUS_BLOCK*)UcPtr(IoStatusBlock) : nullptr;
     auto HostBuf = Buffer ? UcPtr(Buffer) : nullptr;
     auto HostOffset = ByteOffset ? UcPtr(ByteOffset) : nullptr;
@@ -454,6 +455,7 @@ static bool IsHandleInsideVfsRoot(HANDLE FileHandle) {
 
 NTSTATUS h_NtWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PVOID IoStatusBlock, PVOID Buffer, ULONG Length,
     PLARGE_INTEGER ByteOffset, PULONG Key) {
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
     auto* HostIsb = IoStatusBlock ? (_IO_STATUS_BLOCK*)UcPtr(IoStatusBlock) : nullptr;
     auto HostBuf = Buffer ? UcPtr(Buffer) : nullptr;
     auto HostOffset = ByteOffset ? UcPtr(ByteOffset) : nullptr;
@@ -522,6 +524,7 @@ NTSTATUS h_NtWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID 
 }
 
 NTSTATUS h_ZwFlushBuffersFile(HANDLE FileHandle, PVOID IoStatusBlock) {
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
     auto HostIsb = UcPtr(IoStatusBlock);
     if (DeviceTracker::IsGuestDeviceHandle(FileHandle)) {
         if (HostIsb) {
@@ -637,6 +640,7 @@ NTSTATUS h_ZwOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
 
 NTSTATUS h_ZwSetInformationFile(HANDLE FileHandle, PVOID IoStatusBlock, PVOID FileInformation, ULONG Length,
     FILE_INFORMATION_CLASS FileInformationClass) {
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
     ULONG Cls = (ULONG)FileInformationClass;
     if (Cls != 14 && !IsHandleInsideVfsRoot(FileHandle)) {
         Logger::Log("{YEL}\tZwSetInformationFile(class=%u) blocked on non-VFS handle=%p{RESET}\n", Cls, FileHandle);
@@ -839,6 +843,11 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
         Logger::Log("{GRY}\tZwClose: skipping HandleManager-tracked handle 0x%llx{RESET}\n", Handle);
         return STATUS_SUCCESS;
     }
+    HANDLE RealVfsH = nullptr;
+    if (VirtualFs::CloseTrackedVfsHandle(Handle, RealVfsH)) {
+        HandleManager::UnregisterOwnedHostHandle(RealVfsH);
+        return FinishTrackedKey(SafeHostNtClose(RealVfsH));
+    }
     uint64_t MaskedHandle = (uint64_t)(uintptr_t)Handle & ~0x8000000000000000ULL;
     uint64_t DummyThrUc = 0, DummyTid = 0;
     if (LookupSyntheticProcessByHandle(Handle) || LookupSyntheticThreadByHandle(Handle, DummyThrUc, DummyTid) ||
@@ -856,6 +865,7 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
 NTSTATUS h_NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext,
     PVOID IoStatusBlock, PVOID FileInformation, ULONG Length, uint32_t FileInformationClass,
     BOOLEAN ReturnSingleEntry, PUNICODE_STRING FileName, BOOLEAN RestartScan) {
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
 
     auto HostIsb = UcPtr(IoStatusBlock);
     auto HostInfo = UcPtr(FileInformation);

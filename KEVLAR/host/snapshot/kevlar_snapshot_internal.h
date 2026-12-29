@@ -74,11 +74,20 @@ struct SnapshotExtV4 {
 
 inline constexpr uint32_t kSnapshotExtV4Magic = 0x3456534Bu;
 
+struct SnapshotRegionEntry {
+    uint64_t Begin = 0;
+    uint64_t Size = 0;
+    uint32_t Perms = 0;
+    std::string FileName;
+};
+
 bool ComputeDriverFileSha256(const std::string& Path, uint64_t& OutSize, uint8_t OutSha256[32]);
 bool IsSafeSnapshotLeafFilename(const std::filesystem::path& Root, const std::string& Name);
 void CaptureV4SysRegs(uc_engine* Uc, SnapshotExtV4& Ext);
 void RestoreV4SysRegs(uc_engine* Uc, const SnapshotExtV4& Ext);
 bool SaveSnapshotV4Sidecars(const std::filesystem::path& Root, uint32_t& OutPoolCount, uint32_t& OutHandleCount, uint32_t& OutObjDirCount);
 bool LoadSnapshotV4Sidecars(const std::filesystem::path& Root, uint32_t ExpectedPoolCount, uint32_t ExpectedHandleCount, uint32_t ExpectedObjDirCount);
+bool RestoreSnapshotRegionsCoalesced(uc_engine* Uc, const std::filesystem::path& Root,
+    const std::vector<SnapshotRegionEntry>& RegionEntries, uint32_t& OutRestored);
 
 } // namespace KevlarSnapshot::detail

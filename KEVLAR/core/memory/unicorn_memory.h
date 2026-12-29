@@ -8,6 +8,8 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #include <windows.h>
 
 #define PAGE_ALIGN_UP(x) (((x) + 0xFFF) & ~0xFFFULL)
@@ -19,6 +21,7 @@ struct AllocInfo {
     uint64_t Size = 0;
     std::string Name;
     bool OwnsHostPtr = false;
+    bool PartOfSharedSlab = false;
 };
 
 extern uint64_t NextPoolAddr;
@@ -43,6 +46,8 @@ bool IsTracked(uint64_t UcAddr);
 void TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name);
 void TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name);
 void TrackExistingRegion(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name, uint32_t Perms);
+void TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t SlabSize, uint32_t Perms,
+    const std::vector<std::pair<uint64_t, uint64_t>>& SubAllocs);
 void Untrack(uint64_t UcAddr);
 void ReleaseAllOwnedBuffers();
 void QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64_t Size);

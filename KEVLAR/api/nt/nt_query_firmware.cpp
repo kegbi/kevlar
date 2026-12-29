@@ -539,6 +539,7 @@ NTSTATUS h_NtQueryInformationFile(HANDLE FileHandle, PVOID IoStatusBlock, PVOID 
         return St;
     }
 
+    FileHandle = VirtualFs::ResolveVfsHandle(FileHandle);
     return __NtRoutine("NtQueryInformationFile", FileHandle, HostIsb, HostInfo, Length, FileInformationClass);
 }
 

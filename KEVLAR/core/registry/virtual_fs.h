@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <Windows.h>
 #include <unordered_map>
@@ -20,6 +22,12 @@ HANDLE CreateLocalFile(const std::wstring& LocalPath, ACCESS_MASK DesiredAccess,
 std::wstring CanonicalizeDirPathW(const std::wstring& DirPath);
 std::wstring GetVfsRoot();
 std::wstring GetVregRoot();
+HANDLE ResolveVfsHandle(HANDLE GuestHandle);
+bool CloseTrackedVfsHandle(HANDLE GuestHandle, HANDLE& OutHostHandle);
+void ExportVfsHandleSnapshot(std::ostream& Out);
+void ImportVfsHandleSnapshotRow(uint64_t GuestHandle, uint32_t DesiredAccess, uint32_t ShareAccess,
+    uint32_t CreateOptions, bool IsDir, int64_t FileOffset, const std::string& HexRelPath);
+void ResetVfsHandles();
 
 }
 

@@ -15,6 +15,7 @@ namespace UnicornMem {
     std::map<uint64_t, AllocInfo> Allocations;
     std::unordered_map<void*, uint64_t> HostToUcMap;
     std::shared_mutex PoolLock;
+    static std::vector<void*> OwnedSnapshotSlabs;
 
     namespace {
         std::map<uint64_t, AllocInfo>::iterator FindContainingLocked(uint64_t UcAddr) {
@@ -208,6 +209,7 @@ uint64_t UnicornMem::AllocatePoolWithTag(uc_engine* Uc, uint64_t Size, uint32_t 
 void UnicornMem::FreePool(uc_engine* Uc, uint64_t UcAddr) {
     void* HostBuf = nullptr;
     uint64_t Size = 0;
+    bool SharedSlab = false;
     {
         std::unique_lock<std::shared_mutex> Guard(PoolLock);
         auto It = Allocations.find(UcAddr);
@@ -217,8 +219,17 @@ void UnicornMem::FreePool(uc_engine* Uc, uint64_t UcAddr) {
         }
         HostBuf = It->second.HostPtr;
         Size = It->second.Size;
+        SharedSlab = It->second.PartOfSharedSlab;
         HostToUcMap.erase(HostBuf);
         Allocations.erase(It);
+    }
+
+    if (SharedSlab) {
+        ClearPageProtection(UcAddr, Size);
+        if (HostBuf) {
+            ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
+        }
+        return;
     }
 
     RemoveFromMappedRegions(UcAddr);
@@ -408,15 +419,50 @@ void UnicornMem::TrackExistingRegion(uint64_t UcAddr, void* HostPtr, uint64_t Si
     AddToMappedRegions(UcAddr, AlignedSize, HostPtr, Name ? std::string(Name) : std::string("Region"), Perms ? Perms : UC_PROT_ALL);
 }
 
+void UnicornMem::TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t SlabSize, uint32_t Perms,
+    const std::vector<std::pair<uint64_t, uint64_t>>& SubAllocs)
+{
+    uint64_t AlignedSlabSize = PAGE_ALIGN_UP(SlabSize ? SlabSize : 0x1000ULL);
+    uint32_t EffPerms = Perms ? Perms : UC_PROT_ALL;
+    {
+        std::unique_lock<std::shared_mutex> Guard(PoolLock);
+        if (SubAllocs.size() <= 1) {
+            Allocations[SlabBase] = AllocInfo{ SlabHost, AlignedSlabSize, "SnapshotRegion", true, false };
+            auto MapIt = HostToUcMap.find(SlabHost);
+            if (MapIt == HostToUcMap.end() ||
+                SlabBase >= 0xFFFF000000000000ULL ||
+                MapIt->second < 0xFFFF000000000000ULL) {
+                HostToUcMap[SlabHost] = SlabBase;
+            }
+        } else {
+            OwnedSnapshotSlabs.push_back(SlabHost);
+            for (const auto& [SubBase, SubSize] : SubAllocs) {
+                void* SubHost = static_cast<uint8_t*>(SlabHost) + (SubBase - SlabBase);
+                uint64_t SubAligned = PAGE_ALIGN_UP(SubSize ? SubSize : 0x1000ULL);
+                Allocations[SubBase] = AllocInfo{ SubHost, SubAligned, "SnapshotRegion", false, true };
+                auto MapIt = HostToUcMap.find(SubHost);
+                if (MapIt == HostToUcMap.end() ||
+                    SubBase >= 0xFFFF000000000000ULL ||
+                    MapIt->second < 0xFFFF000000000000ULL) {
+                    HostToUcMap[SubHost] = SubBase;
+                }
+            }
+        }
+    }
+    AddToMappedRegions(SlabBase, AlignedSlabSize, SlabHost, "SnapshotRegion", EffPerms);
+}
+
 void UnicornMem::Untrack(uint64_t UcAddr) {
     uint64_t Size = 0;
     void* HostBuf = nullptr;
+    bool SharedSlab = false;
     {
         std::unique_lock<std::shared_mutex> Guard(PoolLock);
         auto It = Allocations.find(UcAddr);
         if (It != Allocations.end()) {
             Size = It->second.Size;
             HostBuf = It->second.HostPtr;
+            SharedSlab = It->second.PartOfSharedSlab;
             if (It->second.HostPtr) {
                 auto MapIt = HostToUcMap.find(It->second.HostPtr);
                 if (MapIt != HostToUcMap.end() && MapIt->second == UcAddr) {
@@ -426,7 +472,9 @@ void UnicornMem::Untrack(uint64_t UcAddr) {
             Allocations.erase(It);
         }
     }
-    RemoveFromMappedRegions(UcAddr);
+    if (!SharedSlab) {
+        RemoveFromMappedRegions(UcAddr);
+    }
     if (HostBuf) {
         ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
     }
@@ -445,6 +493,10 @@ void UnicornMem::ReleaseAllOwnedBuffers() {
                 ToFree.insert(Info.HostPtr);
             }
         }
+        for (void* Slab : OwnedSnapshotSlabs) {
+            if (Slab) ToFree.insert(Slab);
+        }
+        OwnedSnapshotSlabs.clear();
         Allocations.clear();
         HostToUcMap.clear();
         NextPoolAddr = POOL_BASE_UC;

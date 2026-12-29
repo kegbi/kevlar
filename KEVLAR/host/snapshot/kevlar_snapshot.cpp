@@ -336,6 +336,7 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
             UnicornThread::ExportSnapshot(CbOut);
             ExExportTimerSnapshot(CbOut);
             KeExportTimerSnapshot(CbOut);
+            VirtualFs::ExportVfsHandleSnapshot(CbOut);
             {
                 char ClockLine[128] = {};
                 snprintf(ClockLine, sizeof(ClockLine), "sys_time_offset\t%lld\ntimer_res\t%u\n",
@@ -479,18 +480,12 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
     }
 
     // Parse & validate regions.tsv entries strictly before restoring memory.
-    struct RegionEntry {
-        uint64_t Begin = 0;
-        uint64_t Size = 0;
-        uint32_t Perms = 0;
-        std::string FileName;
-    };
     std::ifstream RegIndex(Root / "regions.tsv", std::ios::binary);
     if (!RegIndex.is_open()) {
         Logger::Log("{RED}[SNAPSHOT] Missing regions.tsv in %s{RESET}\n", DirPath.c_str());
         return false;
     }
-    std::vector<RegionEntry> RegionEntries;
+    std::vector<detail::SnapshotRegionEntry> RegionEntries;
     std::string Line;
     while (std::getline(RegIndex, Line)) {
         if (!Line.empty() && Line.back() == '\r') Line.pop_back();
@@ -523,40 +518,8 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
     UnicornMem::NextUsermodeAddr = Hdr.NextUsermodeAddr;
 
     uint32_t Restored = 0;
-    for (const auto& RE : RegionEntries) {
-        std::ifstream MemIn(Root / RE.FileName, std::ios::binary);
-        if (!MemIn.is_open()) return false;
-        std::vector<uint8_t> Buf(RE.Size);
-        MemIn.read((char*)Buf.data(), (std::streamsize)RE.Size);
-        if (!MemIn) return false;
-
-        uint32_t EffPerms = (RE.Perms <= UC_PROT_ALL) ? RE.Perms : UC_PROT_ALL;
-        uc_err Err = uc_mem_write(Uc, RE.Begin, Buf.data(), (size_t)RE.Size);
-        if (Err != UC_ERR_OK) {
-            uint64_t AlignedSz = PAGE_ALIGN_UP(RE.Size);
-            void* HostAlloc = _aligned_malloc((size_t)AlignedSz, 0x1000);
-            if (HostAlloc) {
-                memset(HostAlloc, 0, (size_t)AlignedSz);
-                memcpy(HostAlloc, Buf.data(), (size_t)RE.Size);
-                uc_err MapErr = UC_ERR_OK;
-                {
-                    std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
-                    MapErr = uc_mem_map_ptr(Uc, RE.Begin, AlignedSz, EffPerms, HostAlloc);
-                }
-                if (MapErr == UC_ERR_OK) {
-                    UnicornMem::TrackExistingRegion(RE.Begin, HostAlloc, AlignedSz, "SnapshotRegion", EffPerms);
-                    if (EffPerms != UC_PROT_ALL) {
-                        UnicornMem::SetPageProtection(Uc, RE.Begin, AlignedSz, EffPerms);
-                    }
-                    Restored++;
-                } else {
-                    _aligned_free(HostAlloc);
-                }
-            }
-        } else {
-            UnicornMem::SetPageProtection(Uc, RE.Begin, RE.Size, EffPerms);
-            Restored++;
-        }
+    if (!detail::RestoreSnapshotRegionsCoalesced(Uc, Root, RegionEntries, Restored)) {
+        return false;
     }
     {
         std::lock_guard<std::mutex> ThrGuard(UnicornThread::ThreadLock);
@@ -670,6 +633,8 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
     }
     if (OutRestoredRip) *OutRestoredRip = Hdr.Regs[16];
 
+    CopyTreeSafe(Root / "vfs", VirtualFs::GetVfsRoot());
+    CopyTreeSafe(Root / "vreg", VirtualFs::GetVregRoot());
     {
         std::ifstream CbIn(Root / "callbacks.tsv", std::ios::binary);
         if (CbIn.is_open()) {
@@ -684,6 +649,7 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
             KeDrainAllTimersAndDpcs(200);
             ExResetTimerSubsystem();
             UnicornThread::ResetSnapshotThreads();
+            VirtualFs::ResetVfsHandles();
             IoResetDeviceStackAndShutdownState();
             IoResetPnpAndDeviceInterfaces();
             IoResetCsqAndReinitState();
@@ -918,6 +884,18 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
                     if (CIss >> ResVal) {
                         SetVirtualTimerResolution100Ns((uint32_t)ResVal, ResVal < 156250u);
                     }
+                } else if (Kind == "vfs_handle") {
+                    std::string SGuest, SAccess, SShare, SOpts, SIsDir, SOff, SHexRel;
+                    if (CIss >> SGuest >> SAccess >> SShare >> SOpts >> SIsDir >> SOff >> SHexRel) {
+                        VirtualFs::ImportVfsHandleSnapshotRow(
+                            _strtoui64(SGuest.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SAccess.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SShare.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SOpts.c_str(), nullptr, 16),
+                            strtoul(SIsDir.c_str(), nullptr, 10) != 0,
+                            (int64_t)_strtoi64(SOff.c_str(), nullptr, 10),
+                            SHexRel);
+                    }
                 }
             }
         }
@@ -927,8 +905,6 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
             RestoredEth->Tcb.MiscFlags |= 0x4000; // ApcQueueable for pre-R8 snapshots
         }
     }
-    CopyTreeSafe(Root / "vfs", VirtualFs::GetVfsRoot());
-    CopyTreeSafe(Root / "vreg", VirtualFs::GetVregRoot());
     Logger::Log("{GRN}[SNAPSHOT] Loaded %u memory regions (%u devices) from %s{RESET}\n", Restored, Hdr.DeviceCount, DirPath.c_str());
     return true;
 }

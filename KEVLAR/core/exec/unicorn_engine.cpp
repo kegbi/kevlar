@@ -17,6 +17,7 @@
 #include "api/ex/ex_misc.h"
 #include "api/io/io_device.h"
 #include "core/io/io_manager.h"
+#include "core/registry/virtual_fs.h"
 #include "api/io/flt_filter.h"
 #include "api/mm/mm_virtual.h"
 #include "api/ob/cm_callback.h"
@@ -321,6 +322,7 @@ void UnicornEmu::Shutdown() {
     IoResetCsqAndReinitState();
     IoResetCancelAndCompletionState();
     IoManager::ResetAsyncPendingState();
+    VirtualFs::ResetVfsHandles();
     MmResetPagableSectionState();
     ntoskrnl_provider::ResetProviderSubsystems();
     CloseModReadLog();
