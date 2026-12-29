@@ -401,12 +401,19 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
         ]
         data = bytearray(0x800)
         # BootCurrent US (0x00), str (0x10); Boot0000 US (0x40), str (0x50); GUID (0x80)
+        # BootOrder US (0x90), str (0xA0); Boot0001 US (0xC0), str (0xD0)
         bc_b = "BootCurrent".encode("utf-16le")
         data[0x10 : 0x10 + len(bc_b)] = bc_b
         struct.pack_into("<HH", data, 0x00, len(bc_b), len(bc_b) + 2)
         b0_b = "Boot0000".encode("utf-16le")
         data[0x50 : 0x50 + len(b0_b)] = b0_b
         struct.pack_into("<HH", data, 0x40, len(b0_b), len(b0_b) + 2)
+        bo_b = "BootOrder".encode("utf-16le")
+        data[0xA0 : 0xA0 + len(bo_b)] = bo_b
+        struct.pack_into("<HH", data, 0x90, len(bo_b), len(bo_b) + 2)
+        b1_b = "Boot0001".encode("utf-16le")
+        data[0xD0 : 0xD0 + len(b1_b)] = b1_b
+        struct.pack_into("<HH", data, 0xC0, len(b1_b), len(b1_b) + 2)
         # PhysicalDrive0 OA (0x100), US (0x130), str (0x140); PhysicalDrive1 OA (0x180), US (0x1B0), str (0x1C0)
         p0_b = r"\??\PhysicalDrive0".encode("utf-16le")
         data[0x140 : 0x140 + len(p0_b)] = p0_b
@@ -422,7 +429,14 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
         # Buffers: fh (0x220), iosb (0x230), vlen (0x240), attr (0x248), out (0x260, 0x300 B)
         def build_code(a: Asm64, iat: dict[str, int]) -> int:
             _prolog(a, 0x80)
-            for us_off, str_off, oa_off in ((0x00, 0x10, None), (0x40, 0x50, None), (0x130, 0x140, 0x100), (0x1B0, 0x1C0, 0x180)):
+            for us_off, str_off, oa_off in (
+                (0x00, 0x10, None),
+                (0x40, 0x50, None),
+                (0x90, 0xA0, None),
+                (0xC0, 0xD0, None),
+                (0x130, 0x140, 0x100),
+                (0x1B0, 0x1C0, 0x180),
+            ):
                 a.lea_reg_rva(R10, BASE_RVA + us_off)
                 a.lea_reg_rva(RAX, BASE_RVA + str_off)
                 a.emit(b"\x49\x89\x42\x08")
@@ -460,6 +474,36 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             a.lea_reg_rva(R10, BASE_RVA + 0x260)
             a.emit(b"\x41\x8B\x02")
             _fail_if_ne_imm32(a, 1, 4)
+
+            # 2b) ExGetFirmwareEnvironmentVariable(BootOrder) -> 2 bytes, 0x0000
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\xC7\x02\x00\x01\x00\x00")
+            a.lea_reg_rva(RCX, BASE_RVA + 0x90)
+            a.lea_reg_rva(RDX, BASE_RVA + 0x80)
+            a.lea_reg_rva(R8, BASE_RVA + 0x260)
+            a.lea_reg_rva(R9, BASE_RVA + 0x240)
+            a.lea_reg_rva(RAX, BASE_RVA + 0x248)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.call_iat(iat["ExGetFirmwareEnvironmentVariable"])
+            _fail_if_ne_imm32(a, 0, 17)
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 2, 18)
+            a.lea_reg_rva(R10, BASE_RVA + 0x260)
+            a.emit(b"\x41\x0F\xB7\x02")  # movzx eax, word ptr [r10]
+            _fail_if_ne_imm32(a, 0, 19)
+
+            # 2c) ExGetFirmwareEnvironmentVariable(Boot0001) -> STATUS_VARIABLE_NOT_FOUND (0xC0000100)
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\xC7\x02\x00\x02\x00\x00")
+            a.lea_reg_rva(RCX, BASE_RVA + 0xC0)
+            a.lea_reg_rva(RDX, BASE_RVA + 0x80)
+            a.lea_reg_rva(R8, BASE_RVA + 0x260)
+            a.lea_reg_rva(R9, BASE_RVA + 0x240)
+            a.lea_reg_rva(RAX, BASE_RVA + 0x248)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.call_iat(iat["ExGetFirmwareEnvironmentVariable"])
+            _fail_if_ne_imm32(a, 0xC0000100, 20)
 
             # 3) ZwCreateFile(\??\PhysicalDrive1) -> STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034)
             a.lea_reg_rva(RCX, BASE_RVA + 0x220)

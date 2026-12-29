@@ -36,3 +36,7 @@ NTSTATUS h_ZwFsControlFile(
 NTSTATUS h_ZwCancelIoFile(HANDLE FileHandle, PVOID IoStatusBlock);
 NTSTATUS h_ZwCancelIoFileEx(HANDLE FileHandle, PVOID IoRequestToCancel, PVOID IoStatusBlock);
 void NtFileResetCatRootState();
+void NtFileTrackCatRootDirHandle(HANDLE Handle, const wchar_t* PathStr);
+void NtFileUntrackCatRootDirHandle(HANDLE Handle);
+bool NtFileIsGuestDeviceFileObjectSync(uint64_t FileObjUc);
+void NtFileWriteCallerIoStatusBlock(PVOID IoStatusBlock, _IO_STATUS_BLOCK* HostIsb, uc_engine* Uc, NTSTATUS Status, ULONG_PTR Info);

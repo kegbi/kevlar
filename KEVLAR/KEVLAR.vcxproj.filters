@@ -213,6 +213,9 @@
     <ClCompile Include="core\memory\unicorn_memory.cpp">
       <Filter>core\memory</Filter>
     </ClCompile>
+    <ClCompile Include="core\memory\unicorn_memory_prot.cpp">
+      <Filter>core\memory</Filter>
+    </ClCompile>
     <ClCompile Include="core\memory\guest_page_tables.cpp">
       <Filter>core\memory</Filter>
     </ClCompile>
@@ -391,6 +394,9 @@
       <Filter>api\nt</Filter>
     </ClCompile>
     <ClCompile Include="api\nt\nt_file.cpp">
+      <Filter>api\nt</Filter>
+    </ClCompile>
+    <ClCompile Include="api\nt\nt_file_ops.cpp">
       <Filter>api\nt</Filter>
     </ClCompile>
     <ClCompile Include="api\nt\nt_registry.cpp">

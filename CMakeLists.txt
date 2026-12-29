@@ -96,6 +96,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/loader/kernel_structs.cpp
     KEVLAR/core/loader/os_layout.cpp
     KEVLAR/core/memory/unicorn_memory.cpp
+    KEVLAR/core/memory/unicorn_memory_prot.cpp
     KEVLAR/core/memory/guest_page_tables.cpp
     KEVLAR/core/memory/guest_page_tables_huge.cpp
     KEVLAR/core/memory/guest_pfn_database.cpp
@@ -163,6 +164,7 @@ set(KEVLAR_SOURCES
     KEVLAR/api/nt/nt_query_firmware.cpp
     KEVLAR/api/nt/nt_query_process.cpp
     KEVLAR/api/nt/nt_file.cpp
+    KEVLAR/api/nt/nt_file_ops.cpp
     KEVLAR/api/nt/nt_registry.cpp
     KEVLAR/api/nt/nt_reg_notify.cpp
     KEVLAR/api/nt/nt_reg_notify.h

@@ -157,6 +157,7 @@
     <ClCompile Include="core\loader\kernel_structs.cpp" />
     <ClCompile Include="core\loader\os_layout.cpp" />
     <ClCompile Include="core\memory\unicorn_memory.cpp" />
+    <ClCompile Include="core\memory\unicorn_memory_prot.cpp" />
     <ClCompile Include="core\memory\guest_page_tables.cpp" />
     <ClCompile Include="core\memory\guest_page_tables_huge.cpp" />
     <ClCompile Include="core\memory\guest_pfn_database.cpp" />
@@ -217,6 +218,7 @@
     <ClCompile Include="api\nt\nt_query_firmware.cpp" />
     <ClCompile Include="api\nt\nt_query_process.cpp" />
     <ClCompile Include="api\nt\nt_file.cpp" />
+    <ClCompile Include="api\nt\nt_file_ops.cpp" />
     <ClCompile Include="api\nt\nt_registry.cpp" />
     <ClCompile Include="api\nt\nt_reg_notify.cpp" />
     <ClCompile Include="api\nt\nt_memory.cpp" />
