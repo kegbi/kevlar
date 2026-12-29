@@ -219,6 +219,9 @@
     <ClCompile Include="core\memory\guest_page_tables_huge.cpp">
       <Filter>core\memory</Filter>
     </ClCompile>
+    <ClCompile Include="core\memory\guest_pfn_database.cpp">
+      <Filter>core\memory</Filter>
+    </ClCompile>
     <ClCompile Include="core\object\handle_manager.cpp">
       <Filter>core\object</Filter>
     </ClCompile>

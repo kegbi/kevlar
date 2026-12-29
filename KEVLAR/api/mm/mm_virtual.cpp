@@ -35,6 +35,8 @@ BOOLEAN h_MmIsAddressValid(PVOID VirtualAddress) {
 
     if (GuestPageTables::IsSelfRefVa(Va))
         return GuestPageTables::ResolveSelfRefVa(Uc, Va) != nullptr ? TRUE : FALSE;
+    if (GuestPageTables::IsPfnDatabaseVa(Va))
+        return GuestPageTables::ResolvePfnDatabaseVa(Uc, Va) != nullptr ? TRUE : FALSE;
 
     if (UnicornMem::IsTracked(Va))
         return TRUE;

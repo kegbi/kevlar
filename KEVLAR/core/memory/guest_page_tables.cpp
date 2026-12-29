@@ -70,6 +70,8 @@ void CollectMappedVaRangesOutsideLock(uint64_t OwnerProcUc, std::vector<RawVaRan
     }
 }
 
+} // namespace
+
 uint64_t BuildPteValueForPage(uint64_t PageVa, void* HostPagePtr, uint32_t UcPerms) {
     if (!HostPagePtr || UcPerms == UC_PROT_NONE)
         return 0ULL;
@@ -130,6 +132,7 @@ void EnsurePtFor2MbChunkLocked(ProcessHierarchy& H, uint64_t ChunkVaBase) {
     } else {
         PdptPa = H.Pml4Host[Pml4Idx] & kPtePfnMask;
     }
+    RecordPhysPfnInfoLocked(PdptPa, kPxeBaseVa + ((uint64_t)Pml4Idx << 3), H.Cr3Phys >> 12, 1u, true);
 
     auto* PdptHost = (uint64_t*)ProcessVmManager::LookupRegisteredPhysPageHostNoSync(PdptPa);
     if (!PdptHost) return;
@@ -146,6 +149,7 @@ void EnsurePtFor2MbChunkLocked(ProcessHierarchy& H, uint64_t ChunkVaBase) {
         gDirectoryTablePages.insert(PdPa);
         PdptHost[PdptIdx] = PdPa | DirFlags;
     }
+    RecordPhysPfnInfoLocked(PdPa, kPpeBaseVa + ((((uint64_t)Pml4Idx << 9) | (uint64_t)PdptIdx) << 3), PdptPa >> 12, 1u, true);
 
     auto* PdHost = (uint64_t*)ProcessVmManager::LookupRegisteredPhysPageHostNoSync(PdPa);
     if (!PdHost) return;
@@ -175,7 +179,10 @@ void EnsurePtFor2MbChunkLocked(ProcessHierarchy& H, uint64_t ChunkVaBase) {
             H.ChunkToPtPa[ChunkVaBase >> 21] = PtPa;
         }
     }
+    RecordPhysPfnInfoLocked(PtPa, kPdeBaseVa + (((ChunkVaBase & 0xFFFFFFFFFFFFULL) >> 21) << 3), PdPa >> 12, 1u, true);
 }
+
+namespace {
 
 ProcessHierarchy& EnsureProcessRootLocked(uint64_t Cr3Phys, uint64_t OwnerProcUc) {
     if (!Cr3Phys) Cr3Phys = 0x1AD000ULL;
@@ -203,6 +210,7 @@ ProcessHierarchy& EnsureProcessRootLocked(uint64_t Cr3Phys, uint64_t OwnerProcUc
                 Pml4Host[KSlot] = KPdptPa | KernDirFlags;
             }
         }
+        RecordPhysPfnInfoLocked(Cr3Phys, kPxeSelfMapVa, Cr3Phys >> 12, 1u, true);
     }
     auto Ins = gHierarchies.emplace(Cr3Phys, std::move(H));
     return Ins.first->second;
@@ -246,12 +254,25 @@ void PopulatePtFrameRangeLocked(PtFrameMeta& Frame, uint64_t SubStartVa, uint64_
     if (Hi <= Lo)
         return;
 
+    if (IsPfnDatabaseVa(ChunkStart)) {
+        PopulatePfnDatabasePtFrameLocked(Frame, Lo, Hi);
+        if (Lo == ChunkStart && Hi == ChunkEnd)
+            Frame.Populated = true;
+        return;
+    }
+
     const uint64_t Owner = (ChunkStart >= 0xFFFF800000000000ULL) ? EPROCESS_BASE_UC : Frame.OwnerProcUc;
     for (uint64_t Va = Lo; Va < Hi; Va += 0x1000ULL) {
         uint32_t Idx = (uint32_t)((Va >> 12) & 0x1FFULL);
         uint32_t Perms = UC_PROT_ALL;
         void* HostPage = ProcessVmManager::ResolveVaForProcessNoSelfRef(Owner, Va, Perms);
-        Frame.HostEntries[Idx] = BuildPteValueForPage(Va, HostPage, Perms);
+        const uint64_t Pte = BuildPteValueForPage(Va, HostPage, Perms);
+        Frame.HostEntries[Idx] = Pte;
+        if ((Pte & 1ULL) != 0) {
+            const uint64_t LeafPa = Pte & kPtePfnMask;
+            const uint64_t LeafPteVa = kPteBaseVa + (((Va & 0xFFFFFFFFFFFFULL) >> 12) << 3);
+            RecordPhysPfnInfoLocked(LeafPa, LeafPteVa, Frame.PtPa >> 12, 0u, Va >= 0xFFFF800000000000ULL);
+        }
     }
     if (Lo == ChunkStart && Hi == ChunkEnd)
         Frame.Populated = true;
@@ -465,6 +486,8 @@ void EnsureHierarchyForProcess(uint64_t Cr3, uint64_t OwnerProcUc) {
 
     std::vector<detail::RawVaRange> Ranges;
     detail::CollectMappedVaRangesOutsideLock(OwnerProcUc, Ranges);
+    uint64_t LowPhysEnd = 0, HighPhysEnd = 0;
+    ProcessVmManager::GetAllocatedPhysRanges(LowPhysEnd, HighPhysEnd);
 
     std::lock_guard<std::mutex> Lock(gPtMutex);
     ProcessHierarchy& H = detail::EnsureProcessRootLocked(Cr3Phys, OwnerProcUc);
@@ -482,6 +505,7 @@ void EnsureHierarchyForProcess(uint64_t Cr3, uint64_t OwnerProcUc) {
             if (Cur == LastChunk) break;
         }
     }
+    detail::EnsurePfnDatabaseChunksLocked(H, LowPhysEnd, HighPhysEnd);
 }
 
 void SyncForPhysicalSpan(uint64_t PhysAddr, uint64_t SpanBytes) {
@@ -535,7 +559,7 @@ void SyncForPhysicalSpan(uint64_t PhysAddr, uint64_t SpanBytes) {
 }
 
 void NotifyVaRangeChanged(uint64_t StartVa, uint64_t EndVa) {
-    if (EndVa <= StartVa || IsSelfRefVa(StartVa))
+    if (EndVa <= StartVa || IsSelfRefVa(StartVa) || IsPfnDatabaseVa(StartVa))
         return;
     const uint64_t LoPage = StartVa & ~0xFFFULL;
     const uint64_t HiPage = PAGE_ALIGN_UP(EndVa);
@@ -685,7 +709,7 @@ void* ResolveSelfRefVa(uc_engine* Uc, uint64_t SelfVa) {
     }
 
     auto PtIt = gPtFrames.find(CurTablePa);
-    if (PtIt != gPtFrames.end() && !PtIt->second.Populated) {
+    if (PtIt != gPtFrames.end() && (!PtIt->second.Populated || IsPfnDatabaseVa(PtIt->second.ChunkVaBase))) {
         PopulatePtFrameRangeLocked(PtIt->second, PtIt->second.ChunkVaBase, PtIt->second.ChunkVaBase + 0x200000ULL);
     }
 
@@ -743,6 +767,7 @@ void ResetAll() {
     gHierarchies.clear();
     gDirectoryTablePages.clear();
     gPtFrames.clear();
+    ResetPfnDatabaseLocked();
 }
 
 } // namespace GuestPageTables

@@ -273,6 +273,14 @@ bool ReadGuestBytesForGdb(uc_engine* TargetUc, uint64_t Addr, uint8_t* OutBuf, s
             Done += Chunk;
             continue;
         }
+        if (GuestPageTables::IsPfnDatabaseVa(CurVa)) {
+            void* PfnPtr = GuestPageTables::ResolvePfnDatabaseVa(TargetUc, CurVa);
+            if (!PfnPtr)
+                return false;
+            memcpy(OutBuf + Done, PfnPtr, Chunk);
+            Done += Chunk;
+            continue;
+        }
 
         if (TargetUc && uc_mem_read(TargetUc, CurVa, OutBuf + Done, Chunk) == UC_ERR_OK) {
             Done += Chunk;
@@ -351,6 +359,14 @@ bool WriteGuestBytesForGdb(uc_engine* TargetUc, uint64_t Addr, const uint8_t* In
             }
             if (TargetUc)
                 GuestPageTables::FlushPendingWriteThrough(TargetUc);
+            Done += Chunk;
+            continue;
+        }
+        if (GuestPageTables::IsPfnDatabaseVa(CurVa)) {
+            void* PfnPtr = GuestPageTables::ResolvePfnDatabaseVa(TargetUc, CurVa);
+            if (!PfnPtr)
+                return false;
+            memcpy(PfnPtr, InBuf + Done, Chunk);
             Done += Chunk;
             continue;
         }

@@ -9,6 +9,7 @@ struct RamRange {
 extern RamRange myRam[9];
 extern uint64_t AllocatedContiguous;
 
+uint32_t GetSimulatedPhysicalPageCount();
 RamRange* h_MmGetPhysicalMemoryRanges();
 PVOID h_MmAllocateContiguousMemory(SIZE_T NumberOfBytes, uintptr_t HighestAcceptableAddress);
 PVOID h_MmAllocateContiguousMemorySpecifyCache(SIZE_T NumberOfBytes, uintptr_t LowestAcceptableAddress, uintptr_t HighestAcceptableAddress, uintptr_t BoundaryAddressMultiple, uint32_t CacheType);

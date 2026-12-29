@@ -78,6 +78,7 @@ namespace ProcessVmManager {
     uint64_t GetPhysicalAddressForHostPtr(void* HostPtr);
     void ExportPhysicalMappings(std::vector<std::pair<uint64_t, uint64_t>>& OutGuestVaToPhysPage, uint64_t& OutNextPhys, uint64_t& OutNextLowPhys);
     void ImportPhysicalMappings(const std::vector<std::pair<uint64_t, uint64_t>>& GuestVaToPhysPage, uint64_t NextPhys, uint64_t NextLowPhys);
+    void GetAllocatedPhysRanges(uint64_t& OutLowEnd, uint64_t& OutHighEnd);
 }
 
 NTSTATUS h_ZwCreateSection(

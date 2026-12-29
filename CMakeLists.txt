@@ -98,6 +98,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/memory/unicorn_memory.cpp
     KEVLAR/core/memory/guest_page_tables.cpp
     KEVLAR/core/memory/guest_page_tables_huge.cpp
+    KEVLAR/core/memory/guest_pfn_database.cpp
     KEVLAR/core/object/handle_manager.cpp
     KEVLAR/core/process/unicorn_threading.cpp
     KEVLAR/core/registry/virtual_fs.cpp

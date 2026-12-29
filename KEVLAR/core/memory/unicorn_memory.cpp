@@ -275,6 +275,7 @@ void* UnicornMem::ResolveGuestToHost(uint64_t UcAddr) {
         return nullptr;
     if (void* P = UcToHost(UcAddr)) return P;
     if (GuestPageTables::IsSelfRefVa(UcAddr)) return GuestPageTables::ResolveSelfRefVa(nullptr, UcAddr);
+    if (GuestPageTables::IsPfnDatabaseVa(UcAddr)) return GuestPageTables::ResolvePfnDatabaseVa(nullptr, UcAddr);
     return ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(UcAddr);
 }
 

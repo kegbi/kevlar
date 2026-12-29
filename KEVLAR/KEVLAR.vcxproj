@@ -159,6 +159,7 @@
     <ClCompile Include="core\memory\unicorn_memory.cpp" />
     <ClCompile Include="core\memory\guest_page_tables.cpp" />
     <ClCompile Include="core\memory\guest_page_tables_huge.cpp" />
+    <ClCompile Include="core\memory\guest_pfn_database.cpp" />
     <ClCompile Include="core\object\handle_manager.cpp" />
     <ClCompile Include="core\process\unicorn_threading.cpp" />
     <ClCompile Include="core\coverage\edge_coverage.cpp" />

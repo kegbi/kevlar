@@ -914,6 +914,7 @@ void* ProcessVmManager::ResolveVaToHostPtr(uint64_t Va) {
     if (Blocked)
         return nullptr;
     if (GuestPageTables::IsSelfRefVa(Va)) return GuestPageTables::ResolveSelfRefVa(nullptr, Va);
+    if (GuestPageTables::IsPfnDatabaseVa(Va)) return GuestPageTables::ResolvePfnDatabaseVa(nullptr, Va);
     if (void* P = ResolveProcessOrAliasVaToHostPtr(Va)) return P;
     if (void* P = UnicornMem::UcToHost(Va)) return P;
     {

@@ -493,6 +493,82 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
                                     ExportName, Rva);
                             }
                         }
+                        if (!ExportName && Rva + 20 <= Mod.Size) {
+                            static const uint8_t MmAllocIndHead[11] = {
+                                0x48, 0x83, 0xEC, 0x28, 0x45, 0x33, 0xC9,
+                                0x45, 0x33, 0xC0, 0xE8
+                            };
+                            static const uint8_t MmAllocIndTail[5] = {
+                                0x48, 0x83, 0xC4, 0x28, 0xC3
+                            };
+                            if (memcmp(Fn, MmAllocIndHead, sizeof(MmAllocIndHead)) == 0 &&
+                                memcmp(Fn + 15, MmAllocIndTail, sizeof(MmAllocIndTail)) == 0) {
+                                int32_t Rel = 0;
+                                memcpy(&Rel, Fn + 11, sizeof(Rel));
+                                const int64_t CalleeRvaSigned = (int64_t)(Rva + 15) + (int64_t)Rel;
+                                if (CalleeRvaSigned >= 0 && (uint64_t)CalleeRvaSigned + 64 <= Mod.Size) {
+                                    const uint8_t* CalleeFn = (const uint8_t*)Mod.Pe->GetMappedImageBase() + (uint64_t)CalleeRvaSigned;
+                                    static const uint8_t TestRcxPage[7] = {
+                                        0x48, 0xF7, 0xC1, 0xFF, 0x0F, 0x00, 0x00
+                                    };
+                                    for (size_t Off = 0; Off + sizeof(TestRcxPage) <= 64; Off++) {
+                                        if (memcmp(CalleeFn + Off, TestRcxPage, sizeof(TestRcxPage)) == 0) {
+                                            ExportName = "MmAllocateIndependentPages";
+                                            Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx){RESET}\n",
+                                                ExportName, Rva);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!ExportName && Rva + 32 <= Mod.Size) {
+                            static const uint8_t MmAllocIndExSig[32] = {
+                                0x44, 0x89, 0x4C, 0x24, 0x20,
+                                0x4C, 0x89, 0x44, 0x24, 0x18,
+                                0x53, 0x55, 0x57,
+                                0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+                                0x48, 0x83, 0xEC, 0x60,
+                                0x48, 0xF7, 0xC1, 0xFF, 0x0F, 0x00, 0x00
+                            };
+                            if (memcmp(Fn, MmAllocIndExSig, sizeof(MmAllocIndExSig)) == 0) {
+                                ExportName = "MmAllocateIndependentPagesEx";
+                                Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx){RESET}\n",
+                                    ExportName, Rva);
+                            }
+                        }
+                        if (!ExportName && Rva + 0x50 <= Mod.Size) {
+                            static const uint8_t MmFreeIndHead[23] = {
+                                0x48, 0x89, 0x5C, 0x24, 0x20,
+                                0x55, 0x56, 0x57,
+                                0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+                                0x48, 0x8B, 0xEC,
+                                0x48, 0x83, 0xEC, 0x60
+                            };
+                            static const uint8_t TestRdxPage[7] = {
+                                0x48, 0xF7, 0xC2, 0xFF, 0x0F, 0x00, 0x00
+                            };
+                            static const uint8_t PteMaskImm[10] = {
+                                0x48, 0xB8, 0xF8, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00
+                            };
+                            if (memcmp(Fn, MmFreeIndHead, sizeof(MmFreeIndHead)) == 0) {
+                                bool HasTestRdx = false;
+                                bool HasPteMask = false;
+                                for (size_t Off = 0; Off + sizeof(TestRdxPage) <= 0x50; Off++) {
+                                    if (memcmp(Fn + Off, TestRdxPage, sizeof(TestRdxPage)) == 0)
+                                        HasTestRdx = true;
+                                }
+                                for (size_t Off = 0; Off + sizeof(PteMaskImm) <= 0x50; Off++) {
+                                    if (memcmp(Fn + Off, PteMaskImm, sizeof(PteMaskImm)) == 0)
+                                        HasPteMask = true;
+                                }
+                                if (HasTestRdx && HasPteMask) {
+                                    ExportName = "MmFreeIndependentPages";
+                                    Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx){RESET}\n",
+                                        ExportName, Rva);
+                                }
+                            }
+                        }
                         if (!ExportName) {
                             ExportName = LookupNtoskrnlSsdtName(Mod, Rva);
                             if (ExportName) {

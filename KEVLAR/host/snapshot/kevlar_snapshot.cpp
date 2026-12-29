@@ -244,7 +244,7 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
         for (uint32_t I = 0; I < Count; I++) {
             uint64_t Begin = Regions[I].begin;
             uint64_t Size = Regions[I].end - Regions[I].begin + 1;
-            if (Size == 0 || Size > (64ULL * 1024ULL * 1024ULL) || GuestPageTables::IsSelfRefVa(Begin)) continue;
+            if (Size == 0 || Size > (64ULL * 1024ULL * 1024ULL) || GuestPageTables::IsSelfRefVa(Begin) || GuestPageTables::IsPfnDatabaseVa(Begin)) continue;
             std::vector<uint8_t> Buf(Size, 0);
             bool AnyPageOk = false;
             for (uint64_t Off = 0; Off < Size; ) {
@@ -508,7 +508,7 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
         uint64_t Begin = _strtoui64(BeginStr.c_str(), nullptr, 16);
         uint64_t Size = _strtoui64(SizeStr.c_str(), nullptr, 16);
         uint32_t Perms = (uint32_t)strtoul(PermsStr.c_str(), nullptr, 10);
-        if (Size == 0 || Size > (64ULL * 1024ULL * 1024ULL) || GuestPageTables::IsSelfRefVa(Begin)) continue;
+        if (Size == 0 || Size > (64ULL * 1024ULL * 1024ULL) || GuestPageTables::IsSelfRefVa(Begin) || GuestPageTables::IsPfnDatabaseVa(Begin)) continue;
         std::error_code SizeEc;
         uintmax_t ActualSz = fs::file_size(Root / FileName, SizeEc);
         if (SizeEc || ActualSz < Size) {

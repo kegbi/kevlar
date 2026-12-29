@@ -152,7 +152,7 @@ void ProcessVmManager::CollectProcessUserMappings(uint64_t OwnerProcUc, std::vec
 void* ProcessVmManager::ResolveVaForProcessNoSelfRef(uint64_t OwnerProcUc, uint64_t PageVa, uint32_t& OutUcPerms) {
     PageVa &= ~0xFFFULL;
     OutUcPerms = UC_PROT_ALL;
-    if (!PageVa || GuestPageTables::IsSelfRefVa(PageVa)) return nullptr;
+    if (!PageVa || GuestPageTables::IsSelfRefVa(PageVa) || GuestPageTables::IsPfnDatabaseVa(PageVa)) return nullptr;
     {
         std::lock_guard<std::mutex> Lock(VirtualAllocMutex);
         if (PageVa < 0x0000800000000000ULL) {
@@ -771,6 +771,12 @@ NTSTATUS h_ZwFreeVirtualMemory(
     if (OwnerUc == CurUc && ClearSize > 0) UnicornMem::ClearPageProtection(ClearBase, ClearSize);
     else if (ClearSize > 0) GuestPageTables::NotifyVaRangeChanged(ClearBase, ClearBase + ClearSize);
     return STATUS_SUCCESS;
+}
+
+void ProcessVmManager::GetAllocatedPhysRanges(uint64_t& OutLowEnd, uint64_t& OutHighEnd) {
+    std::lock_guard<std::mutex> Lock(VirtualAllocMutex);
+    OutLowEnd = NextLowContigPhysAddr;
+    OutHighEnd = NextPhysPageAddr;
 }
 
 void* ProcessVmManager::ResolveProcessVaRange(uint64_t OwnerUc, uint64_t Addr, uint64_t ReqSize) {

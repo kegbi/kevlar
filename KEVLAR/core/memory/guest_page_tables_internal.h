@@ -66,6 +66,15 @@ extern std::unordered_map<uint64_t, ProcessHierarchy> gHierarchies;
 extern std::unordered_set<uint64_t> gDirectoryTablePages;
 extern std::unordered_map<uint64_t, PtFrameMeta> gPtFrames;
 
+struct PfnPageInfo {
+    uint64_t PteAddress = 0; // Self-ref VA of PML4E/PDPTE/PDE/PTE mapping this PFN
+    uint64_t PteFrame   = 0; // Parent page-table PFN containing PteAddress
+    uint16_t UsedPtes   = 0; // Non-zero for PT/PD/PDPT/PML4 pages
+};
+
+extern std::unordered_map<uint64_t, PfnPageInfo> gPhysPfnInfo;
+extern std::unordered_map<uint64_t, void*> gPfnDbPages; // PageOff -> 4 KB aligned host buffer
+
 extern std::mutex gSelfRefMapLock;
 extern std::unordered_map<uc_engine*, std::unordered_set<uint64_t>> gEngineSelfRefPages;
 extern std::atomic<bool> gHasAnyCr3Overrides;
@@ -91,9 +100,17 @@ inline uint64_t GetOverrideScopeKey(uint64_t Cr3Phys, uint64_t Va) {
 inline bool IsProtectedEmulatorPage(uint64_t PageVa) {
     return !PageVa ||
            IsSelfRefVa(PageVa) ||
+           IsPfnDatabaseVa(PageVa) ||
            PageVa == (EXCEPTION_TRAMPOLINE_UC & ~0xFFFULL) ||
            (PageVa >= SENTINEL_BASE_UC && PageVa < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE);
 }
+
+uint64_t BuildPteValueForPage(uint64_t PageVa, void* HostPagePtr, uint32_t UcPerms);
+void EnsurePtFor2MbChunkLocked(ProcessHierarchy& H, uint64_t ChunkVaBase);
+void RecordPhysPfnInfoLocked(uint64_t PhysPagePa, uint64_t PteAddress, uint64_t PteFrame, uint16_t UsedPtes, bool OverwriteIfLeaf = false);
+void EnsurePfnDatabaseChunksLocked(ProcessHierarchy& H, uint64_t LowPhysEnd, uint64_t HighPhysEnd);
+void PopulatePfnDatabasePtFrameLocked(PtFrameMeta& Frame, uint64_t Lo, uint64_t Hi);
+void ResetPfnDatabaseLocked();
 
 uint64_t ReadActiveCr3ForEngine(uc_engine* Uc, uint64_t& OutOwnerProcUc);
 void PopulatePtFrameRangeLocked(PtFrameMeta& Frame, uint64_t SubStartVa, uint64_t SubEndVa);

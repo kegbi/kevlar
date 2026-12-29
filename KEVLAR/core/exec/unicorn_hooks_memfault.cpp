@@ -160,6 +160,10 @@ bool UnicornEmu::Hooks::OnMemWriteUnmapped(uc_engine* Uc, uc_mem_type Type, uint
             GuestPageTables::ApplySelfRefWriteThrough(Uc, Addr, Size, (uint64_t)Value);
             return true;
         }
+    } else if (GuestPageTables::IsPfnDatabaseVa(PageAddr)) {
+        if (GuestPageTables::TryMapPfnDatabasePageOnEngine(Uc, PageAddr)) {
+            return true;
+        }
     } else if (!BlockedByGuestPte) {
         if (void* ProcHostPage = ProcessVmManager::ResolveVaToHostPtr(PageAddr)) {
             uint32_t Perms = UnicornMem::GetPageProtection(PageAddr, UC_PROT_ALL);

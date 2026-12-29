@@ -140,6 +140,13 @@ bool ValidateAndEnsureGuestRange(uc_engine* Uc, uint64_t Addr, size_t Size, bool
             OutFaultAddr = (Page == PageStart) ? Addr : Page;
             return false;
         }
+        if (GuestPageTables::IsPfnDatabaseVa(Page)) {
+            if ((ReqPerm & UC_PROT_EXEC) == 0 && GuestPageTables::TryMapPfnDatabasePageOnEngine(Uc, Page)) {
+                continue;
+            }
+            OutFaultAddr = (Page == PageStart) ? Addr : Page;
+            return false;
+        }
 
         if (GuestPageTables::IsEnginePageBlockedByGuestPte(Uc, Page)) {
             OutFaultAddr = (Page == PageStart) ? Addr : Page;

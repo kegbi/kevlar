@@ -8,6 +8,7 @@
 #include "host/providers/provider.h"
 #include "host/providers/static_export_provider.h"
 #include "api/ex/ex_sync.h"
+#include "api/mm/mm_pool.h"
 #include "core/loader/environment.h"
 #include "core/loader/os_layout.h"
 #include "core/memory/guest_page_tables.h"
@@ -246,7 +247,7 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         auto Kusd = (uint8_t*)KusdBlock;
         const auto OsVer = KevlarTelemetry::GetEffectiveOsVersion();
         const DWORD ProcCount = KevlarGlobal::GetVirtualProcessorCount();
-        const uint32_t PhysPages = 2097152u;
+        const uint32_t PhysPages = GetSimulatedPhysicalPageCount();
         const uint32_t Cookie = (0x5A3C9E17u ^ (OsVer.Build * 0x9E3779B1u) ^ (OsVer.Major << 8) ^ OsVer.Minor) | 1u;
 
         // Hermetic KUSER_SHARED_DATA baseline (zero reads from host 0x7FFE0000)
@@ -291,7 +292,7 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         *(uint32_t*)(Kusd + 0x2D0) = (uint32_t)OsVer.SuiteMask;
         *(uint8_t*)(Kusd + 0x2D4)  = 0u;        // KdDebuggerEnabled
         *(uint8_t*)(Kusd + 0x2D5)  = 0x02u;     // MitigationPolicies (NX AlwaysOn)
-        *(uint32_t*)(Kusd + 0x2E8) = PhysPages; // NumberOfPhysicalPages (8 GiB)
+        *(uint32_t*)(Kusd + 0x2E8) = PhysPages; // NumberOfPhysicalPages (matches myRam)
         *(uint8_t*)(Kusd + 0x2EC)  = 0u;        // SafeBootMode
         *(int64_t*)(Kusd + 0x300)  = GetVirtualQpcHz();
         *(uint32_t*)(Kusd + 0x330) = Cookie;    // Deterministic Cookie
@@ -772,6 +773,34 @@ void UnicornEmu::PatchSystemModuleExports() {
                 }
             }
         }
+    }
+    for (const auto& Mod : MappedSysMods) {
+        if (_stricmp(Mod.Name.c_str(), "ntoskrnl.exe") != 0 || !Mod.Pe)
+            continue;
+        auto* HostBase = (uint8_t*)UnicornMem::UcToHost(Mod.UcBase);
+        const uint64_t CaptureRva = Mod.Pe->GetExport(std::string("KeCapturePersistentThreadState"));
+        if (!HostBase || !CaptureRva || CaptureRva >= Mod.Size)
+            break;
+        const uint64_t ScanEnd = (CaptureRva + 0x400ULL < Mod.Size) ? (CaptureRva + 0x400ULL) : Mod.Size;
+        for (uint64_t Off = CaptureRva; Off + 11 <= ScanEnd; ++Off) {
+            const uint8_t* P = HostBase + Off;
+            // mov rax, [rip+disp32]; mov [rbx+0x18], rax (MmPfnDatabase)
+            if (P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
+                P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x18) {
+                const int32_t Disp = *(const int32_t*)(P + 3);
+                const int64_t TargetSigned = (int64_t)(Off + 7) + (int64_t)Disp;
+                if (TargetSigned > 0 && (TargetSigned & 7) == 0 &&
+                    (uint64_t)TargetSigned + 8 <= Mod.Size &&
+                    IsRvaInWritableSection(HostBase, (uint32_t)TargetSigned)) {
+                    const uint64_t PfnGlobalRva = (uint64_t)TargetSigned;
+                    *(uint64_t*)(HostBase + PfnGlobalRva) = GuestPageTables::kPfnDatabaseBaseVa;
+                    Logger::Log("{CYN}  Patched MmPfnDatabase at RVA 0x%llx -> UC 0x%llx{RESET}\n",
+                        (unsigned long long)PfnGlobalRva, (unsigned long long)GuestPageTables::kPfnDatabaseBaseVa);
+                    break;
+                }
+            }
+        }
+        break;
     }
     ResolveNtoskrnlIat(PrimaryEngine);
     for (const auto& Mod : MappedSysMods) {

@@ -12,6 +12,15 @@ RamRange myRam[9] = { { 0x1000, 0x57000 }, { 0x59000, 0x46000 }, { 0x100000, 0xb
 
 uint64_t AllocatedContiguous = 0;
 
+uint32_t GetSimulatedPhysicalPageCount() {
+    uint64_t TotalPages = 0;
+    for (const auto& Range : myRam) {
+        if (Range.size == 0) break;
+        TotalPages += (Range.size >> 12);
+    }
+    return (uint32_t)TotalPages;
+}
+
 RamRange* h_MmGetPhysicalMemoryRanges() {
     uc_engine* Uc = UnicornThread::GetCurrentEngine();
     if (!Uc) Uc = UnicornEmu::PrimaryEngine;
@@ -83,6 +92,10 @@ unsigned long long h_MmGetPhysicalAddress(uint64_t BaseAddress) {
         uc_engine* Uc = UnicornThread::GetCurrentEngine();
         if (!Uc) Uc = UnicornEmu::PrimaryEngine;
         HostPagePtr = GuestPageTables::ResolveSelfRefVa(Uc, PageVa);
+    } else if (GuestPageTables::IsPfnDatabaseVa(PageVa)) {
+        uc_engine* Uc = UnicornThread::GetCurrentEngine();
+        if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+        HostPagePtr = GuestPageTables::ResolvePfnDatabaseVa(Uc, PageVa);
     }
     if (!HostPagePtr) {
         HostPagePtr = ProcessVmManager::ResolveVaToHostPtr(PageVa);

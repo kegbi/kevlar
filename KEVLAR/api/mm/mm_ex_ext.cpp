@@ -13,9 +13,11 @@
 #include "api/ps/se_security_ops.h"
 #include "core/registry/virtual_fs.h"
 #include "core/loader/os_layout.h"
+#include "core/memory/guest_page_tables.h"
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -25,6 +27,7 @@ std::mutex gMmExMu;
 uint64_t gNextLuid = 0x1000ULL;
 uint64_t gNextSecureHandle = 0x5345430000000001ULL;
 std::unordered_set<uint64_t> gSecureHandles;
+std::unordered_map<uint64_t, uint64_t> gIndependentAllocs;
 
 uc_engine* CurrentUc() {
     uc_engine* Uc = UnicornThread::GetCurrentEngine();
@@ -435,6 +438,62 @@ NTSTATUS h_ZwDisplayString(PUNICODE_STRING String) {
     return STATUS_SUCCESS;
 }
 
+PVOID h_MmAllocateIndependentPagesEx(
+    SIZE_T NumberOfBytes,
+    ULONG NodeNumber,
+    PVOID LargePageTable,
+    ULONG Flags) {
+    (void)NodeNumber;
+    (void)LargePageTable;
+    (void)Flags;
+    if (NumberOfBytes == 0 || NumberOfBytes > (256ULL * 1024ULL * 1024ULL)) {
+        return nullptr;
+    }
+    const uint64_t Aligned = PAGE_ALIGN_UP((uint64_t)NumberOfBytes);
+    uc_engine* Uc = CurrentUc();
+    if (!Uc) return nullptr;
+    const uint64_t Va = UnicornMem::AllocatePoolWithTag(Uc, Aligned, 'dnIM');
+    if (!Va) return nullptr;
+    {
+        std::lock_guard<std::mutex> G(gMmExMu);
+        gIndependentAllocs[Va] = Aligned;
+    }
+    Logger::Log("{BLU}\tMmAllocateIndependentPagesEx: size=0x%llx -> 0x%llx{RESET}\n",
+        (unsigned long long)Aligned, (unsigned long long)Va);
+    return (PVOID)Va;
+}
+
+PVOID h_MmAllocateIndependentPages(SIZE_T NumberOfBytes, ULONG NodeNumber) {
+    return h_MmAllocateIndependentPagesEx(NumberOfBytes, NodeNumber, nullptr, 0);
+}
+
+void h_MmFreeIndependentPages(PVOID BaseAddress, SIZE_T NumberOfBytes) {
+    (void)NumberOfBytes;
+    if (!BaseAddress) return;
+    const uint64_t Va = (uint64_t)BaseAddress;
+    {
+        std::lock_guard<std::mutex> G(gMmExMu);
+        gIndependentAllocs.erase(Va);
+    }
+    UnicornMem::FreePool(CurrentUc(), Va);
+}
+
+BOOLEAN h_MmSetPageProtection(PVOID VirtualAddress, SIZE_T NumberOfBytes, ULONG NewProtect) {
+    if (!VirtualAddress || NumberOfBytes == 0) return FALSE;
+    const uint64_t Base = (uint64_t)VirtualAddress & ~0xFFFULL;
+    const uint64_t End = PAGE_ALIGN_UP((uint64_t)VirtualAddress + (uint64_t)NumberOfBytes);
+    const uint64_t Span = (End > Base) ? (End - Base) : 0x1000ULL;
+    const uint32_t UcPerms = NtProtectToUcPerms(NewProtect);
+    uc_engine* Uc = CurrentUc();
+    UnicornMem::SetPageProtection(Uc, Base, Span, UcPerms);
+    if (Uc) {
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        uc_mem_protect(Uc, Base, Span, UcPerms);
+    }
+    GuestPageTables::NotifyVaRangeChanged(Base, Base + Span);
+    return TRUE;
+}
+
 } // namespace
 
 namespace MmExExt {
@@ -477,6 +536,10 @@ void RegisterExports() {
     Provider::AddFuncImpl("NtSetSystemInformation", h_ZwSetSystemInformation);
     Provider::AddFuncImpl("ZwDisplayString", h_ZwDisplayString);
     Provider::AddFuncImpl("NtDisplayString", h_ZwDisplayString);
+    Provider::AddFuncImpl("MmAllocateIndependentPages", h_MmAllocateIndependentPages);
+    Provider::AddFuncImpl("MmAllocateIndependentPagesEx", h_MmAllocateIndependentPagesEx);
+    Provider::AddFuncImpl("MmFreeIndependentPages", h_MmFreeIndependentPages);
+    Provider::AddFuncImpl("MmSetPageProtection", h_MmSetPageProtection);
 }
 
 void ResetAll() {
@@ -484,6 +547,7 @@ void ResetAll() {
     gNextLuid = 0x1000ULL;
     gNextSecureHandle = 0x5345430000000001ULL;
     gSecureHandles.clear();
+    gIndependentAllocs.clear();
 }
 
 } // namespace MmExExt

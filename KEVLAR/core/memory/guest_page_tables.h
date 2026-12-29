@@ -21,9 +21,18 @@ constexpr uint64_t kHugePdptePsBit     = 0x0000000000000080ULL;
 constexpr uint64_t kHugePdpteRsvdMask  = 0x000000003FFFE000ULL;
 constexpr uint64_t kHugePdptePfnMask   = 0x0000FFFFC0000000ULL;
 constexpr uint64_t kPml4eRsvdPsBit     = 0x0000000000000080ULL;
+constexpr uint64_t kPfnDatabasePml4Index = 0x1F5ULL;
+constexpr uint64_t kPfnDatabaseBaseVa    = 0xFFFFFA8000000000ULL;
+constexpr uint64_t kPfnDatabaseSpanBytes = 0x0000000010000000ULL; // 256 MiB (PFNs up to ~21 GiB)
+constexpr uint64_t kPfnDatabaseEndVa     = kPfnDatabaseBaseVa + kPfnDatabaseSpanBytes - 1ULL;
+constexpr uint64_t kMmPfnEntrySize       = 0x30ULL; // Win10/11 x64 sizeof(_MMPFN)
 
 inline bool IsSelfRefVa(uint64_t Va) {
     return Va >= kSelfRefWindowStart && Va <= kSelfRefWindowEnd;
+}
+
+inline bool IsPfnDatabaseVa(uint64_t Va) {
+    return Va >= kPfnDatabaseBaseVa && Va <= kPfnDatabaseEndVa;
 }
 
 // Deterministic physical DirectoryTableBase (CR3) allocator for synthetic EPROCESS instances.
@@ -44,6 +53,10 @@ void* ResolveSelfRefVa(uc_engine* Uc, uint64_t SelfVa);
 
 // Lazily map a 4 KB self-referential page-table page onto Uc if valid for Uc's active CR3.
 bool TryMapSelfRefPageOnEngine(uc_engine* Uc, uint64_t SelfVa);
+
+// Resolve or lazily map a 4 KB synthesized _MMPFN page inside [kPfnDatabaseBaseVa, kPfnDatabaseEndVa].
+void* ResolvePfnDatabaseVa(uc_engine* Uc, uint64_t PfnVa);
+bool TryMapPfnDatabasePageOnEngine(uc_engine* Uc, uint64_t PfnVa);
 
 // Queue a raw guest store into [kSelfRefWindowStart, kSelfRefWindowEnd] from UC_HOOK_MEM_WRITE
 // without mutating QEMU's soft-TLB mid-store, then drain at the next safe code/block boundary.

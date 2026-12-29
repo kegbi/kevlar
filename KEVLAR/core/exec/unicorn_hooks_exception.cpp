@@ -84,6 +84,10 @@ bool UnicornEmu::Hooks::OnMemReadUnmapped(uc_engine* Uc, uc_mem_type Type, uint6
         if (GuestPageTables::TryMapSelfRefPageOnEngine(Uc, PageAddr)) {
             return true;
         }
+    } else if (GuestPageTables::IsPfnDatabaseVa(PageAddr)) {
+        if (GuestPageTables::TryMapPfnDatabasePageOnEngine(Uc, PageAddr)) {
+            return true;
+        }
     } else if (!BlockedByGuestPte) {
         if (void* ProcHostPage = ProcessVmManager::ResolveVaToHostPtr(PageAddr)) {
             uint32_t Perms = UnicornMem::GetPageProtection(PageAddr, UC_PROT_ALL);
