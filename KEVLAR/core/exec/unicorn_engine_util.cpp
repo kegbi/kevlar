@@ -83,29 +83,25 @@ std::string UnicornEmu::DisassembleAt(uc_engine* Uc, uint64_t Addr) {
     return std::string(FormattedBuf);
 }
 
-bool UnicornEmu::InvokeGuestFunction(
-    uint64_t RoutineUc,
-    uint64_t Arg1,
-    uint64_t Arg2,
-    uint64_t Arg3,
-    uint64_t Arg4,
-    int NumArgs,
-    uint64_t* OutRax,
+namespace {
+constexpr int kCallbackDrRegIds[8] = {
+    UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
+    UC_X86_REG_DR4, UC_X86_REG_DR5, UC_X86_REG_DR6, UC_X86_REG_DR7
+};
+} // namespace
+
+UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     uint8_t TargetIrql,
     uint32_t TargetCpu,
-    uint64_t StackSize,
-    uint64_t Arg5,
-    uint64_t Arg6,
-    uint8_t* OutExitIrql,
-    uint64_t Arg7)
+    uint64_t StackSize)
 {
-    if (!RoutineUc || KevlarGlobal::StopRequested)
-        return false;
+    if (KevlarGlobal::StopRequested)
+        return;
 
-    uc_engine* CallerEngine = UnicornThread::GetCurrentEngine();
+    CallerEngine = UnicornThread::GetCurrentEngine();
     if (!CallerEngine) CallerEngine = PrimaryEngine;
 
-    uint8_t EffectiveIrql = (TargetIrql == 0xFFu)
+    EffectiveIrql = (TargetIrql == 0xFFu)
         ? GetEngineIrql(CallerEngine)
         : (uint8_t)(TargetIrql & 0xFu);
 
@@ -121,7 +117,6 @@ bool UnicornEmu::InvokeGuestFunction(
         CallerCpu = *HostCpu;
     }
     uint32_t EffectiveCpu = (TargetCpu != 0xFFFFFFFFu) ? TargetCpu : CallerCpu;
-    uc_engine* DrSyncEngine = nullptr;
     if (CallerEngine && EffectiveCpu == CallerCpu) {
         DrSyncEngine = CallerEngine;
     } else if (EffectiveCpu == 0u && PrimaryEngine && IsPrimaryEngineSafeOnCurrentThread()) {
@@ -129,14 +124,14 @@ bool UnicornEmu::InvokeGuestFunction(
     }
 
     uint64_t CallerEthreadUc = UnicornThread::GetCurrentEthreadUc();
-    uint64_t AlignedStackSize = ((StackSize < 0x10000ULL ? 0x10000ULL : StackSize) + 0xFFFULL) & ~0xFFFULL;
+    AlignedStackSize = ((StackSize < 0x10000ULL ? 0x10000ULL : StackSize) + 0xFFFULL) & ~0xFFFULL;
 
-    void* StackHost = _aligned_malloc((size_t)AlignedStackSize, 0x1000);
-    uint8_t* CallKpcr = (uint8_t*)_aligned_malloc(0x10000, 0x1000);
+    StackHost = _aligned_malloc((size_t)AlignedStackSize, 0x1000);
+    CallKpcr = (uint8_t*)_aligned_malloc(0x10000, 0x1000);
     if (!StackHost || !CallKpcr) {
-        if (StackHost) _aligned_free(StackHost);
-        if (CallKpcr) _aligned_free(CallKpcr);
-        return false;
+        if (StackHost) { _aligned_free(StackHost); StackHost = nullptr; }
+        if (CallKpcr) { _aligned_free(CallKpcr); CallKpcr = nullptr; }
+        return;
     }
     memset(StackHost, 0, (size_t)AlignedStackSize);
     memset(CallKpcr, 0, 0x10000);
@@ -151,8 +146,6 @@ bool UnicornEmu::InvokeGuestFunction(
         memcpy(CallKpcr + 0x180, &FakeCPU, KprcbCopySize);
     }
 
-    uint64_t StackBaseUc = 0;
-    uint64_t CallKpcrUc = 0;
     {
         std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
         StackBaseUc = UnicornThread::NextStackAddr;
@@ -161,7 +154,7 @@ bool UnicornEmu::InvokeGuestFunction(
         UnicornThread::NextEthreadAddr += 0x10000ULL;
     }
 
-    const uint64_t StackTopLimitUc = StackBaseUc + AlignedStackSize;
+    StackTopLimitUc = StackBaseUc + AlignedStackSize;
     *(uint64_t*)(CallKpcr + 0x00) = GDT_BASE_UC;
     *(uint64_t*)(CallKpcr + 0x08) = StackTopLimitUc;
     *(uint64_t*)(CallKpcr + 0x10) = StackBaseUc;
@@ -187,7 +180,8 @@ bool UnicornEmu::InvokeGuestFunction(
         MappedRegions.push_back({ CallKpcrUc, 0x10000, CallKpcr, "CallKPCR", UC_PROT_ALL });
     }
 
-    auto UntrackCallRegions = [&]() {
+    CallUc = CreateEngine(kTransientTcgBufferSize);
+    if (!CallUc) {
         {
             std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
             MappedRegions.erase(
@@ -199,14 +193,11 @@ bool UnicornEmu::InvokeGuestFunction(
         }
         UnicornMem::Untrack(StackBaseUc);
         UnicornMem::Untrack(CallKpcrUc);
-    };
-
-    uc_engine* CallUc = CreateEngine(kTransientTcgBufferSize);
-    if (!CallUc) {
-        UntrackCallRegions();
         UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
         UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
-        return false;
+        StackHost = nullptr;
+        CallKpcr = nullptr;
+        return;
     }
 
     uc_reg_write(CallUc, UC_X86_REG_GS_BASE, &CallKpcrUc);
@@ -227,23 +218,51 @@ bool UnicornEmu::InvokeGuestFunction(
         }
     }
     ProcessVmManager::MapActiveProcessVmToEngine(CallUc, ProcessVmManager::GetCurrentProcessSpaceUc());
-    const uint64_t PreCallPteEpoch = GuestPageTables::GetCr3OverrideEpoch();
-    const int DrRegIds[8] = {
-        UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
-        UC_X86_REG_DR4, UC_X86_REG_DR5, UC_X86_REG_DR6, UC_X86_REG_DR7
-    };
+    PreCallPteEpoch = GuestPageTables::GetCr3OverrideEpoch();
+    SeenCr3Epoch = PreCallPteEpoch;
+    SeenProtEpoch = UnicornMem::GetProtectionEpoch();
     if (DrSyncEngine) {
         for (int I = 0; I < 8; ++I) {
             uint64_t DrVal = 0;
-            if (uc_reg_read(DrSyncEngine, DrRegIds[I], &DrVal) == UC_ERR_OK) {
-                uc_reg_write(CallUc, DrRegIds[I], &DrVal);
+            if (uc_reg_read(DrSyncEngine, kCallbackDrRegIds[I], &DrVal) == UC_ERR_OK) {
+                uc_reg_write(CallUc, kCallbackDrRegIds[I], &DrVal);
             }
         }
     }
+    {
+        std::lock_guard<std::mutex> G(gTransientEnginesMu);
+        gActiveTransientEngines.insert(CallUc);
+    }
+}
 
-    uint64_t Rsp = StackTopLimitUc - 0x100ULL;
+uint8_t UnicornEmu::GuestCallbackSession::GetExitIrql() const {
+    return CallUc ? GetEngineIrql(CallUc) : EffectiveIrql;
+}
+
+bool UnicornEmu::GuestCallbackSession::Call(
+    uint64_t RoutineUc,
+    uint64_t Arg1,
+    uint64_t Arg2,
+    uint64_t Arg3,
+    uint64_t Arg4,
+    int NumArgs,
+    uint64_t* OutRax,
+    uint64_t Arg5,
+    uint64_t Arg6,
+    uint64_t Arg7)
+{
+    if (!CallUc || !RoutineUc || KevlarGlobal::StopRequested)
+        return false;
+
+    if (UnicornMem::GetProtectionEpoch() != SeenProtEpoch) {
+        UnicornMem::SyncEngineProtections(CallUc, SeenProtEpoch);
+    }
+    if (GuestPageTables::GetCr3OverrideEpoch() != SeenCr3Epoch) {
+        GuestPageTables::SyncEngineCr3Overrides(CallUc, SeenCr3Epoch);
+    }
+
+    uint64_t Rsp = StackTopLimitUc - 0x108ULL;
     uint64_t RetAddr = SENTINEL_RET_ADDR;
-    Rsp -= 8;
     uc_mem_write(CallUc, Rsp, &RetAddr, 8);
     uc_reg_write(CallUc, UC_X86_REG_RSP, &Rsp);
     uint64_t Rflags = 0x10286ULL;
@@ -266,18 +285,6 @@ bool UnicornEmu::InvokeGuestFunction(
     GetPendingSehResume() = {};
     GetPendingSseFault() = {};
     InsnEmulator::GetPendingInsnFault() = {};
-
-    struct ScopedTransientTrack {
-        uc_engine* E;
-        explicit ScopedTransientTrack(uc_engine* Engine) : E(Engine) {
-            std::lock_guard<std::mutex> G(gTransientEnginesMu);
-            gActiveTransientEngines.insert(E);
-        }
-        ~ScopedTransientTrack() {
-            std::lock_guard<std::mutex> G(gTransientEnginesMu);
-            gActiveTransientEngines.erase(E);
-        }
-    } TransientTrack(CallUc);
 
     uint64_t CurRip = RoutineUc;
     bool Ok = true;
@@ -374,26 +381,33 @@ bool UnicornEmu::InvokeGuestFunction(
         break;
     }
 
-    if (DrSyncEngine) {
-        for (int I = 0; I < 8; ++I) {
-            uint64_t DrVal = 0;
-            if (uc_reg_read(CallUc, DrRegIds[I], &DrVal) == UC_ERR_OK) {
-                uc_reg_write(DrSyncEngine, DrRegIds[I], &DrVal);
-            }
-        }
-    }
     if (OutRax) {
         uint64_t RaxVal = 0;
         uc_reg_read(CallUc, UC_X86_REG_RAX, &RaxVal);
         *OutRax = RaxVal;
     }
-    if (OutExitIrql) {
-        *OutExitIrql = GetEngineIrql(CallUc);
-    }
 
     GetPendingSehResume() = SavedResume;
     GetPendingSseFault() = SavedSse;
     InsnEmulator::GetPendingInsnFault() = SavedInsnFault;
+    return Ok;
+}
+
+UnicornEmu::GuestCallbackSession::~GuestCallbackSession() {
+    if (!CallUc)
+        return;
+    {
+        std::lock_guard<std::mutex> G(gTransientEnginesMu);
+        gActiveTransientEngines.erase(CallUc);
+    }
+    if (DrSyncEngine) {
+        for (int I = 0; I < 8; ++I) {
+            uint64_t DrVal = 0;
+            if (uc_reg_read(CallUc, kCallbackDrRegIds[I], &DrVal) == UC_ERR_OK) {
+                uc_reg_write(DrSyncEngine, kCallbackDrRegIds[I], &DrVal);
+            }
+        }
+    }
     if (CallerEngine && GuestPageTables::GetCr3OverrideEpoch() != PreCallPteEpoch) {
         GuestPageTables::ApplyCr3OverridesToEngine(CallerEngine);
     }
@@ -403,12 +417,56 @@ bool UnicornEmu::InvokeGuestFunction(
     ClearEngineMsrs(CallUc);
     GuestPageTables::InvalidateEngineSelfRefMappings(CallUc, false);
     ProcessVmManager::DetachEngine(CallUc);
-    UntrackCallRegions();
+    {
+        std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
+        MappedRegions.erase(
+            std::remove_if(MappedRegions.begin(), MappedRegions.end(),
+                [&](const MemoryRegion& R) {
+                    return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
+                }),
+            MappedRegions.end());
+    }
+    UnicornMem::Untrack(StackBaseUc);
+    UnicornMem::Untrack(CallKpcrUc);
     {
         std::lock_guard<std::mutex> MapGuard(UcMapLock);
         uc_close(CallUc);
     }
-    UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
-    UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+    CallUc = nullptr;
+    if (StackHost) {
+        UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
+        StackHost = nullptr;
+    }
+    if (CallKpcr) {
+        UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+        CallKpcr = nullptr;
+    }
+}
+
+bool UnicornEmu::InvokeGuestFunction(
+    uint64_t RoutineUc,
+    uint64_t Arg1,
+    uint64_t Arg2,
+    uint64_t Arg3,
+    uint64_t Arg4,
+    int NumArgs,
+    uint64_t* OutRax,
+    uint8_t TargetIrql,
+    uint32_t TargetCpu,
+    uint64_t StackSize,
+    uint64_t Arg5,
+    uint64_t Arg6,
+    uint8_t* OutExitIrql,
+    uint64_t Arg7)
+{
+    if (!RoutineUc || KevlarGlobal::StopRequested)
+        return false;
+    GuestCallbackSession Session(TargetIrql, TargetCpu, StackSize);
+    if (!Session.IsReady())
+        return false;
+    const bool Ok = Session.Call(RoutineUc, Arg1, Arg2, Arg3, Arg4, NumArgs, OutRax, Arg5, Arg6, Arg7);
+    if (OutExitIrql) {
+        *OutExitIrql = Session.GetExitIrql();
+    }
     return Ok;
 }

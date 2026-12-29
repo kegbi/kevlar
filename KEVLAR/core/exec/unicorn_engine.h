@@ -230,6 +230,48 @@ void ImportMsrSnapshot(
     const std::vector<std::pair<uint32_t, uint64_t>>& GlobalMsrs,
     const std::vector<std::pair<uint32_t, uint64_t>>& EngineMsrs,
     const std::vector<std::pair<uint32_t, int64_t>>& MsrBiases);
+class GuestCallbackSession {
+public:
+    explicit GuestCallbackSession(
+        uint8_t TargetIrql = 0xFF,
+        uint32_t TargetCpu = 0xFFFFFFFFu,
+        uint64_t StackSize = 0x40000ULL);
+    ~GuestCallbackSession();
+    GuestCallbackSession(const GuestCallbackSession&) = delete;
+    GuestCallbackSession& operator=(const GuestCallbackSession&) = delete;
+
+    bool IsReady() const { return CallUc != nullptr; }
+    uc_engine* GetEngine() const { return CallUc; }
+    uint8_t GetExitIrql() const;
+
+    bool Call(
+        uint64_t RoutineUc,
+        uint64_t Arg1,
+        uint64_t Arg2 = 0,
+        uint64_t Arg3 = 0,
+        uint64_t Arg4 = 0,
+        int NumArgs = 1,
+        uint64_t* OutRax = nullptr,
+        uint64_t Arg5 = 0,
+        uint64_t Arg6 = 0,
+        uint64_t Arg7 = 0);
+
+private:
+    uc_engine* CallerEngine = nullptr;
+    uc_engine* DrSyncEngine = nullptr;
+    uc_engine* CallUc = nullptr;
+    void* StackHost = nullptr;
+    uint8_t* CallKpcr = nullptr;
+    uint64_t AlignedStackSize = 0;
+    uint64_t StackBaseUc = 0;
+    uint64_t StackTopLimitUc = 0;
+    uint64_t CallKpcrUc = 0;
+    uint64_t PreCallPteEpoch = 0;
+    uint64_t SeenProtEpoch = 0;
+    uint64_t SeenCr3Epoch = 0;
+    uint8_t EffectiveIrql = 0;
+};
+
 bool InvokeGuestFunction(
     uint64_t RoutineUc,
     uint64_t Arg1,

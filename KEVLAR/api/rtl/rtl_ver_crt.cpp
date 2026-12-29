@@ -232,10 +232,15 @@ ULONG h_RtlComputeCrc32(ULONG InitialCrc, const uint8_t* BufferUc, INT Length) {
     return ~Crc;
 }
 
-int32_t InvokeGuestComparator(uint64_t CmpUc, uint64_t ArgA, uint64_t ArgB, bool& Ok) {
+int32_t InvokeGuestComparator(
+    UnicornEmu::GuestCallbackSession& Session,
+    uint64_t CmpUc,
+    uint64_t ArgA,
+    uint64_t ArgB,
+    bool& Ok) {
     if (KevlarGlobal::StopRequested) { Ok = false; return 0; }
     uint64_t Ret = 0;
-    if (!UnicornEmu::InvokeGuestFunction(CmpUc, ArgA, ArgB, 0, 0, 2, &Ret, 0)) {
+    if (!Session.Call(CmpUc, ArgA, ArgB, 0, 0, 2, &Ret)) {
         Ok = false;
         return 0;
     }
@@ -267,6 +272,8 @@ void h_qsort(PVOID BaseUc, size_t Num, size_t Width, PVOID CompareFnUc) {
     if (Width > kMaxSortWidth || Num > SIZE_MAX / Width) return;
     if (Num * Width > kMaxSortBytes) return;
 
+    UnicornEmu::GuestCallbackSession Session(0);
+    if (!Session.IsReady()) return;
     uc_engine* Uc = CurrentUc();
     uint8_t StackA[256];
     uint8_t StackB[256];
@@ -278,13 +285,13 @@ void h_qsort(PVOID BaseUc, size_t Num, size_t Width, PVOID CompareFnUc) {
             size_t Left = Root * 2u + 1u;
             if (Left >= HeapSize) break;
             size_t Largest = Root;
-            if (InvokeGuestComparator(CmpUc, Base + Left * Width, Base + Largest * Width, Ok) > 0) {
+            if (InvokeGuestComparator(Session, CmpUc, Base + Left * Width, Base + Largest * Width, Ok) > 0) {
                 Largest = Left;
             }
             if (!Ok) break;
             size_t Right = Left + 1u;
             if (Right < HeapSize) {
-                if (InvokeGuestComparator(CmpUc, Base + Right * Width, Base + Largest * Width, Ok) > 0) {
+                if (InvokeGuestComparator(Session, CmpUc, Base + Right * Width, Base + Largest * Width, Ok) > 0) {
                     Largest = Right;
                 }
                 if (!Ok) break;
@@ -314,13 +321,15 @@ uint64_t h_bsearch(const void* KeyUc, const void* BaseUc, size_t Num, size_t Wid
     if (!Key || !Base || !CmpUc || Num == 0 || Width == 0) return 0;
     if (Num > SIZE_MAX / Width) return 0;
 
+    UnicornEmu::GuestCallbackSession Session(0);
+    if (!Session.IsReady()) return 0;
     size_t Low = 0;
     size_t High = Num;
     bool Ok = true;
     while (Low < High && !KevlarGlobal::StopRequested) {
         size_t Mid = Low + (High - Low) / 2u;
         uint64_t ElemVa = Base + Mid * Width;
-        int32_t Cmp = InvokeGuestComparator(CmpUc, Key, ElemVa, Ok);
+        int32_t Cmp = InvokeGuestComparator(Session, CmpUc, Key, ElemVa, Ok);
         if (!Ok) return 0;
         if (Cmp == 0) return ElemVa;
         if (Cmp < 0) High = Mid;

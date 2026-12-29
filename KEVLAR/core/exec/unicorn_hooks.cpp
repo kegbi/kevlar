@@ -569,6 +569,27 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
                                 }
                             }
                         }
+                        if (!ExportName && Rva + 0x40 <= Mod.Size) {
+                            static const uint8_t MmSetProtHead[25] = {
+                                0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10,
+                                0x57, 0x48, 0x83, 0xEC, 0x20, 0x41, 0x8B, 0xF8,
+                                0x48, 0x8B, 0xF2, 0x48, 0x8B, 0xD9, 0xE8
+                            };
+                            static const uint8_t MmSetProtMid[7] = {
+                                0x85, 0xC0, 0x75, 0x39, 0x8B, 0xCF, 0xE8
+                            };
+                            static const uint8_t MmSetProtChk[17] = {
+                                0x83, 0xF8, 0x07, 0x77, 0x2D, 0x8B, 0xD0, 0x83, 0xE2, 0x05,
+                                0x80, 0xFA, 0x05, 0x74, 0x23, 0xA8, 0x02
+                            };
+                            if (memcmp(Fn, MmSetProtHead, sizeof(MmSetProtHead)) == 0 &&
+                                memcmp(Fn + 0x1D, MmSetProtMid, sizeof(MmSetProtMid)) == 0 &&
+                                memcmp(Fn + 0x28, MmSetProtChk, sizeof(MmSetProtChk)) == 0) {
+                                ExportName = "MmSetPageProtection";
+                                Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx){RESET}\n",
+                                    ExportName, Rva);
+                            }
+                        }
                         if (!ExportName) {
                             ExportName = LookupNtoskrnlSsdtName(Mod, Rva);
                             if (ExportName) {

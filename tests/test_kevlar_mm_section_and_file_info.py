@@ -404,5 +404,260 @@ class TestMmSectionAndFileInfo(KevlarTestBase):
             self.assertEqual(summary["unimplemented_stubs"], [])
 
 
+    def test_qsort_large_array_reuses_single_callback_engine(self) -> None:
+        imports = ["ExAllocatePoolWithTag", "ExFreePoolWithTag", "qsort", "bsearch"]
+        data = bytearray(0x40)
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            _prolog(a)
+            # Allocate 512 * 4 = 0x800 bytes
+            a.xor_reg_reg(RCX)
+            a.mov_reg_imm64(RDX, 0x800)
+            a.mov_reg_imm64(R8, 0x74725351)  # 'QSrt'
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.fail_if_zero(1, "epilog")
+            a.mov_reg_reg(R12, RAX)
+
+            # Fill descending: arr[i] = 512 - i
+            a.xor_reg_reg(RCX)
+            a.label("fill_loop")
+            a.mov_reg_imm64(RDX, 512)
+            a.emit(b"\x29\xCA")              # sub edx, ecx (512 - i)
+            a.emit(b"\x41\x89\x14\x8C")      # mov [r12 + rcx*4], edx
+            a.emit(b"\xFF\xC1")              # inc ecx
+            a.emit(b"\x81\xF9\x00\x02\x00\x00")  # cmp ecx, 512
+            a.jnz("fill_loop")
+
+            # qsort(arr, 512, 4, cmp_u32)
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 512)
+            a.mov_reg_imm64(R8, 4)
+            a.lea_reg_label(R9, "cmp_u32")
+            a.call_iat(iat["qsort"])
+
+            # Verify arr[i] == i + 1 for all 512 entries
+            a.xor_reg_reg(RCX)
+            a.label("check_loop")
+            a.emit(b"\x41\x8B\x04\x8C")      # mov eax, [r12 + rcx*4]
+            a.emit(b"\x8D\x51\x01")          # lea edx, [rcx + 1]
+            a.emit(b"\x39\xD0")              # cmp eax, edx
+            a.jz("elem_ok")
+            a.mov_reg_imm64(RAX, 0xC0006002)
+            a.jmp_label("free_buf")
+            a.label("elem_ok")
+            a.emit(b"\xFF\xC1")
+            a.emit(b"\x81\xF9\x00\x02\x00\x00")
+            a.jnz("check_loop")
+
+            # bsearch(&key=377, arr, 512, 4, cmp_u32) -> &arr[376]
+            a.mov_reg_imm64(RAX, 377)
+            a.emit(b"\x89\x44\x24\x40")      # [rsp+0x40] = 377
+            a.emit(b"\x48\x8D\x4C\x24\x40")  # rcx = &key
+            a.mov_reg_reg(RDX, R12)
+            a.mov_reg_imm64(R8, 512)
+            a.mov_reg_imm64(R9, 4)
+            a.lea_reg_label(RAX, "cmp_u32")
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.call_iat(iat["bsearch"])
+            a.emit(b"\x49\x8D\x8C\x24\xE0\x05\x00\x00")  # rcx = r12 + 376*4 (0x5E0)
+            a.cmp_rax_reg(RCX)
+            a.jz("bs_ok")
+            a.mov_reg_imm64(RAX, 0xC0006003)
+            a.jmp_label("free_buf")
+            a.label("bs_ok")
+
+            a.xor_reg_reg(R13)
+            a.jmp_label("do_free")
+            a.label("free_buf")
+            a.mov_reg_reg(R13, RAX)
+            a.label("do_free")
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 0x74725351)
+            a.call_iat(iat["ExFreePoolWithTag"])
+            a.mov_reg_reg(RAX, R13)
+            _epilog(a)
+
+            # cmp_u32(const uint32_t* a, const uint32_t* b)
+            a.label("cmp_u32")
+            a.emit(b"\x8B\x01")          # mov eax, [rcx]
+            a.emit(b"\x8B\x0A")          # mov ecx, [rdx]
+            a.emit(b"\x39\xC8")          # cmp eax, ecx
+            a.jz("cmp_eq")
+            a.jae("cmp_gt")
+            a.emit(b"\xB8\xFF\xFF\xFF\xFF")  # -1
+            a.ret()
+            a.label("cmp_gt")
+            a.emit(b"\xB8\x01\x00\x00\x00")  # +1
+            a.ret()
+            a.label("cmp_eq")
+            a.xor_reg_reg(RAX)
+            a.ret()
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, summary = self.run_kevlar(tmp_path, sys_bytes)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["unimplemented_stubs"], [])
+            log_text = (tmp_path / "out" / "kevlar.log").read_text(encoding="utf-8", errors="replace")
+            callstack_hits = log_text.count("Track existing 'CallStack'")
+            self.assertLessEqual(callstack_hits, 3, f"expected <=3 callback engines, got {callstack_hits}")
+
+    def test_mm_set_page_protection_real_ntoskrnl_sig_match(self) -> None:
+        nt_path = Path(r"C:\Windows\System32\ntoskrnl.exe")
+        if not nt_path.is_file():
+            self.skipTest("ntoskrnl.exe not present")
+        raw = nt_path.read_bytes()
+        e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+        num_sec = struct.unpack_from("<H", raw, e_lfanew + 6)[0]
+        opt_sz = struct.unpack_from("<H", raw, e_lfanew + 20)[0]
+        sec_off = e_lfanew + 24 + opt_sz
+        sections = []
+        for i in range(num_sec):
+            o = sec_off + i * 40
+            vsz, va, rsz, rptr, chars = struct.unpack_from("<IIII12xI", raw, o + 8)
+            if chars & 0x20000000:
+                sections.append((va, rptr, min(rsz, vsz if vsz else rsz)))
+
+        def rva_bytes(rva: int, length: int) -> bytes:
+            for va, rptr, sz in sections:
+                if va <= rva and (rva - va) + length <= sz:
+                    p = rptr + (rva - va)
+                    return raw[p : p + length]
+            return b""
+
+        alloc_rva = free_rva = setprot_rva = None
+        head_a = bytes.fromhex("48 83 ec 28 45 33 c9 45 33 c0 e8")
+        tail_a = bytes.fromhex("48 83 c4 28 c3")
+        test_rcx = bytes.fromhex("48 f7 c1 ff 0f 00 00")
+        head_f = bytes.fromhex("48 89 5c 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8b ec 48 83 ec 60")
+        test_rdx = bytes.fromhex("48 f7 c2 ff 0f 00 00")
+        pte_mask = bytes.fromhex("48 b8 f8 ff ff ff 7f 00 00 00")
+        head_p = bytes.fromhex("48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 41 8b f8 48 8b f2 48 8b d9 e8")
+        mid_p = bytes.fromhex("85 c0 75 39 8b cf e8")
+        chk_p = bytes.fromhex("83 f8 07 77 2d 8b d0 83 e2 05 80 fa 05 74 23 a8 02")
+
+        for va, rptr, sz in sections:
+            chunk = raw[rptr : rptr + sz]
+            if alloc_rva is None:
+                pos = 0
+                while True:
+                    pos = chunk.find(head_a, pos)
+                    if pos == -1 or pos + 20 > len(chunk):
+                        break
+                    if chunk[pos + 15 : pos + 20] == tail_a:
+                        rel = struct.unpack_from("<i", chunk, pos + 11)[0]
+                        if test_rcx in rva_bytes(va + pos + 15 + rel, 64):
+                            alloc_rva = va + pos
+                            break
+                    pos += 1
+            if free_rva is None:
+                pos = 0
+                while True:
+                    pos = chunk.find(head_f, pos)
+                    if pos == -1 or pos + 0x50 > len(chunk):
+                        break
+                    w = chunk[pos : pos + 0x50]
+                    if test_rdx in w and pte_mask in w:
+                        free_rva = va + pos
+                        break
+                    pos += 1
+            if setprot_rva is None:
+                pos = 0
+                while True:
+                    pos = chunk.find(head_p, pos)
+                    if pos == -1 or pos + 0x40 > len(chunk):
+                        break
+                    if chunk[pos + 0x1D : pos + 0x24] == mid_p and chunk[pos + 0x28 : pos + 0x39] == chk_p:
+                        setprot_rva = va + pos
+                        break
+                    pos += 1
+
+        if alloc_rva is None or free_rva is None or setprot_rva is None:
+            self.skipTest("host ntoskrnl.exe build does not match independent-page/MmSetPageProtection sigs")
+
+        imports = ["ZwQuerySystemInformation", "ExAllocatePoolWithTag", "ExFreePoolWithTag"]
+        data = bytearray(0x40)
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            _prolog(a)
+            a.xor_reg_reg(RCX)
+            a.mov_reg_imm64(RDX, 0x20000)
+            a.mov_reg_imm64(R8, 0x70534D4D)
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.fail_if_zero(1, "epilog")
+            a.mov_reg_reg(R12, RAX)
+
+            a.mov_reg_imm64(RCX, 11)
+            a.mov_reg_reg(RDX, R12)
+            a.mov_reg_imm64(R8, 0x20000)
+            a.xor_reg_reg(R9)
+            a.call_iat(iat["ZwQuerySystemInformation"])
+            _fail_if_ne_imm32(a, 0, 2)
+            a.emit(b"\x49\x8B\x5C\x24\x18")  # rbx = ntoskrnl ImageBase
+
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 0x70534D4D)
+            a.call_iat(iat["ExFreePoolWithTag"])
+
+            a.mov_reg_imm64(RCX, 0x2000)
+            a.mov_reg_imm64(RDX, 0xFFFFFFFF)
+            a.mov_reg_imm64(RAX, alloc_rva)
+            a.emit(b"\x48\x01\xD8")
+            a.emit(b"\xFF\xD0")
+            a.fail_if_zero(3, "epilog")
+            a.mov_reg_reg(R12, RAX)
+
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 0x2000)
+            a.mov_reg_imm64(R8, 2)  # PAGE_READONLY
+            a.mov_reg_imm64(RAX, setprot_rva)
+            a.emit(b"\x48\x01\xD8")
+            a.emit(b"\xFF\xD0")
+            a.emit(b"\x0F\xB6\xC0")
+            _fail_if_ne_imm32(a, 1, 4)
+
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 0x2000)
+            a.mov_reg_imm64(R8, 4)  # PAGE_READWRITE
+            a.mov_reg_imm64(RAX, setprot_rva)
+            a.emit(b"\x48\x01\xD8")
+            a.emit(b"\xFF\xD0")
+            a.emit(b"\x0F\xB6\xC0")
+            _fail_if_ne_imm32(a, 1, 5)
+
+            a.mov_reg_imm64(RCX, 0x1122334455667788)
+            a.emit(b"\x49\x89\x0C\x24")
+            a.emit(b"\x49\x8B\x04\x24")
+            a.cmp_rax_reg(RCX)
+            a.jz("rw_ok")
+            a.mov_reg_imm64(RAX, 0xC0006006)
+            a.jmp_label("epilog")
+            a.label("rw_ok")
+
+            a.mov_reg_reg(RCX, R12)
+            a.mov_reg_imm64(RDX, 0x2000)
+            a.mov_reg_imm64(RAX, free_rva)
+            a.emit(b"\x48\x01\xD8")
+            a.emit(b"\xFF\xD0")
+
+            a.xor_reg_reg(RAX)
+            _epilog(a)
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _, summary = self.run_kevlar(tmp_path, sys_bytes)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["unimplemented_stubs"], [])
+            api_names = {a["name"] for a in summary["resolved_apis"]}
+            self.assertNotIn("MmMapIoSpaceEx", api_names)
+            self.assertIn("MmSetPageProtection", api_names)
+            log_text = (tmp_path / "out" / "kevlar.log").read_text(encoding="utf-8", errors="replace")
+            self.assertIn("SysMod sig-match: ntoskrnl.exe!MmSetPageProtection", log_text)
+
+
 if __name__ == "__main__":
     unittest.main()
