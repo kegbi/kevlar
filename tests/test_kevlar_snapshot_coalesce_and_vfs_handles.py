@@ -617,6 +617,101 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
             self.assertEqual(summary.get("unimplemented_stubs"), [])
 
+    def test_large_region_over_64mib_chunks_across_snapshot_roundtrip(self) -> None:
+        imports = ["ExAllocatePoolWithTag", "ExFreePoolWithTag", "DbgPrint"]
+        alloc_size = 0x4400000  # 68 MiB (> 64 MiB single-chunk snapshot cap)
+        sentinels = [
+            (0x0000000, 0x1122334455667788),
+            (0x3FFFFF8, 0x2233445566778899),
+            (0x4000000, 0x33445566778899AA),
+            (0x43FFFF8, 0x445566778899AABB),
+        ]
+        data = bytearray(0x200)
+        ok_msg = b"BIGCHUNK_OK\x00"
+        data[0x100 : 0x100 + len(ok_msg)] = ok_msg
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            _prolog(a, 0x40)
+            a.mov_reg_reg(R12, RCX)
+            a.lea_reg_label(RAX, "driver_unload")
+            a.emit(b"\x49\x89\x44\x24\x68")  # DriverUnload
+
+            a.xor_reg_reg(RCX)  # NonPagedPool
+            a.mov_reg_imm64(RDX, alloc_size)
+            a.mov_reg_imm64(R8, 0x424C7267)  # 'grLB'
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.fail_if_zero(1, "epilog")
+            a.lea_reg_rva(R10, BASE_RVA)
+            a.emit(b"\x49\x89\x02")  # save base VA at data+0
+            for off, val in sentinels:
+                a.mov_reg_imm64(RCX, val)
+                if off == 0:
+                    a.emit(b"\x48\x89\x08")
+                else:
+                    a.emit(b"\x48\x89\x88" + struct.pack("<I", off))
+
+            a.xor_reg_reg(RAX)
+            _epilog(a, "epilog", 0x40)
+
+            a.label("driver_unload")
+            _prolog(a, 0x40)
+            a.lea_reg_rva(R10, BASE_RVA)
+            a.emit(b"\x49\x8B\x02")  # mov rax, [r10]
+            for off, val in sentinels:
+                if off == 0:
+                    a.emit(b"\x48\x8B\x08")
+                else:
+                    a.emit(b"\x48\x8B\x88" + struct.pack("<I", off))
+                a.mov_reg_imm64(RDX, val)
+                a.emit(b"\x48\x39\xD1")  # cmp rcx, rdx
+                a.jnz("unload_fail")
+            a.lea_reg_rva(RCX, BASE_RVA + 0x100)
+            a.call_iat(iat["DbgPrint"])
+            a.label("unload_fail")
+            a.lea_reg_rva(R10, BASE_RVA)
+            a.emit(b"\x49\x8B\x0A")  # mov rcx, [r10]
+            a.mov_reg_imm64(RDX, 0x424C7267)
+            a.call_iat(iat["ExFreePoolWithTag"])
+            _epilog(a, "unload_epilog", 0x40)
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data))
+        with tempfile.TemporaryDirectory(prefix="kevlar_s13_big_") as td:
+            tpath = Path(td)
+            snap = tpath / "snap"
+            save_dir = tpath / "save"
+            save_dir.mkdir()
+            cp_save, sum_save = self.run_kevlar(save_dir, sys_bytes, extra_args=["--save-snapshot", str(snap)])
+            self.assertEqual(cp_save.returncode, 0, cp_save.stdout[-1500:])
+            self.assertEqual(int(sum_save["driver_entry_status"], 16), 0, json.dumps(sum_save, indent=2))
+
+            rows = []
+            for line in (snap / "regions.tsv").read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                b_s, sz_s, _p, _fn = line.split("\t")
+                rows.append((int(b_s, 16), int(sz_s, 16)))
+            # Expect a 64 MiB chunk followed immediately by a 4 MiB chunk.
+            chunk_pairs = [
+                (b1, sz1, b2, sz2)
+                for (b1, sz1) in rows
+                for (b2, sz2) in rows
+                if sz1 == 0x4000000 and b2 == b1 + sz1 and sz2 >= 0x400000
+            ]
+            self.assertTrue(chunk_pairs, f"Expected >= 2 contiguous chunks for 68 MiB region, got: {rows}")
+
+            replay = tpath / "replay.json"
+            replay.write_text(json.dumps({"ops": [{"op": "unload"}]}), encoding="utf-8")
+            load_dir = tpath / "load"
+            load_dir.mkdir()
+            cp_load, sum_load = self.run_kevlar(
+                load_dir, sys_bytes, extra_args=["--load-snapshot", str(snap), "--replay-ioctl", str(replay)]
+            )
+            self.assertEqual(cp_load.returncode, 0, cp_load.stdout[-1500:])
+            self.assertTrue(sum_load.get("driver_unload_executed"), json.dumps(sum_load, indent=2))
+            self.assertEqual(sum_load.get("unimplemented_stubs"), [])
+            self.assertIn("BIGCHUNK_OK", cp_load.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

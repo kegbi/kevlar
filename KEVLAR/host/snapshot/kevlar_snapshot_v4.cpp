@@ -219,7 +219,7 @@ bool RestoreSnapshotRegionsCoalesced(
         return A.Begin < B.Begin;
     });
 
-    constexpr uint64_t kMaxSlabBytes = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxSlabBytes = 512ULL * 1024ULL * 1024ULL;
     uint32_t SlabCount = 0;
     size_t I = 0;
     while (I < Pending.size()) {

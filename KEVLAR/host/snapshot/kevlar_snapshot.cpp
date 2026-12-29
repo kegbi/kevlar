@@ -220,6 +220,9 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
         if (!RegFile.good()) return false;
     }
 
+    constexpr uint64_t kSnapshotChunkSize = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxSnapshotRegionSize = 512ULL * 1024ULL * 1024ULL;
+
     if (AllowRemap) {
         std::shared_lock<std::shared_mutex> PGuard(UnicornMem::PoolLock);
         std::lock_guard<std::mutex> MGuard(UnicornEmu::UcMapLock);
@@ -227,7 +230,7 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
             uint64_t Base = KV.first;
             void* HostPtr = KV.second.HostPtr;
             uint64_t Sz = KV.second.Size;
-            if (HostPtr && Sz > 0 && Sz <= (64ULL * 1024ULL * 1024ULL)) {
+            if (HostPtr && Sz > 0 && Sz <= kMaxSnapshotRegionSize) {
                 uint8_t Probe = 0;
                 if (uc_mem_read(Uc, Base, &Probe, 1) != UC_ERR_OK) uc_mem_map_ptr(Uc, Base, Sz, UC_PROT_ALL, HostPtr);
             }
@@ -241,34 +244,45 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
         uint32_t SavedCount = 0;
         std::vector<std::pair<uint64_t, uint64_t>> SavedRanges;
         SavedRanges.reserve(Count);
+        auto IsRangeCovered = [&SavedRanges](uint64_t SBegin, uint64_t SSize) -> bool {
+            const uint64_t SEnd = SBegin + SSize;
+            for (const auto& R : SavedRanges) {
+                if (SBegin >= R.first && SEnd <= R.second) return true;
+            }
+            return false;
+        };
         for (uint32_t I = 0; I < Count; I++) {
             uint64_t Begin = Regions[I].begin;
             uint64_t Size = Regions[I].end - Regions[I].begin + 1;
-            if (Size == 0 || Size > (64ULL * 1024ULL * 1024ULL) || GuestPageTables::IsSelfRefVa(Begin) || GuestPageTables::IsPfnDatabaseVa(Begin)) continue;
-            std::vector<uint8_t> Buf(Size, 0);
-            bool AnyPageOk = false;
-            for (uint64_t Off = 0; Off < Size; ) {
-                size_t Chunk = (size_t)((Size - Off > 0x1000ULL) ? 0x1000ULL : (Size - Off));
-                uint64_t PageVa = Begin + Off;
-                if (PageVa >= 0xFFFFB00000000000ULL && PageVa < UnicornMem::NextPoolAddr &&
-                    !UnicornMem::UcToHost(PageVa) && !ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(PageVa)) {
+            if (Size == 0 || Size > kMaxSnapshotRegionSize || GuestPageTables::IsSelfRefVa(Begin) || GuestPageTables::IsPfnDatabaseVa(Begin)) continue;
+            for (uint64_t SliceOff = 0; SliceOff < Size; SliceOff += kSnapshotChunkSize) {
+                const uint64_t SliceBegin = Begin + SliceOff;
+                const uint64_t SliceSize = (Size - SliceOff > kSnapshotChunkSize) ? kSnapshotChunkSize : (Size - SliceOff);
+                std::vector<uint8_t> Buf((size_t)SliceSize, 0);
+                bool AnyPageOk = false;
+                for (uint64_t Off = 0; Off < SliceSize; ) {
+                    size_t Chunk = (size_t)((SliceSize - Off > 0x1000ULL) ? 0x1000ULL : (SliceSize - Off));
+                    uint64_t PageVa = SliceBegin + Off;
+                    if (PageVa >= 0xFFFFB00000000000ULL && PageVa < UnicornMem::NextPoolAddr &&
+                        !UnicornMem::UcToHost(PageVa) && !ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(PageVa)) {
+                        Off += Chunk;
+                        continue;
+                    }
+                    if (SafeReadUcChunk(Uc, PageVa, Buf.data() + Off, Chunk)) AnyPageOk = true;
                     Off += Chunk;
-                    continue;
                 }
-                if (SafeReadUcChunk(Uc, PageVa, Buf.data() + Off, Chunk)) AnyPageOk = true;
-                Off += Chunk;
+                if (!AnyPageOk) continue;
+                char NameBuf[64] = {};
+                sprintf_s(NameBuf, "mem_%u.bin", SavedCount);
+                std::ofstream MemOut(Root / NameBuf, std::ios::binary | std::ios::trunc);
+                if (!MemOut.is_open()) continue;
+                MemOut.write((const char*)Buf.data(), (std::streamsize)SliceSize);
+                char LineBuf[160] = {};
+                sprintf_s(LineBuf, "0x%llx\t0x%llx\t%u\t%s\n", (unsigned long long)SliceBegin, (unsigned long long)SliceSize, Regions[I].perms, NameBuf);
+                RegIndex << LineBuf;
+                SavedRanges.emplace_back(SliceBegin, SliceBegin + SliceSize);
+                SavedCount++;
             }
-            if (!AnyPageOk) continue;
-            char NameBuf[64] = {};
-            sprintf_s(NameBuf, "mem_%u.bin", SavedCount);
-            std::ofstream MemOut(Root / NameBuf, std::ios::binary | std::ios::trunc);
-            if (!MemOut.is_open()) continue;
-            MemOut.write((const char*)Buf.data(), Size);
-            char LineBuf[160] = {};
-            sprintf_s(LineBuf, "0x%llx\t0x%llx\t%u\t%s\n", (unsigned long long)Begin, (unsigned long long)Size, Regions[I].perms, NameBuf);
-            RegIndex << LineBuf;
-            SavedRanges.emplace_back(Begin, Begin + Size);
-            SavedCount++;
         }
         uc_free(Regions);
 
@@ -277,25 +291,25 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
             std::lock_guard<std::mutex> MGuard(UnicornEmu::UcMapLock);
             for (const auto& KV : UnicornMem::Allocations) {
                 uint64_t Base = KV.first;
-                void* HostPtr = KV.second.HostPtr;
+                uint8_t* HostPtr = static_cast<uint8_t*>(KV.second.HostPtr);
                 uint64_t Sz = KV.second.Size;
-                if (!HostPtr || Sz == 0 || Sz > (64ULL * 1024ULL * 1024ULL)) continue;
-                bool Covered = false;
-                for (const auto& R : SavedRanges) {
-                    if (Base >= R.first && (Base + Sz) <= R.second) { Covered = true; break; }
+                if (!HostPtr || Sz == 0 || Sz > kMaxSnapshotRegionSize) continue;
+                for (uint64_t SliceOff = 0; SliceOff < Sz; SliceOff += kSnapshotChunkSize) {
+                    const uint64_t SliceBegin = Base + SliceOff;
+                    const uint64_t SliceSize = (Sz - SliceOff > kSnapshotChunkSize) ? kSnapshotChunkSize : (Sz - SliceOff);
+                    if (IsRangeCovered(SliceBegin, SliceSize)) continue;
+                    char NameBuf[64] = {};
+                    sprintf_s(NameBuf, "mem_%u.bin", SavedCount);
+                    std::ofstream MemOut(Root / NameBuf, std::ios::binary | std::ios::trunc);
+                    if (!MemOut.is_open()) continue;
+                    MemOut.write((const char*)(HostPtr + SliceOff), (std::streamsize)SliceSize);
+                    uint32_t SavedPerms = UnicornMem::GetPageProtection(SliceBegin, UC_PROT_ALL);
+                    char LineBuf[160] = {};
+                    sprintf_s(LineBuf, "0x%llx\t0x%llx\t%u\t%s\n", (unsigned long long)SliceBegin, (unsigned long long)SliceSize, SavedPerms, NameBuf);
+                    RegIndex << LineBuf;
+                    SavedRanges.emplace_back(SliceBegin, SliceBegin + SliceSize);
+                    SavedCount++;
                 }
-                if (Covered) continue;
-                char NameBuf[64] = {};
-                sprintf_s(NameBuf, "mem_%u.bin", SavedCount);
-                std::ofstream MemOut(Root / NameBuf, std::ios::binary | std::ios::trunc);
-                if (!MemOut.is_open()) continue;
-                MemOut.write((const char*)HostPtr, (std::streamsize)Sz);
-                uint32_t SavedPerms = UnicornMem::GetPageProtection(Base, UC_PROT_ALL);
-                char LineBuf[160] = {};
-                sprintf_s(LineBuf, "0x%llx\t0x%llx\t%u\t%s\n", (unsigned long long)Base, (unsigned long long)Sz, SavedPerms, NameBuf);
-                RegIndex << LineBuf;
-                SavedRanges.emplace_back(Base, Base + Sz);
-                SavedCount++;
             }
         }
         Logger::Log("{GRN}[SNAPSHOT] Saved %u regions and %u devices to %s{RESET}\n", SavedCount, Hdr.DeviceCount, DirPath.c_str());

@@ -739,7 +739,7 @@ bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
         if (!HexDecodeAscii(SEnc, DecName)) return false;
         uint64_t Base = _strtoui64(SBase.c_str(), nullptr, 16);
         uint64_t Size = _strtoui64(SSize.c_str(), nullptr, 16);
-        if (!Base || !Size || Size > (64ULL * 1024ULL * 1024ULL)) return false;
+        if (!Base || !Size || Size > (512ULL * 1024ULL * 1024ULL)) return false;
         std::unique_lock<std::shared_mutex> Lock(PoolLock);
         auto It = Allocations.find(Base);
         if (It != Allocations.end() && It->second.Size == Size) {
