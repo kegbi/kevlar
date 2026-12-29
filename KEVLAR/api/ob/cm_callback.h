@@ -84,3 +84,10 @@ void ImportSnapshotRow(int64_t Cookie, uint64_t FunctionUc, uint64_t ContextUc, 
 void ResetAll();
 
 } // namespace CmCallbackManager
+
+namespace SeImageVerifyManager {
+void ExportSnapshot(std::ostream& Out);
+void ImportSnapshotRow(uint64_t Handle, uint32_t ImageType, uint32_t CallbackType, uint64_t CallbackRoutine, uint64_t CallbackContext);
+void ResetAll();
+uint32_t DispatchCallbacks(uc_engine* Uc, uint32_t ImageType, uint32_t VerificationLevel, const std::wstring& ImagePath);
+} // namespace SeImageVerifyManager

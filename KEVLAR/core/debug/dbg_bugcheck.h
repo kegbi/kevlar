@@ -14,6 +14,7 @@ BOOLEAN h_KeRegisterBugCheckCallback(PVOID CallbackRecord, PVOID CallbackRoutine
 BOOLEAN h_KeDeregisterBugCheckCallback(PVOID CallbackRecord);
 BOOLEAN h_KeRegisterBugCheckReasonCallback(PVOID CallbackRecord, PVOID CallbackRoutine, ULONG Component, PUCHAR ComponentId);
 BOOLEAN h_KeDeregisterBugCheckReasonCallback(PVOID CallbackRecord);
+uint32_t KeDispatchBugCheckReasonCallbacks(uc_engine* Uc, uint32_t ReasonFilter, bool IncludeLegacy);
 void ExportBugCheckSnapshot(std::ostream& Out);
 void ImportBugCheckSnapshotRow(const std::string& Kind, uint64_t RecordUc);
 void ResetBugCheckState();

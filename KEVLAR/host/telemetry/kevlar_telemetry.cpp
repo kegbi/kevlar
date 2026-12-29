@@ -5,6 +5,7 @@
 #include "core/diagnostics/exec_trace.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -201,6 +202,14 @@ void RecordApi(const char* Name, uint64_t CallerRva, bool IsStub) {
     auto& Rec = S.ResolvedApis[Name];
     if (Rec.Count == 0) Rec.FirstCallerRva = CallerRva;
     Rec.Count++;
+    if (CallerRva != 0) {
+        auto It = Rec.CallerCounts.find(CallerRva);
+        if (It != Rec.CallerCounts.end()) {
+            It->second++;
+        } else if (Rec.CallerCounts.size() < 16) {
+            Rec.CallerCounts[CallerRva] = 1;
+        }
+    }
     if (IsStub) {
         Rec.IsStub = true;
         S.UnimplementedStubs[Name]++;
@@ -563,11 +572,46 @@ bool WriteSummaryJson(const std::string& Path) {
     Out << "    \"rdtsc_delta_std\": " << S.TimingModel.RdtscDeltaStd << "\n  },\n";
 
     Out << "  \"resolved_apis\": [\n";
+    struct HotspotAgg {
+        uint64_t Calls = 0;
+        std::vector<std::string> Apis;
+    };
+    std::map<uint64_t, HotspotAgg> HotspotMap;
     for (size_t Idx = 0; const auto& [Name, Rec] : S.ResolvedApis) {
+        std::vector<std::pair<uint64_t, uint64_t>> Callers(Rec.CallerCounts.begin(), Rec.CallerCounts.end());
+        std::sort(Callers.begin(), Callers.end(), [](const auto& A, const auto& B) {
+            return (A.second != B.second) ? (A.second > B.second) : (A.first < B.first);
+        });
+        for (const auto& [CRva, Cnt] : Rec.CallerCounts) {
+            auto& H = HotspotMap[CRva];
+            H.Calls += Cnt;
+            if (H.Apis.size() < 8) H.Apis.push_back(Name);
+        }
         Out << "    {\"name\": \"" << detail::JsonEscape(Name) << "\", \"count\": " << Rec.Count
-            << ", \"first_caller_rva\": \"" << HexStr(Rec.FirstCallerRva) << "\", \"is_stub\": " << (Rec.IsStub ? "true" : "false") << "}";
+            << ", \"first_caller_rva\": \"" << HexStr(Rec.FirstCallerRva) << "\", \"is_stub\": " << (Rec.IsStub ? "true" : "false")
+            << ", \"unique_callers\": " << Rec.CallerCounts.size() << ", \"top_callers\": [";
+        const size_t TopN = (Callers.size() < 5) ? Callers.size() : 5;
+        for (size_t J = 0; J < TopN; J++) {
+            Out << (J ? ", " : "") << "{\"rva\": \"" << HexStr(Callers[J].first) << "\", \"count\": " << Callers[J].second << "}";
+        }
+        Out << "]}";
         if (++Idx < S.ResolvedApis.size()) Out << ",";
         Out << "\n";
+    }
+    Out << "  ],\n";
+
+    std::vector<std::pair<uint64_t, HotspotAgg>> Hotspots(HotspotMap.begin(), HotspotMap.end());
+    std::sort(Hotspots.begin(), Hotspots.end(), [](const auto& A, const auto& B) {
+        return (A.second.Calls != B.second.Calls) ? (A.second.Calls > B.second.Calls) : (A.first < B.first);
+    });
+    const size_t HsLimit = (Hotspots.size() < 20) ? Hotspots.size() : 20;
+    Out << "  \"caller_hotspots\": [\n";
+    for (size_t I = 0; I < HsLimit; I++) {
+        Out << "    {\"rva\": \"" << HexStr(Hotspots[I].first) << "\", \"calls\": " << Hotspots[I].second.Calls << ", \"apis\": [";
+        for (size_t J = 0; J < Hotspots[I].second.Apis.size(); J++) {
+            Out << (J ? ", " : "") << "\"" << detail::JsonEscape(Hotspots[I].second.Apis[J]) << "\"";
+        }
+        Out << "]}" << (I + 1 < HsLimit ? "," : "") << "\n";
     }
     Out << "  ],\n";
 

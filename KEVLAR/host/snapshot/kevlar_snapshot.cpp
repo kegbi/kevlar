@@ -339,6 +339,7 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
             ExportBugCheckSnapshot(CbOut);
             ObCallbackManager::ExportSnapshot(CbOut);
             CmCallbackManager::ExportSnapshot(CbOut);
+            SeImageVerifyManager::ExportSnapshot(CbOut);
             FltExportSnapshot(CbOut);
             NetWfpWsk::ExportSnapshot(CbOut);
             ExCallbackExportSnapshot(CbOut);
@@ -658,6 +659,7 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
             ResetBugCheckState();
             ObCallbackManager::ResetAll();
             CmCallbackManager::ResetAll();
+            SeImageVerifyManager::ResetAll();
             FltResetSnapshotState();
             NetWfpWsk::ResetAll();
             ExCallbackResetSnapshotState();
@@ -723,6 +725,16 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
                             _strtoui64(SFn.c_str(), nullptr, 16),
                             _strtoui64(SCtx.c_str(), nullptr, 16),
                             SHexAlt);
+                    }
+                } else if (Kind == "se_image_verify") {
+                    std::string SHandle, SImgType, SCbType, SFn, SCtx;
+                    if (CIss >> SHandle >> SImgType >> SCbType >> SFn >> SCtx) {
+                        SeImageVerifyManager::ImportSnapshotRow(
+                            _strtoui64(SHandle.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SImgType.c_str(), nullptr, 16),
+                            (uint32_t)strtoul(SCbType.c_str(), nullptr, 16),
+                            _strtoui64(SFn.c_str(), nullptr, 16),
+                            _strtoui64(SCtx.c_str(), nullptr, 16));
                     }
                 } else if (Kind == "flt") {
                     std::string SFilter, SUnload, SInvoked;

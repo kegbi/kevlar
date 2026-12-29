@@ -746,24 +746,41 @@ bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
             if (!DecName.empty()) It->second.Name = DecName;
         } else {
             auto C = FindContainingLocked(Base);
-            if (C != Allocations.end() && C->second.PartOfSharedSlab && Base + Size <= C->first + C->second.Size) {
-                uint64_t OldBase = C->first, OldEnd = OldBase + C->second.Size;
-                uint8_t* OldHost = static_cast<uint8_t*>(C->second.HostPtr);
+            if (C != Allocations.end() && C->second.PartOfSharedSlab) {
+                // Span across adjacent PartOfSharedSlab entries so >64 MiB multi-chunk allocations coalesce cleanly.
+                uint64_t RunBase = C->first;
+                uint8_t* RunHost = static_cast<uint8_t*>(C->second.HostPtr);
+                uint64_t RunEnd = RunBase + C->second.Size;
                 std::string OldName = C->second.Name;
-                auto MapIt = HostToUcMap.find(OldHost);
-                if (MapIt != HostToUcMap.end() && MapIt->second == OldBase) HostToUcMap.erase(MapIt);
-                Allocations.erase(C);
-                if (OldBase < Base) {
-                    Allocations[OldBase] = AllocInfo{ OldHost, Base - OldBase, OldName, false, true };
-                    RecordHostToUcLocked(OldHost, OldBase);
+                auto RunEndIt = C;
+                ++RunEndIt;
+                while (RunEnd < Base + Size && RunEndIt != Allocations.end()) {
+                    if (!RunEndIt->second.PartOfSharedSlab || RunEndIt->first != RunEnd) break;
+                    uint8_t* NextHost = static_cast<uint8_t*>(RunEndIt->second.HostPtr);
+                    if (NextHost != RunHost + (RunEnd - RunBase)) break;
+                    RunEnd += RunEndIt->second.Size;
+                    ++RunEndIt;
                 }
-                uint8_t* MidHost = OldHost + (Base - OldBase);
-                Allocations[Base] = AllocInfo{ MidHost, Size, DecName.empty() ? OldName : DecName, false, true };
-                RecordHostToUcLocked(MidHost, Base);
-                if (Base + Size < OldEnd) {
-                    uint8_t* TailHost = OldHost + (Base + Size - OldBase);
-                    Allocations[Base + Size] = AllocInfo{ TailHost, OldEnd - (Base + Size), OldName, false, true };
-                    RecordHostToUcLocked(TailHost, Base + Size);
+                if (Base + Size <= RunEnd) {
+                    for (auto EraseIt = C; EraseIt != RunEndIt; ) {
+                        auto MapIt = HostToUcMap.find(EraseIt->second.HostPtr);
+                        if (MapIt != HostToUcMap.end() && MapIt->second == EraseIt->first) {
+                            HostToUcMap.erase(MapIt);
+                        }
+                        EraseIt = Allocations.erase(EraseIt);
+                    }
+                    if (RunBase < Base) {
+                        Allocations[RunBase] = AllocInfo{ RunHost, Base - RunBase, OldName, false, true };
+                        RecordHostToUcLocked(RunHost, RunBase);
+                    }
+                    uint8_t* MidHost = RunHost + (Base - RunBase);
+                    Allocations[Base] = AllocInfo{ MidHost, Size, DecName.empty() ? OldName : DecName, false, true };
+                    RecordHostToUcLocked(MidHost, Base);
+                    if (Base + Size < RunEnd) {
+                        uint8_t* TailHost = RunHost + (Base + Size - RunBase);
+                        Allocations[Base + Size] = AllocInfo{ TailHost, RunEnd - (Base + Size), OldName, false, true };
+                        RecordHostToUcLocked(TailHost, Base + Size);
+                    }
                 }
             }
         }

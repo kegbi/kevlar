@@ -10,7 +10,7 @@
 
 namespace KevlarTelemetry {
 
-struct ApiRecord { uint64_t Count = 0, FirstCallerRva = 0; bool IsStub = false; };
+struct ApiRecord { uint64_t Count = 0, FirstCallerRva = 0; bool IsStub = false; std::map<uint64_t, uint64_t> CallerCounts; };
 struct CpuidRecord { uint32_t Leaf = 0, SubLeaf = 0; uint64_t CallerRva = 0; uint32_t Eax = 0, Ebx = 0, Ecx = 0, Edx = 0; };
 struct RdmsrRecord { uint32_t Msr = 0; uint64_t CallerRva = 0; };
 struct DeviceRecord { uint64_t UcAddr = 0; std::string Name; uint32_t DeviceType = 0; };

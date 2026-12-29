@@ -4,6 +4,7 @@
 #include "api/ke/ke_timer.h"
 #include "api/ob/cm_callback.h"
 #include "api/ps/ci_policy.h"
+#include "core/debug/dbg_bugcheck.h"
 #include "core/exec/timing_spoof.h"
 #include "core/memory/unicorn_memory.h"
 #include <Logger/Logger.h>
@@ -37,6 +38,7 @@ std::wstring ToWideAsciiSys(const std::string& S) {
 
 bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq) {
     if (Op != "fire_cm_callback" && Op != "fire_nmi" && Op != "fire_bound_callback" &&
+        Op != "fire_se_image_verify" && Op != "fire_bugcheck_reason" &&
         Op != "tick_timers" && Op != "flush_dpcs" && Op != "set_ci_policy") {
         return false;
     }
@@ -142,6 +144,29 @@ bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::
         Rec.HasOutputU32 = true;
         Rec.OutputU32 = Res;
         Logger::Log("{GRN}[REPLAY] fire_bound_callback -> result=%u{RESET}\n", Res);
+    } else if (Op == "fire_se_image_verify") {
+        const uint32_t ImgType = (uint32_t)OpObj.GetU64Or("image_type", 0ULL);
+        const uint32_t VerifyLevel = (uint32_t)OpObj.GetU64Or("verification_level", 0ULL);
+        std::string ImgPath = OpObj.GetString("path");
+        if (ImgPath.empty()) ImgPath = "\\SystemRoot\\System32\\ntdll.dll";
+        const uint32_t Invoked = SeImageVerifyManager::DispatchCallbacks(Uc, ImgType, VerifyLevel, ToWideAsciiSys(ImgPath));
+        Rec.Status = (Invoked > 0) ? 0u : (uint32_t)STATUS_NOT_IMPLEMENTED;
+        Rec.Information = (uint64_t)Invoked;
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = Invoked;
+        Logger::Log("{GRN}[REPLAY] fire_se_image_verify: img_type=%u level=%u invoked=%u -> status=0x%08x{RESET}\n",
+            ImgType, VerifyLevel, Invoked, (unsigned)Rec.Status);
+    } else if (Op == "fire_bugcheck_reason") {
+        bool DummyFound = false;
+        const uint32_t Reason = (uint32_t)OpObj.GetU64Or("reason", 0xFFFFFFFFULL);
+        const bool IncludeLegacy = OpObj.GetBoolOrInt("include_legacy", false, DummyFound);
+        const uint32_t Invoked = KeDispatchBugCheckReasonCallbacks(Uc, Reason, IncludeLegacy);
+        Rec.Status = (Invoked > 0) ? 0u : (uint32_t)STATUS_NOT_IMPLEMENTED;
+        Rec.Information = (uint64_t)Invoked;
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = Invoked;
+        Logger::Log("{GRN}[REPLAY] fire_bugcheck_reason: reason=0x%x legacy=%d invoked=%u -> status=0x%08x{RESET}\n",
+            Reason, IncludeLegacy ? 1 : 0, Invoked, (unsigned)Rec.Status);
     } else if (Op == "tick_timers") {
         int64_t Delta100Ns = 0;
         if (OpObj.Contains("delta_100ns")) {

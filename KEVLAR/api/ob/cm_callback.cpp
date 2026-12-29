@@ -546,18 +546,112 @@ uint64_t h_PsEtwTraceNotifyRoutine(PVOID Routine, uint32_t Index) {
     return 0;
 }
 
+namespace {
+struct SeImageVerifyEntry {
+    uint64_t Handle = 0;
+    uint32_t ImageType = 0;
+    uint32_t CallbackType = 0;
+    uint64_t CallbackRoutine = 0;
+    uint64_t CallbackContext = 0;
+};
+std::mutex gSeImgVerifyMu;
+std::vector<SeImageVerifyEntry> gSeImgVerifyCallbacks;
+std::atomic<uint64_t> gSeImgVerifySeq{ 0 };
+} // namespace
+
 NTSTATUS h_SeRegisterImageVerificationCallback(uint32_t ImageType, uint32_t CallbackType, PVOID CallbackFunction, PVOID CallbackContext, PVOID Token, PVOID* CallbackHandle) {
     (void)Token;
     uint64_t CallerRva = KevlarCurrentCallerRva();
-    if (CallbackHandle) {
-        if (auto* HostOut = (PVOID*)UcPtr(CallbackHandle)) *HostOut = (PVOID)0x5E1A6ECB0001ULL;
+    const uint64_t AssignedHandle = 0x5E1A6ECB0001ULL + gSeImgVerifySeq.fetch_add(1, std::memory_order_relaxed);
+    if (CallbackFunction) {
+        std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+        gSeImgVerifyCallbacks.push_back({ AssignedHandle, ImageType, CallbackType, (uint64_t)CallbackFunction, (uint64_t)CallbackContext });
     }
-    Logger::Log("{GRN}\tSeRegisterImageVerificationCallback img=%u type=%u fn=0x%llx ctx=0x%llx caller=drv+0x%llx -> 0x5E1A6ECB0001{RESET}\n",
-        ImageType, CallbackType, (uint64_t)CallbackFunction, (uint64_t)CallbackContext, CallerRva);
+    if (CallbackHandle) {
+        if (auto* HostOut = (PVOID*)UcPtr(CallbackHandle)) *HostOut = (PVOID)AssignedHandle;
+    }
+    Logger::Log("{GRN}\tSeRegisterImageVerificationCallback img=%u type=%u fn=0x%llx ctx=0x%llx caller=drv+0x%llx -> 0x%llx{RESET}\n",
+        ImageType, CallbackType, (uint64_t)CallbackFunction, (uint64_t)CallbackContext, CallerRva, (unsigned long long)AssignedHandle);
     KevlarTelemetry::RecordCallback("SeRegisterImageVerificationCallback", (uint64_t)CallbackFunction, CallerRva, "");
     return STATUS_SUCCESS;
 }
 
 void h_SeUnregisterImageVerificationCallback(PVOID CallbackHandle) {
-    Logger::Log("{GRY}\tSeUnregisterImageVerificationCallback handle=0x%llx{RESET}\n", (uint64_t)CallbackHandle);
+    const uint64_t HandleVal = (uint64_t)CallbackHandle;
+    {
+        std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+        gSeImgVerifyCallbacks.erase(
+            std::remove_if(gSeImgVerifyCallbacks.begin(), gSeImgVerifyCallbacks.end(),
+                [HandleVal](const SeImageVerifyEntry& E) { return E.Handle == HandleVal; }),
+            gSeImgVerifyCallbacks.end());
+    }
+    Logger::Log("{GRY}\tSeUnregisterImageVerificationCallback handle=0x%llx{RESET}\n", (unsigned long long)HandleVal);
 }
+
+namespace SeImageVerifyManager {
+
+void ExportSnapshot(std::ostream& Out) {
+    std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+    char Buf[192] = {};
+    for (const auto& E : gSeImgVerifyCallbacks) {
+        sprintf_s(Buf, "se_image_verify\t0x%llx\t0x%x\t0x%x\t0x%llx\t0x%llx\n",
+            (unsigned long long)E.Handle, E.ImageType, E.CallbackType,
+            (unsigned long long)E.CallbackRoutine, (unsigned long long)E.CallbackContext);
+        Out << Buf;
+    }
+}
+
+void ImportSnapshotRow(uint64_t Handle, uint32_t ImageType, uint32_t CallbackType, uint64_t CallbackRoutine, uint64_t CallbackContext) {
+    if (!CallbackRoutine) return;
+    std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+    auto It = std::find_if(gSeImgVerifyCallbacks.begin(), gSeImgVerifyCallbacks.end(),
+        [Handle](const SeImageVerifyEntry& E) { return E.Handle == Handle; });
+    if (It == gSeImgVerifyCallbacks.end()) {
+        gSeImgVerifyCallbacks.push_back({ Handle, ImageType, CallbackType, CallbackRoutine, CallbackContext });
+    }
+}
+
+void ResetAll() {
+    std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+    gSeImgVerifyCallbacks.clear();
+    gSeImgVerifySeq.store(0, std::memory_order_relaxed);
+}
+
+uint32_t DispatchCallbacks(uc_engine* Uc, uint32_t ImageType, uint32_t VerificationLevel, const std::wstring& ImagePath) {
+    std::vector<SeImageVerifyEntry> Snap;
+    {
+        std::lock_guard<std::mutex> G(gSeImgVerifyMu);
+        Snap = gSeImgVerifyCallbacks;
+    }
+    if (Snap.empty() || !Uc) return 0;
+
+    uint64_t InfoUc = UnicornMem::AllocatePoolWithTag(Uc, 0x100u, 'vIeS');
+    if (InfoUc) {
+        if (auto* Host = (uint8_t*)UnicornMem::UcToHost(InfoUc)) {
+            memset(Host, 0, 0x100u);
+            *(uint32_t*)(Host + 0x00) = 0x100u;
+            *(uint32_t*)(Host + 0x04) = ImageType;
+            *(uint32_t*)(Host + 0x08) = VerificationLevel;
+            const size_t MaxChars = (0xC0u / sizeof(wchar_t)) - 1;
+            const size_t CopyChars = (ImagePath.size() < MaxChars) ? ImagePath.size() : MaxChars;
+            const uint16_t ByteLen = (uint16_t)(CopyChars * sizeof(wchar_t));
+            *(uint16_t*)(Host + 0x10) = ByteLen;
+            *(uint16_t*)(Host + 0x12) = (uint16_t)(ByteLen + sizeof(wchar_t));
+            *(uint64_t*)(Host + 0x18) = InfoUc + 0x40ULL;
+            if (CopyChars > 0) memcpy(Host + 0x40, ImagePath.c_str(), ByteLen);
+        }
+    }
+
+    uint32_t Invoked = 0;
+    for (const auto& Cb : Snap) {
+        if (!Cb.CallbackRoutine) continue;
+        if (ImageType != 0 && Cb.ImageType != 0 && Cb.ImageType != ImageType) continue;
+        UnicornEmu::InvokeGuestFunction(
+            Cb.CallbackRoutine, Cb.CallbackContext, Cb.CallbackType, InfoUc, 0, 3, nullptr, 0 /*PASSIVE_LEVEL*/);
+        Invoked++;
+    }
+    if (InfoUc && UnicornMem::IsTracked(InfoUc)) UnicornMem::FreePool(Uc, InfoUc);
+    return Invoked;
+}
+
+} // namespace SeImageVerifyManager

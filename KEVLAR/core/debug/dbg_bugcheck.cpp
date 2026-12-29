@@ -626,6 +626,61 @@ BOOLEAN h_KeDeregisterBugCheckReasonCallback(PVOID CallbackRecord) {
     return TRUE;
 }
 
+uint32_t KeDispatchBugCheckReasonCallbacks(uc_engine* Uc, uint32_t ReasonFilter, bool IncludeLegacy) {
+    if (!Uc) Uc = GetActiveBugCheckEngine();
+    std::vector<uint64_t> LegacySnap;
+    std::vector<uint64_t> ReasonSnap;
+    {
+        std::lock_guard<std::mutex> Guard(gBugCheckCbMu);
+        if (IncludeLegacy) LegacySnap = gBugCheckRecords;
+        ReasonSnap = gBugCheckReasonRecords;
+    }
+
+    uint32_t Invoked = 0;
+    for (uint64_t RecUc : LegacySnap) {
+        auto* HostRec = (KevlarBugCheckRecordLayout*)UnicornMem::UcToHost(RecUc);
+        if (!HostRec || HostRec->State != kBcStateInserted || !HostRec->CallbackRoutine)
+            continue;
+        uint64_t Expected = HostRec->CallbackRoutine + HostRec->Buffer + HostRec->Length + HostRec->Component;
+        if (HostRec->Checksum != Expected)
+            continue;
+        HostRec->State = kBcStateStarted;
+        UnicornEmu::InvokeGuestFunction(
+            HostRec->CallbackRoutine, HostRec->Buffer, HostRec->Length, 0, 0, 2, nullptr, 15 /*HIGH_LEVEL*/);
+        // Restore Inserted state so DriverUnload deregistration still succeeds after replay.
+        HostRec->State = kBcStateInserted;
+        Invoked++;
+    }
+
+    if (!ReasonSnap.empty() && Uc) {
+        uint64_t ScratchUc = UnicornMem::AllocatePoolWithTag(Uc, 0x100, 'cBkB');
+        auto* ScratchHost = ScratchUc ? (uint8_t*)UnicornMem::UcToHost(ScratchUc) : nullptr;
+        for (uint64_t RecUc : ReasonSnap) {
+            auto* HostRec = (KevlarBugCheckReasonRecordLayout*)UnicornMem::UcToHost(RecUc);
+            if (!HostRec || HostRec->State != kBcStateInserted || !HostRec->CallbackRoutine)
+                continue;
+            if (ReasonFilter != 0xFFFFFFFFu && HostRec->Reason != ReasonFilter)
+                continue;
+            uint64_t Expected = HostRec->CallbackRoutine + HostRec->Component + HostRec->Reason;
+            if (HostRec->Checksum != Expected)
+                continue;
+            if (ScratchHost) {
+                memset(ScratchHost, 0, 0x100);
+                *(uint64_t*)(ScratchHost + 0x00) = ScratchUc + 0x40ULL; // InBuffer
+                *(uint32_t*)(ScratchHost + 0x08) = 0xC0u;               // InBufferLength
+                *(uint32_t*)(ScratchHost + 0x20) = 0x1000u;             // MaximumAllowed
+            }
+            HostRec->State = kBcStateStarted;
+            UnicornEmu::InvokeGuestFunction(
+                HostRec->CallbackRoutine, HostRec->Reason, RecUc, ScratchUc, 0x40ULL, 4, nullptr, 15 /*HIGH_LEVEL*/);
+            HostRec->State = kBcStateInserted;
+            Invoked++;
+        }
+        if (ScratchUc) UnicornMem::FreePool(Uc, ScratchUc);
+    }
+    return Invoked;
+}
+
 void ExportBugCheckSnapshot(std::ostream& Out) {
     std::lock_guard<std::mutex> Guard(gBugCheckCbMu);
     char Buf[128] = {};
