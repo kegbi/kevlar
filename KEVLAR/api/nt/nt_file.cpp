@@ -7,6 +7,7 @@
 #include "api/ps/ps_process.h"
 #include "api/ps/se_security_ops.h"
 #include "api/io/io_device.h"
+#include "api/io/io_storage_ioctl.h"
 #include "api/ke/ke_apc.h"
 #include "api/ke/ke_event.h"
 #include "api/ob/cm_callback.h"
@@ -194,13 +195,11 @@ NTSTATUS h_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, OBJECT_AT
         HANDLE DevH = nullptr;
         NTSTATUS DevSt = DeviceTracker::OpenGuestDeviceHandle(PathStr, DevH, DesiredAccess, CreateOptions);
         if (DevSt >= 0) *HostHandle = DevH;
-        if (HostIsb) {
-            auto* Isb = (_IO_STATUS_BLOCK*)HostIsb;
-            Isb->Status = DevSt;
-            Isb->Information = (DevSt >= 0) ? 1 : 0;
-        }
+        if (HostIsb) { auto* Isb = (_IO_STATUS_BLOCK*)HostIsb; Isb->Status = DevSt; Isb->Information = (DevSt >= 0) ? 1 : 0; }
         return DevSt;
     }
+    NTSTATUS DiskSt = 0;
+    if (IoStorage::TryOpenSyntheticDisk(PathStr, HostHandle, HostIsb, DiskSt)) return DiskSt;
 
     bool VfsRejected = false;
     std::wstring LocalPath = PathStr ? VirtualFs::NtPathToLocalW(PathStr, &VfsRejected) : L"";
@@ -567,13 +566,11 @@ NTSTATUS h_ZwOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess, OBJECT_ATTR
         HANDLE DevH = nullptr;
         NTSTATUS DevSt = DeviceTracker::OpenGuestDeviceHandle(PathStr, DevH, DesiredAccess, OpenOptions);
         if (DevSt >= 0) *HostHandle = DevH;
-        if (HostIsb) {
-            auto* Isb = (_IO_STATUS_BLOCK*)HostIsb;
-            Isb->Status = DevSt;
-            Isb->Information = (DevSt >= 0) ? 1 : 0;
-        }
+        if (HostIsb) { auto* Isb = (_IO_STATUS_BLOCK*)HostIsb; Isb->Status = DevSt; Isb->Information = (DevSt >= 0) ? 1 : 0; }
         return DevSt;
     }
+    NTSTATUS DiskSt = 0;
+    if (IoStorage::TryOpenSyntheticDisk(PathStr, HostHandle, HostIsb, DiskSt)) return DiskSt;
 
     bool VfsRejected = false;
     std::wstring LocalPath = PathStr ? VirtualFs::NtPathToLocalW(PathStr, &VfsRejected) : L"";
@@ -744,10 +741,11 @@ static NTSTATUS DispatchControlFileInternal(
         return Res.Status;
     }
 
-    if (HostIsb) {
-        HostIsb->Status = (NTSTATUS)0xC0000010L;
-        HostIsb->Information = 0;
+    if (IoStorage::IsDiskHandle(FileHandle)) {
+        return IoStorage::DispatchIoctl(Uc, FileHandle, ControlCode, InputBuffer, InputBufferLength,
+            OutputBuffer, OutputBufferLength, IoStatusBlock, HostIsb, Event, ApcRoutine, ApcContext);
     }
+    if (HostIsb) { HostIsb->Status = (NTSTATUS)0xC0000010L; HostIsb->Information = 0; }
     return (NTSTATUS)0xC0000010L; // STATUS_INVALID_DEVICE_REQUEST
 }
 
@@ -792,6 +790,7 @@ NTSTATUS h_ZwClose(HANDLE Handle) {
     if (DeviceTracker::IsGuestDeviceHandle(Handle)) {
         return DeviceTracker::CloseGuestDeviceHandle(Handle);
     }
+    if (IoStorage::CloseDiskHandle(Handle)) return STATUS_SUCCESS;
     if (VRegHandleManager::IsVRegHandle(Handle)) {
         std::wstring RegPath = VRegHandleManager::GetPath(Handle);
         std::wstring NtKeyPath = RegPath.empty() ? L"" : VirtualReg::LocalRegPathToNtPath(RegPath);

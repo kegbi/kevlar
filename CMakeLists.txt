@@ -151,6 +151,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/io/io_workitem.cpp
     KEVLAR/api/io/io_misc_ext.cpp
     KEVLAR/api/io/io_misc_ext.h
+    KEVLAR/api/io/io_storage_ioctl.cpp
+    KEVLAR/api/io/io_storage_ioctl.h
     KEVLAR/api/io/flt_filter.cpp
     KEVLAR/api/io/flt_snapshot.cpp
     KEVLAR/api/io/flt_comm_and_context.cpp

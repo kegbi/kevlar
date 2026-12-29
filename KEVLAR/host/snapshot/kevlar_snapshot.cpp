@@ -516,6 +516,7 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
 
     UnicornMem::NextPoolAddr = Hdr.NextPoolAddr;
     UnicornMem::NextUsermodeAddr = Hdr.NextUsermodeAddr;
+    UnicornMem::ResetPoolArena();
 
     uint32_t Restored = 0;
     if (!detail::RestoreSnapshotRegionsCoalesced(Uc, Root, RegionEntries, Restored)) {

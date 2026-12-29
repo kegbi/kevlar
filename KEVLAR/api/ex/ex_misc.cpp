@@ -331,6 +331,45 @@ NTSTATUS h_ExGetFirmwareEnvironmentVariable(
         *(uint16_t*)HostVal = 0;
         return STATUS_SUCCESS;
     }
+    if (_wcsicmp(VarStr.c_str(), L"BootCurrent") == 0) {
+        ULONG InLen = *HostValLen;
+        *HostValLen = 2;
+        if (HostAttr) *HostAttr = 0x6;
+        if (InLen < 2 || !HostVal)
+            return (NTSTATUS)0xC0000023;
+        *(uint16_t*)HostVal = 0;
+        return STATUS_SUCCESS;
+    }
+    if (_wcsicmp(VarStr.c_str(), L"Boot0000") == 0) {
+        static const wchar_t kDesc[] = L"Windows Boot Manager";
+        static const wchar_t kFile[] = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+        const uint16_t DescBytes = (uint16_t)(sizeof(kDesc));
+        const uint16_t FileBytes = (uint16_t)(sizeof(kFile));
+        const uint16_t FileNodeLen = (uint16_t)(4u + FileBytes);
+        const uint16_t EndNodeLen = 4u;
+        const uint16_t PathListLen = (uint16_t)(FileNodeLen + EndNodeLen);
+        const ULONG Total = (ULONG)(4u + 2u + DescBytes + PathListLen);
+        ULONG InLen = *HostValLen;
+        *HostValLen = Total;
+        if (HostAttr) *HostAttr = 0x7;
+        if (InLen < Total || !HostVal)
+            return (NTSTATUS)0xC0000023;
+        uint8_t* Out = (uint8_t*)HostVal;
+        memset(Out, 0, Total);
+        *(uint32_t*)(Out + 0) = 0x00000001u; // LOAD_OPTION_ACTIVE
+        *(uint16_t*)(Out + 4) = PathListLen;
+        memcpy(Out + 6, kDesc, DescBytes);
+        uint8_t* Node = Out + 6 + DescBytes;
+        Node[0] = 4u; // MEDIA_DEVICE_PATH
+        Node[1] = 4u; // MEDIA_FILEPATH_DP
+        *(uint16_t*)(Node + 2) = FileNodeLen;
+        memcpy(Node + 4, kFile, FileBytes);
+        uint8_t* End = Node + FileNodeLen;
+        End[0] = 0x7Fu; // END_DEVICE_PATH_TYPE
+        End[1] = 0xFFu; // END_ENTIRE_DEVICE_PATH_SUBTYPE
+        *(uint16_t*)(End + 2) = EndNodeLen;
+        return STATUS_SUCCESS;
+    }
 
     *HostValLen = 0;
     return (NTSTATUS)0xC0000100; // STATUS_VARIABLE_NOT_FOUND

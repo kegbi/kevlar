@@ -15,9 +15,32 @@ namespace UnicornMem {
     std::map<uint64_t, AllocInfo> Allocations;
     std::unordered_map<void*, uint64_t> HostToUcMap;
     std::shared_mutex PoolLock;
-    static std::vector<void*> OwnedSnapshotSlabs;
+    static std::vector<void*> OwnedSharedSlabs;
+    struct PoolArenaState {
+        uint64_t Base = 0;
+        uint64_t Cursor = 0;
+        uint64_t End = 0;
+        uint8_t* Host = nullptr;
+        bool MappedInPrimary = false;
+    };
+    static PoolArenaState gPoolArena;
+    struct LiveArenaSlab {
+        uint64_t Base = 0;
+        uint64_t End = 0;
+        uint8_t* Host = nullptr;
+    };
+    static std::vector<LiveArenaSlab> gLivePoolArenas;
+    static constexpr uint64_t kPoolArenaSize = 4ULL * 1024ULL * 1024ULL;
+    static constexpr uint64_t kPoolArenaMaxAlloc = 256ULL * 1024ULL;
 
     namespace {
+        void RecordHostToUcLocked(void* HostPtr, uint64_t UcAddr) {
+            if (!HostPtr) return;
+            auto MapIt = HostToUcMap.find(HostPtr);
+            if (MapIt == HostToUcMap.end() || UcAddr >= 0xFFFF000000000000ULL || MapIt->second < 0xFFFF000000000000ULL)
+                HostToUcMap[HostPtr] = UcAddr;
+        }
+
         std::map<uint64_t, AllocInfo>::iterator FindContainingLocked(uint64_t UcAddr) {
             if (Allocations.empty()) return Allocations.end();
             auto It = Allocations.upper_bound(UcAddr);
@@ -141,6 +164,69 @@ namespace UnicornMem {
             if (!Uc) Uc = UnicornEmu::PrimaryEngine;
             if (Size == 0) Size = 0x1000;
             uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+            std::string NameStr = Name ? std::string(Name) : std::string("Pool");
+
+            if (AlignedSize <= kPoolArenaMaxAlloc) {
+                uint64_t CarvedAddr = 0;
+                void* CarvedHost = nullptr;
+                {
+                    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+                    if (gPoolArena.Host && gPoolArena.MappedInPrimary &&
+                        NextPoolAddr == gPoolArena.End &&
+                        gPoolArena.Cursor + AlignedSize <= gPoolArena.End) {
+                        CarvedAddr = gPoolArena.Cursor;
+                        gPoolArena.Cursor += AlignedSize;
+                        CarvedHost = gPoolArena.Host + (CarvedAddr - gPoolArena.Base);
+                        Allocations[CarvedAddr] = AllocInfo{ CarvedHost, AlignedSize, NameStr, false, true };
+                        HostToUcMap[CarvedHost] = CarvedAddr;
+                    }
+                }
+                if (CarvedAddr) {
+                    if (Uc && Uc != UnicornEmu::PrimaryEngine) {
+                        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                        (void)uc_mem_map_ptr(Uc, CarvedAddr, AlignedSize, UC_PROT_ALL, CarvedHost);
+                    }
+                    GuestPageTables::NotifyVaRangeChanged(CarvedAddr, CarvedAddr + AlignedSize);
+                    return CarvedAddr;
+                }
+                if (UnicornEmu::IsPrimaryEngineSafeOnCurrentThread()) {
+                    void* ArenaHost = _aligned_malloc((size_t)kPoolArenaSize, 0x1000);
+                    if (ArenaHost) {
+                        memset(ArenaHost, 0, (size_t)kPoolArenaSize);
+                        uint64_t ArenaBase = 0;
+                        {
+                            std::unique_lock<std::shared_mutex> Guard(PoolLock);
+                            ArenaBase = NextPoolAddr;
+                            NextPoolAddr += kPoolArenaSize;
+                        }
+                        auto Engines = CollectSafeLocalEngines(Uc);
+                        bool MappedOk = Engines.empty();
+                        {
+                            std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                            for (uc_engine* TargetUc : Engines) {
+                                uc_err Err = uc_mem_map_ptr(TargetUc, ArenaBase, kPoolArenaSize, UC_PROT_ALL, ArenaHost);
+                                if (TargetUc == Uc || TargetUc == UnicornEmu::PrimaryEngine) {
+                                    if (Err == UC_ERR_OK) MappedOk = true;
+                                }
+                            }
+                        }
+                        if (MappedOk) {
+                            AddToMappedRegions(ArenaBase, kPoolArenaSize, ArenaHost, "PoolArena", UC_PROT_ALL);
+                            {
+                                std::unique_lock<std::shared_mutex> Guard(PoolLock);
+                                OwnedSharedSlabs.push_back(ArenaHost);
+                                gLivePoolArenas.push_back({ ArenaBase, ArenaBase + kPoolArenaSize, (uint8_t*)ArenaHost });
+                                gPoolArena = { ArenaBase, ArenaBase + AlignedSize, ArenaBase + kPoolArenaSize, (uint8_t*)ArenaHost, true };
+                                Allocations[ArenaBase] = AllocInfo{ ArenaHost, AlignedSize, NameStr, false, true };
+                                RecordHostToUcLocked(ArenaHost, ArenaBase);
+                            }
+                            GuestPageTables::NotifyVaRangeChanged(ArenaBase, ArenaBase + AlignedSize);
+                            return ArenaBase;
+                        }
+                        _aligned_free(ArenaHost);
+                    }
+                }
+            }
 
             void* HostBuf = _aligned_malloc(AlignedSize, 0x1000);
             if (!HostBuf) {
@@ -150,12 +236,11 @@ namespace UnicornMem {
             memset(HostBuf, 0, AlignedSize);
 
             uint64_t CurrentAddr = 0;
-            std::string NameStr = Name ? std::string(Name) : std::string("Pool");
             {
                 std::unique_lock<std::shared_mutex> Guard(PoolLock);
                 CurrentAddr = NextPoolAddr;
                 NextPoolAddr += AlignedSize;
-                Allocations[CurrentAddr] = AllocInfo{ HostBuf, AlignedSize, NameStr, true };
+                Allocations[CurrentAddr] = AllocInfo{ HostBuf, AlignedSize, NameStr, true, false };
                 HostToUcMap[HostBuf] = CurrentAddr;
             }
 
@@ -383,32 +468,18 @@ bool UnicornMem::IsTracked(uint64_t UcAddr) {
 
 void UnicornMem::TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
     std::unique_lock<std::shared_mutex> Guard(PoolLock);
-
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
     Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), false };
-    auto MapIt = HostToUcMap.find(HostPtr);
-    if (MapIt == HostToUcMap.end() ||
-        UcAddr >= 0xFFFF000000000000ULL ||
-        MapIt->second < 0xFFFF000000000000ULL) {
-        HostToUcMap[HostPtr] = UcAddr;
-    }
-
+    RecordHostToUcLocked(HostPtr, UcAddr);
     Logger::Log("{BLU}Track existing '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
 
 void UnicornMem::TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
     std::unique_lock<std::shared_mutex> Guard(PoolLock);
-
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
     Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true };
-    auto MapIt = HostToUcMap.find(HostPtr);
-    if (MapIt == HostToUcMap.end() ||
-        UcAddr >= 0xFFFF000000000000ULL ||
-        MapIt->second < 0xFFFF000000000000ULL) {
-        HostToUcMap[HostPtr] = UcAddr;
-    }
-
+    RecordHostToUcLocked(HostPtr, UcAddr);
     Logger::Log("{BLU}Track existing owned '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
@@ -426,26 +497,16 @@ void UnicornMem::TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t S
     uint32_t EffPerms = Perms ? Perms : UC_PROT_ALL;
     {
         std::unique_lock<std::shared_mutex> Guard(PoolLock);
-        if (SubAllocs.size() <= 1) {
-            Allocations[SlabBase] = AllocInfo{ SlabHost, AlignedSlabSize, "SnapshotRegion", true, false };
-            auto MapIt = HostToUcMap.find(SlabHost);
-            if (MapIt == HostToUcMap.end() ||
-                SlabBase >= 0xFFFF000000000000ULL ||
-                MapIt->second < 0xFFFF000000000000ULL) {
-                HostToUcMap[SlabHost] = SlabBase;
-            }
+        OwnedSharedSlabs.push_back(SlabHost);
+        if (SubAllocs.empty()) {
+            Allocations[SlabBase] = AllocInfo{ SlabHost, AlignedSlabSize, "SnapshotRegion", false, true };
+            RecordHostToUcLocked(SlabHost, SlabBase);
         } else {
-            OwnedSnapshotSlabs.push_back(SlabHost);
             for (const auto& [SubBase, SubSize] : SubAllocs) {
                 void* SubHost = static_cast<uint8_t*>(SlabHost) + (SubBase - SlabBase);
                 uint64_t SubAligned = PAGE_ALIGN_UP(SubSize ? SubSize : 0x1000ULL);
                 Allocations[SubBase] = AllocInfo{ SubHost, SubAligned, "SnapshotRegion", false, true };
-                auto MapIt = HostToUcMap.find(SubHost);
-                if (MapIt == HostToUcMap.end() ||
-                    SubBase >= 0xFFFF000000000000ULL ||
-                    MapIt->second < 0xFFFF000000000000ULL) {
-                    HostToUcMap[SubHost] = SubBase;
-                }
+                RecordHostToUcLocked(SubHost, SubBase);
             }
         }
     }
@@ -493,10 +554,12 @@ void UnicornMem::ReleaseAllOwnedBuffers() {
                 ToFree.insert(Info.HostPtr);
             }
         }
-        for (void* Slab : OwnedSnapshotSlabs) {
+        for (void* Slab : OwnedSharedSlabs) {
             if (Slab) ToFree.insert(Slab);
         }
-        OwnedSnapshotSlabs.clear();
+        OwnedSharedSlabs.clear();
+        gLivePoolArenas.clear();
+        gPoolArena = {};
         Allocations.clear();
         HostToUcMap.clear();
         NextPoolAddr = POOL_BASE_UC;
@@ -506,6 +569,25 @@ void UnicornMem::ReleaseAllOwnedBuffers() {
         _aligned_free(Ptr);
     }
     DrainQuarantine();
+}
+
+void UnicornMem::ResetPoolArena() {
+    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+    for (const auto& Slab : gLivePoolArenas) {
+        if (!Slab.Host || Slab.End <= Slab.Base) continue;
+        if (Slab.End > NextPoolAddr) NextPoolAddr = Slab.End;
+        auto It = Allocations.lower_bound(Slab.Base);
+        while (It != Allocations.end() && It->first < Slab.End) {
+            auto MapIt = HostToUcMap.find(It->second.HostPtr);
+            if (MapIt != HostToUcMap.end() && MapIt->second == It->first) HostToUcMap.erase(MapIt);
+            It = Allocations.erase(It);
+        }
+        Allocations[Slab.Base] = AllocInfo{ Slab.Host, Slab.End - Slab.Base, "PoolArenaRestored", false, true };
+        RecordHostToUcLocked(Slab.Host, Slab.Base);
+    }
+    if (gPoolArena.End > NextPoolAddr) NextPoolAddr = gPoolArena.End;
+    gLivePoolArenas.clear();
+    gPoolArena = {};
 }
 
 void UnicornMem::QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64_t Size) {
@@ -839,12 +921,7 @@ bool HexDecodeAscii(const std::string& Hex, std::string& Out) {
     if (Hex == "-") return true;
     if ((Hex.size() & 1u) != 0) return false;
     Out.reserve(Hex.size() / 2);
-    auto Nib = [](char C) -> int {
-        if (C >= '0' && C <= '9') return C - '0';
-        if (C >= 'a' && C <= 'f') return 10 + (C - 'a');
-        if (C >= 'A' && C <= 'F') return 10 + (C - 'A');
-        return -1;
-    };
+    auto Nib = [](char C) -> int { return (C >= '0' && C <= '9') ? C - '0' : (C >= 'a' && C <= 'f') ? 10 + C - 'a' : (C >= 'A' && C <= 'F') ? 10 + C - 'A' : -1; };
     for (size_t I = 0; I < Hex.size(); I += 2) {
         int Hi = Nib(Hex[I]), Lo = Nib(Hex[I + 1]);
         if (Hi < 0 || Lo < 0) return false;
@@ -891,8 +968,30 @@ bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
         if (!Base || !Size || Size > (64ULL * 1024ULL * 1024ULL)) return false;
         std::unique_lock<std::shared_mutex> Lock(PoolLock);
         auto It = Allocations.find(Base);
-        if (It != Allocations.end()) {
+        if (It != Allocations.end() && It->second.Size == Size) {
             if (!DecName.empty()) It->second.Name = DecName;
+        } else {
+            auto C = FindContainingLocked(Base);
+            if (C != Allocations.end() && C->second.PartOfSharedSlab && Base + Size <= C->first + C->second.Size) {
+                uint64_t OldBase = C->first, OldEnd = OldBase + C->second.Size;
+                uint8_t* OldHost = static_cast<uint8_t*>(C->second.HostPtr);
+                std::string OldName = C->second.Name;
+                auto MapIt = HostToUcMap.find(OldHost);
+                if (MapIt != HostToUcMap.end() && MapIt->second == OldBase) HostToUcMap.erase(MapIt);
+                Allocations.erase(C);
+                if (OldBase < Base) {
+                    Allocations[OldBase] = AllocInfo{ OldHost, Base - OldBase, OldName, false, true };
+                    RecordHostToUcLocked(OldHost, OldBase);
+                }
+                uint8_t* MidHost = OldHost + (Base - OldBase);
+                Allocations[Base] = AllocInfo{ MidHost, Size, DecName.empty() ? OldName : DecName, false, true };
+                RecordHostToUcLocked(MidHost, Base);
+                if (Base + Size < OldEnd) {
+                    uint8_t* TailHost = OldHost + (Base + Size - OldBase);
+                    Allocations[Base + Size] = AllocInfo{ TailHost, OldEnd - (Base + Size), OldName, false, true };
+                    RecordHostToUcLocked(TailHost, Base + Size);
+                }
+            }
         }
         Loaded++;
     }

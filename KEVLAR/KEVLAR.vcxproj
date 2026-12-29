@@ -207,6 +207,7 @@
     <ClCompile Include="api\io\io_csq_reinit.cpp" />
     <ClCompile Include="api\io\io_workitem.cpp" />
     <ClCompile Include="api\io\io_misc_ext.cpp" />
+    <ClCompile Include="api\io\io_storage_ioctl.cpp" />
     <ClCompile Include="api\io\flt_filter.cpp" />
     <ClCompile Include="api\io\flt_snapshot.cpp" />
     <ClCompile Include="api\io\flt_comm_and_context.cpp" />
@@ -333,6 +334,7 @@
     <ClInclude Include="api\io\io_driver_ext.h" />
     <ClInclude Include="api\io\io_removelock_wdm.h" />
     <ClInclude Include="api\io\io_misc_ext.h" />
+    <ClInclude Include="api\io\io_storage_ioctl.h" />
     <ClInclude Include="api\io\flt_filter.h" />
     <ClInclude Include="api\io\flt_internal.h" />
     <ClInclude Include="api\io\flt_ecp_and_info.h" />

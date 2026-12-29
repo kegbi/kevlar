@@ -50,6 +50,7 @@ void TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t SlabSize, uin
     const std::vector<std::pair<uint64_t, uint64_t>>& SubAllocs);
 void Untrack(uint64_t UcAddr);
 void ReleaseAllOwnedBuffers();
+void ResetPoolArena();
 void QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64_t Size);
 void DrainQuarantine();
 bool FindAllocation(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t& OutSize);

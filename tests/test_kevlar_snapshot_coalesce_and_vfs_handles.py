@@ -107,6 +107,15 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             a.jmp_label("alloc_loop")
 
             a.label("alloc_done")
+            # Allocate one 4 MiB block (> kPoolArenaMaxAlloc) so snap_split can split an unmapped region above PoolArena.
+            a.xor_reg_reg(RCX)
+            a.mov_reg_imm64(RDX, 0x400000)
+            a.mov_reg_imm64(R8, 0x67694254)  # 'TBig'
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.fail_if_zero(2, "epilog")
+            a.mov_reg_imm64(RCX, 0x11223344)
+            a.emit(b"\x89\x08")
+
             a.xor_reg_reg(RAX)
             _epilog(a, "epilog", 0x40)
 
@@ -168,12 +177,48 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             _, sum_save = self.run_kevlar(save_dir, sys_bytes, extra_args=["--save-snapshot", str(snap)])
             self.assertEqual(int(sum_save["driver_entry_status"], 16), 0, json.dumps(sum_save, indent=2))
 
+            # Verify live PoolArena kept pool regions compact even after 64 separate ExAllocatePoolWithTag calls.
+            raw_regions = [l for l in (snap / "regions.tsv").read_text(encoding="utf-8").splitlines() if l.strip()]
+            pool_regions = [l for l in raw_regions if 0xFFFFB00000000000 <= int(l.split("\t")[0], 16) < 0xFFFFB00200000000]
+            self.assertLessEqual(len(pool_regions), 8, f"Expected PoolArena to keep pool regions compact, got {len(pool_regions)}: {pool_regions[:10]}")
+
+            # Build a split-region snapshot copy (64 contiguous 4 KB entries) to exercise RestoreSnapshotRegionsCoalesced.
+            split_snap = tpath / "snap_split"
+            split_snap.mkdir()
+            for item in snap.iterdir():
+                if item.is_file() and item.name != "regions.tsv":
+                    (split_snap / item.name).write_bytes(item.read_bytes())
+                elif item.is_dir():
+                    (split_snap / item.name).mkdir()
+            split_lines: list[str] = []
+            did_split = False
+            for line in raw_regions:
+                b_s, sz_s, perms_s, fn = line.split("\t")
+                base_va, sz_val = int(b_s, 16), int(sz_s, 16)
+                # Prefer splitting an unmapped region >= 0xFFFFB00000400000 (above the initial 4 MiB PoolArena).
+                if not did_split and base_va >= 0xFFFFB00000400000 and sz_val >= 64 * 0x1000:
+                    blob = (snap / fn).read_bytes()
+                    for idx in range(64):
+                        chunk_fn = f"mem_split_{idx}.bin"
+                        (split_snap / chunk_fn).write_bytes(blob[idx * 0x1000 : (idx + 1) * 0x1000])
+                        split_lines.append(f"0x{base_va + idx * 0x1000:x}\t0x1000\t{perms_s}\t{chunk_fn}")
+                    if sz_val > 64 * 0x1000:
+                        rem_fn = "mem_split_rem.bin"
+                        rem_sz = sz_val - 64 * 0x1000
+                        (split_snap / rem_fn).write_bytes(blob[64 * 0x1000 :])
+                        split_lines.append(f"0x{base_va + 64 * 0x1000:x}\t0x{rem_sz:x}\t{perms_s}\t{rem_fn}")
+                    did_split = True
+                else:
+                    split_lines.append(line)
+            self.assertTrue(did_split, f"Expected a PoolArena region >= 256 KB in regions.tsv:\n{raw_regions}")
+            (split_snap / "regions.tsv").write_text("\n".join(split_lines) + "\n", encoding="utf-8")
+
             replay = tpath / "replay.json"
             replay.write_text(json.dumps({"ops": [{"op": "unload"}]}), encoding="utf-8")
             load_dir = tpath / "load"
             load_dir.mkdir()
             cp_load, sum_load = self.run_kevlar(
-                load_dir, sys_bytes, extra_args=["--load-snapshot", str(snap), "--replay-ioctl", str(replay)]
+                load_dir, sys_bytes, extra_args=["--load-snapshot", str(split_snap), "--replay-ioctl", str(replay)]
             )
             self.assertEqual(cp_load.returncode, 0, cp_load.stdout[-1500:])
             self.assertTrue(sum_load.get("driver_unload_executed"), json.dumps(sum_load, indent=2))
@@ -183,7 +228,7 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             self.assertIsNotNone(m, cp_load.stdout[-2000:])
             regions, slabs = int(m.group(1)), int(m.group(2))
             self.assertGreaterEqual(regions, 64)
-            self.assertLess(slabs, regions // 2, f"Expected significant coalescing, got {regions} -> {slabs}")
+            self.assertLessEqual(slabs, 4, f"Expected split PoolArena to coalesce into <= 4 slabs, got {regions} -> {slabs}")
 
     def test_snapshot_preserves_open_vfs_file_handle_across_replay_and_close(self) -> None:
         imports = [
@@ -346,6 +391,187 @@ class TestSnapshotCoalesceAndVfsHandles(KevlarTestBase):
             matches = list((load_dir / "out").rglob("KevlarSnapVfs/log.txt"))
             self.assertTrue(matches, "Expected restored VFS file KevlarSnapVfs/log.txt")
             self.assertEqual(matches[0].read_bytes(), b"HEADTAIL")
+
+    def test_uefi_boot_vars_and_physicaldrive_storage_ioctls(self) -> None:
+        imports = [
+            "ExGetFirmwareEnvironmentVariable",
+            "ZwCreateFile",
+            "ZwDeviceIoControlFile",
+            "ZwClose",
+        ]
+        data = bytearray(0x800)
+        # BootCurrent US (0x00), str (0x10); Boot0000 US (0x40), str (0x50); GUID (0x80)
+        bc_b = "BootCurrent".encode("utf-16le")
+        data[0x10 : 0x10 + len(bc_b)] = bc_b
+        struct.pack_into("<HH", data, 0x00, len(bc_b), len(bc_b) + 2)
+        b0_b = "Boot0000".encode("utf-16le")
+        data[0x50 : 0x50 + len(b0_b)] = b0_b
+        struct.pack_into("<HH", data, 0x40, len(b0_b), len(b0_b) + 2)
+        # PhysicalDrive0 OA (0x100), US (0x130), str (0x140); PhysicalDrive1 OA (0x180), US (0x1B0), str (0x1C0)
+        p0_b = r"\??\PhysicalDrive0".encode("utf-16le")
+        data[0x140 : 0x140 + len(p0_b)] = p0_b
+        struct.pack_into("<HH", data, 0x130, len(p0_b), len(p0_b) + 2)
+        struct.pack_into("<II", data, 0x100, 0x30, 0)
+        struct.pack_into("<I", data, 0x118, 0x40)
+        p1_b = r"\??\PhysicalDrive1".encode("utf-16le")
+        data[0x1C0 : 0x1C0 + len(p1_b)] = p1_b
+        struct.pack_into("<HH", data, 0x1B0, len(p1_b), len(p1_b) + 2)
+        struct.pack_into("<II", data, 0x180, 0x30, 0)
+        struct.pack_into("<I", data, 0x198, 0x40)
+        # STORAGE_PROPERTY_QUERY (0x200): PropertyId=0, QueryType=0
+        # Buffers: fh (0x220), iosb (0x230), vlen (0x240), attr (0x248), out (0x260, 0x300 B)
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            _prolog(a, 0x80)
+            for us_off, str_off, oa_off in ((0x00, 0x10, None), (0x40, 0x50, None), (0x130, 0x140, 0x100), (0x1B0, 0x1C0, 0x180)):
+                a.lea_reg_rva(R10, BASE_RVA + us_off)
+                a.lea_reg_rva(RAX, BASE_RVA + str_off)
+                a.emit(b"\x49\x89\x42\x08")
+                if oa_off is not None:
+                    a.lea_reg_rva(R10, BASE_RVA + oa_off)
+                    a.lea_reg_rva(RAX, BASE_RVA + us_off)
+                    a.emit(b"\x49\x89\x42\x10")
+
+            # 1) ExGetFirmwareEnvironmentVariable(BootCurrent) -> 2 bytes, 0x0000
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\xC7\x02\x00\x01\x00\x00")
+            a.lea_reg_rva(RCX, BASE_RVA + 0x00)
+            a.lea_reg_rva(RDX, BASE_RVA + 0x80)
+            a.lea_reg_rva(R8, BASE_RVA + 0x260)
+            a.lea_reg_rva(R9, BASE_RVA + 0x240)
+            a.lea_reg_rva(RAX, BASE_RVA + 0x248)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.call_iat(iat["ExGetFirmwareEnvironmentVariable"])
+            _fail_if_ne_imm32(a, 0, 1)
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 2, 2)
+
+            # 2) ExGetFirmwareEnvironmentVariable(Boot0000) -> EFI_LOAD_OPTION (Attributes=1)
+            a.lea_reg_rva(R10, BASE_RVA + 0x240)
+            a.emit(b"\x41\xC7\x02\x00\x02\x00\x00")
+            a.lea_reg_rva(RCX, BASE_RVA + 0x40)
+            a.lea_reg_rva(RDX, BASE_RVA + 0x80)
+            a.lea_reg_rva(R8, BASE_RVA + 0x260)
+            a.lea_reg_rva(R9, BASE_RVA + 0x240)
+            a.lea_reg_rva(RAX, BASE_RVA + 0x248)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.call_iat(iat["ExGetFirmwareEnvironmentVariable"])
+            _fail_if_ne_imm32(a, 0, 3)
+            a.lea_reg_rva(R10, BASE_RVA + 0x260)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 1, 4)
+
+            # 3) ZwCreateFile(\??\PhysicalDrive1) -> STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034)
+            a.lea_reg_rva(RCX, BASE_RVA + 0x220)
+            a.mov_reg_imm64(RDX, 0x80100000)
+            a.lea_reg_rva(R8, BASE_RVA + 0x180)
+            a.lea_reg_rva(R9, BASE_RVA + 0x230)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.mov_reg_imm64(RAX, 3)
+            a.mov_rsp_off_reg(0x30, RAX)
+            a.mov_reg_imm64(RAX, 1)
+            a.mov_rsp_off_reg(0x38, RAX)
+            a.mov_reg_imm64(RAX, 0x20)
+            a.mov_rsp_off_reg(0x40, RAX)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x48, RAX)
+            a.mov_rsp_off_reg(0x50, RAX)
+            a.call_iat(iat["ZwCreateFile"])
+            _fail_if_ne_imm32(a, 0xC0000034, 5)
+
+            # 4) ZwCreateFile(\??\PhysicalDrive0) -> STATUS_SUCCESS
+            a.lea_reg_rva(RCX, BASE_RVA + 0x220)
+            a.mov_reg_imm64(RDX, 0x80100000)
+            a.lea_reg_rva(R8, BASE_RVA + 0x100)
+            a.lea_reg_rva(R9, BASE_RVA + 0x230)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)
+            a.mov_rsp_off_reg(0x28, RAX)
+            a.mov_reg_imm64(RAX, 3)
+            a.mov_rsp_off_reg(0x30, RAX)
+            a.mov_reg_imm64(RAX, 1)
+            a.mov_rsp_off_reg(0x38, RAX)
+            a.mov_reg_imm64(RAX, 0x20)
+            a.mov_rsp_off_reg(0x40, RAX)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x48, RAX)
+            a.mov_rsp_off_reg(0x50, RAX)
+            a.call_iat(iat["ZwCreateFile"])
+            _fail_if_ne_imm32(a, 0, 6)
+            a.mov_rax_rva64(BASE_RVA + 0x220)
+            a.mov_reg_reg(R12, RAX)
+
+            def emit_ioctl(code: int, in_len: int, out_len: int, step: int) -> None:
+                a.mov_reg_reg(RCX, R12)
+                a.xor_reg_reg(RDX)
+                a.xor_reg_reg(R8)
+                a.xor_reg_reg(R9)
+                a.lea_reg_rva(RAX, BASE_RVA + 0x230)
+                a.mov_rsp_off_reg(0x20, RAX)
+                a.mov_reg_imm64(RAX, code)
+                a.mov_rsp_off_reg(0x28, RAX)
+                a.lea_reg_rva(RAX, BASE_RVA + 0x200)
+                a.mov_rsp_off_reg(0x30, RAX)
+                a.mov_reg_imm64(RAX, in_len)
+                a.mov_rsp_off_reg(0x38, RAX)
+                a.lea_reg_rva(RAX, BASE_RVA + 0x260)
+                a.mov_rsp_off_reg(0x40, RAX)
+                a.mov_reg_imm64(RAX, out_len)
+                a.mov_rsp_off_reg(0x48, RAX)
+                a.call_iat(iat["ZwDeviceIoControlFile"])
+                _fail_if_ne_imm32(a, 0, step)
+
+            # 5) IOCTL_STORAGE_QUERY_PROPERTY (BusTypeNvme == 0x11 at +28)
+            emit_ioctl(0x002D1400, 12, 0x200, 7)
+            a.lea_reg_rva(R10, BASE_RVA + 0x260 + 28)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 0x11, 8)
+
+            # 6) IOCTL_STORAGE_GET_DEVICE_NUMBER (DeviceType == 7)
+            emit_ioctl(0x002D1080, 0, 12, 9)
+            a.lea_reg_rva(R10, BASE_RVA + 0x260)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 7, 10)
+
+            # 7) IOCTL_DISK_GET_DRIVE_GEOMETRY_EX (DiskSize == 1 TiB)
+            emit_ioctl(0x000700A0, 0, 40, 11)
+            a.mov_rax_rva64(BASE_RVA + 0x260 + 24)
+            a.mov_reg_imm64(RCX, 1024 * 1024 * 1024 * 1024)
+            a.cmp_rax_reg(RCX)
+            a.jz("geom_ok")
+            a.mov_reg_imm64(RAX, 0xC000700C)
+            a.jmp_label("epilog")
+            a.label("geom_ok")
+
+            # 8) SMART_RCV_DRIVE_DATA (cBufferSize == 512)
+            emit_ioctl(0x0007C088, 32, 528, 13)
+            a.lea_reg_rva(R10, BASE_RVA + 0x260)
+            a.emit(b"\x41\x8B\x02")
+            _fail_if_ne_imm32(a, 512, 14)
+
+            # 9) IOCTL_ATA_PASS_THROUGH (x64 48-byte ATA_PASS_THROUGH_EX, out=512 -> STATUS_SUCCESS)
+            a.lea_reg_rva(R10, BASE_RVA + 0x200)
+            a.emit(b"\x41\xC7\x42\x00\x30\x00\x02\x00")  # Length=48, AtaFlags=ATA_FLAGS_DATA_IN(2)
+            a.emit(b"\x41\xC7\x42\x08\x00\x02\x00\x00")  # DataTransferLength=512
+            a.emit(b"\x49\xC7\x42\x18\x00\x00\x00\x00")  # DataBufferOffset=0 (in out buffer)
+            a.emit(b"\x41\xC6\x42\x2E\xEC")              # CurrentTaskFile[6] = ATA IDENTIFY (0xEC)
+            emit_ioctl(0x0004D02C, 48, 512, 15)
+
+            a.mov_reg_reg(RCX, R12)
+            a.call_iat(iat["ZwClose"])
+            _fail_if_ne_imm32(a, 0, 16)
+
+            a.xor_reg_reg(RAX)
+            _epilog(a, "epilog", 0x80)
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data))
+        with tempfile.TemporaryDirectory(prefix="kevlar_s11_disk_") as td:
+            _, summary = self.run_kevlar(Path(td), sys_bytes)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary.get("unimplemented_stubs"), [])
 
 
 if __name__ == "__main__":

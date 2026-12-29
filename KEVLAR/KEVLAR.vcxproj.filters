@@ -363,6 +363,9 @@
     <ClCompile Include="api\io\io_misc_ext.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
+    <ClCompile Include="api\io\io_storage_ioctl.cpp">
+      <Filter>api\io</Filter>
+    </ClCompile>
     <ClCompile Include="api\io\flt_filter.cpp">
       <Filter>api\io</Filter>
     </ClCompile>
@@ -735,6 +738,9 @@
       <Filter>api\io</Filter>
     </ClInclude>
     <ClInclude Include="api\io\io_misc_ext.h">
+      <Filter>api\io</Filter>
+    </ClInclude>
+    <ClInclude Include="api\io\io_storage_ioctl.h">
       <Filter>api\io</Filter>
     </ClInclude>
     <ClInclude Include="api\io\flt_filter.h">
