@@ -7,6 +7,7 @@
 #include "api/mm/mm_mdl.h"
 #include "api/nt/nt_registry.h"
 #include "api/ob/ob_directory.h"
+#include "api/ob/ob_object.h"
 #include "core/registry/virtual_fs.h"
 #include <algorithm>
 #include <cstring>
@@ -701,7 +702,7 @@ NTSTATUS h_IoQueryFileInformation(
     uint64_t Timestamp100Ns = 0x01DB000000000000ULL;
     if (!NameBytes.empty() && NameBytes.size() >= sizeof(wchar_t)) {
         std::wstring NtName((const wchar_t*)NameBytes.data(), NameBytes.size() / sizeof(wchar_t));
-        std::wstring LocalPath = VirtualFs::NtPathToLocalW(NtName.c_str(), nullptr);
+        std::wstring LocalPath = VirtualFs::NtPathToReadOnlyPathW(NtName.c_str());
         if (!LocalPath.empty()) {
             WIN32_FILE_ATTRIBUTE_DATA Fad{};
             if (GetFileAttributesExW(LocalPath.c_str(), GetFileExInfoStandard, &Fad)) {
@@ -709,6 +710,18 @@ NTSTATUS h_IoQueryFileInformation(
                 IsDirectory = (Fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 FileSizeBytes = ((uint64_t)Fad.nFileSizeHigh << 32) | (uint64_t)Fad.nFileSizeLow;
                 Timestamp100Ns = ((uint64_t)Fad.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)Fad.ftLastWriteTime.dwLowDateTime;
+            }
+        }
+    }
+    if (FileSizeBytes == 0) {
+        HANDLE OrigH = nullptr;
+        if (ObLookupHandleForGuestObject((uint64_t)FileObjectPtr, OrigH) && OrigH && (uintptr_t)OrigH < 0x10000000ULL) {
+            BY_HANDLE_FILE_INFORMATION Bhfi{};
+            if (GetFileInformationByHandle(OrigH, &Bhfi)) {
+                FileAttrs = Bhfi.dwFileAttributes;
+                IsDirectory = (Bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                FileSizeBytes = ((uint64_t)Bhfi.nFileSizeHigh << 32) | (uint64_t)Bhfi.nFileSizeLow;
+                Timestamp100Ns = ((uint64_t)Bhfi.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)Bhfi.ftLastWriteTime.dwLowDateTime;
             }
         }
     }

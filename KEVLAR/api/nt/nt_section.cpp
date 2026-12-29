@@ -67,6 +67,7 @@ struct MappedSectionViewEntry {
     std::wstring ImagePath;
     bool IsPhysAlias = false;
     bool IsImageView = false;
+    bool IsKernelAlias = false;
 };
 
 static std::mutex SectionHandleMutex;
@@ -98,21 +99,8 @@ static std::shared_ptr<SectionSharedBacking> CreateSectionBacking(uint64_t MaxSi
 
     if (BackingFile && BackingFile != INVALID_HANDLE_VALUE &&
         ((uint64_t)(uintptr_t)BackingFile < 0xFFFF000000000000ULL)) {
-        uint64_t Remaining = (MaxSize > 0 && MaxSize < Cap) ? MaxSize : Cap;
-        uint64_t Cursor = 0;
-        while (Remaining > 0) {
-            OVERLAPPED Ov = {};
-            Ov.Offset = (DWORD)(Cursor & 0xFFFFFFFFULL);
-            Ov.OffsetHigh = (DWORD)(Cursor >> 32);
-            DWORD Chunk = (Remaining > 0x4000000ULL) ? 0x4000000u : (DWORD)Remaining;
-            DWORD BytesRead = 0;
-            if (!ReadFile(BackingFile, (uint8_t*)Backing->HostBuf + Cursor, Chunk, &BytesRead, &Ov) || BytesRead == 0)
-                break;
-            Cursor += BytesRead;
-            if (BytesRead < Chunk || Remaining <= BytesRead)
-                break;
-            Remaining -= BytesRead;
-        }
+        uint64_t MaxBytes = (MaxSize > 0 && MaxSize < Cap) ? MaxSize : Cap;
+        ReadBackingFileBytes(BackingFile, Backing->HostBuf, MaxBytes);
     }
     return Backing;
 }
@@ -158,17 +146,7 @@ static NTSTATUS BuildPe64ImageBacking(
         return (NTSTATUS)0xC000007BL;
 
     std::vector<uint8_t> Raw((size_t)FileSz.QuadPart, 0);
-    uint64_t ReadTotal = 0;
-    while (ReadTotal < Raw.size()) {
-        OVERLAPPED Ov = {};
-        Ov.Offset = (DWORD)(ReadTotal & 0xFFFFFFFFULL);
-        Ov.OffsetHigh = (DWORD)(ReadTotal >> 32);
-        DWORD Chunk = (DWORD)((Raw.size() - ReadTotal > 0x4000000ULL) ? 0x4000000ULL : (Raw.size() - ReadTotal));
-        DWORD Got = 0;
-        if (!ReadFile(BackingFile, Raw.data() + ReadTotal, Chunk, &Got, &Ov) || Got == 0)
-            break;
-        ReadTotal += Got;
-    }
+    uint64_t ReadTotal = ReadBackingFileBytes(BackingFile, Raw.data(), Raw.size());
     if (ReadTotal < sizeof(IMAGE_DOS_HEADER))
         return (NTSTATUS)0xC000007BL;
 
@@ -429,7 +407,8 @@ NTSTATUS SectionHandleManager::MapSectionView(
     bool AutoCreateForSyntheticObject,
     uint64_t& OutViewVa,
     uint64_t& OutViewSize,
-    uint64_t OwnerProcUc)
+    uint64_t OwnerProcUc,
+    bool KernelSpace)
 {
     OutViewVa = 0;
     OutViewSize = 0;
@@ -559,6 +538,27 @@ NTSTATUS SectionHandleManager::MapSectionView(
 
     void* ViewHostPtr = (uint8_t*)Backing->HostBuf + AlignedOffset;
     uint64_t UcAddr = 0;
+    if (KernelSpace) {
+        uint32_t Perms = (Win32Protect != 0) ? NtProtectToUcPerms(Win32Protect) : (IsImageSection ? (UC_PROT_READ | UC_PROT_EXEC) : UC_PROT_ALL);
+        UcAddr = ProcessVmManager::MapAlias(ViewHostPtr, AlignedMapSize, false, Perms);
+        if (!UcAddr) return STATUS_NO_MEMORY;
+        UnicornMem::TrackExisting(UcAddr, ViewHostPtr, AlignedMapSize, "SessionView");
+        if (IsImageSection) {
+            for (const auto& Sp : SecProts) {
+                if (Sp.RvaEnd <= AlignedOffset || Sp.RvaStart >= AlignedOffset + AlignedMapSize) continue;
+                uint64_t OffStart = (Sp.RvaStart > AlignedOffset) ? (Sp.RvaStart - AlignedOffset) : 0;
+                uint64_t OffEnd = (Sp.RvaEnd < AlignedOffset + AlignedMapSize) ? (Sp.RvaEnd - AlignedOffset) : AlignedMapSize;
+                if (OffEnd > OffStart) UnicornMem::SetPageProtection(Uc, UcAddr + OffStart, OffEnd - OffStart, NtProtectToUcPerms(Sp.Protect));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> Lock(SectionHandleMutex);
+            MappedSectionViews[UcAddr] = MappedSectionViewEntry{ UcAddr, AlignedMapSize, EffOwnerUc, Backing, ImagePath, false, IsImageSection, true };
+        }
+        OutViewVa = UcAddr + SubPageDelta;
+        OutViewSize = AlignedMapSize;
+        return STATUS_SUCCESS;
+    }
     if (EffOwnerUc == CurUc) {
         UcAddr = UnicornMem::AllocateUsermode(Uc, AlignedMapSize, ViewHostPtr);
         if (!UcAddr)
@@ -604,6 +604,7 @@ bool SectionHandleManager::UnmapSectionView(uint64_t BaseAddress, uint64_t Owner
     uint64_t MatchBase = 0;
     uint64_t MatchOwnerUc = 0;
     bool IsPhysAlias = false;
+    bool IsKernelAlias = false;
     {
         std::lock_guard<std::mutex> Lock(SectionHandleMutex);
         auto It = MappedSectionViews.find(PageBase);
@@ -613,6 +614,7 @@ bool SectionHandleManager::UnmapSectionView(uint64_t BaseAddress, uint64_t Owner
                     MatchBase = Kv.first;
                     MatchOwnerUc = Kv.second.OwnerProcUc;
                     IsPhysAlias = Kv.second.IsPhysAlias;
+                    IsKernelAlias = Kv.second.IsKernelAlias;
                     break;
                 }
             }
@@ -620,13 +622,15 @@ bool SectionHandleManager::UnmapSectionView(uint64_t BaseAddress, uint64_t Owner
             MatchBase = PageBase;
             MatchOwnerUc = It->second.OwnerProcUc;
             IsPhysAlias = It->second.IsPhysAlias;
+            IsKernelAlias = It->second.IsKernelAlias;
         }
         if (!MatchBase)
             return false;
         MappedSectionViews.erase(MatchBase);
     }
 
-    if (IsPhysAlias) {
+    if (IsPhysAlias || IsKernelAlias) {
+        if (IsKernelAlias) UnicornMem::Untrack(MatchBase);
         ProcessVmManager::UnmapAlias(MatchBase);
         return true;
     }

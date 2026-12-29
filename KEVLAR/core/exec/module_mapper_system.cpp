@@ -264,9 +264,9 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         *(uint32_t*)(Kusd + 0x26C) = OsVer.Major;
         *(uint32_t*)(Kusd + 0x270) = OsVer.Minor;
 
-        // Baseline x64 ProcessorFeatures matching KEVLAR's CPUID model
+        // Baseline x64 ProcessorFeatures matching KEVLAR's CPUID model (XCR0=0x3: no AVX/AVX2)
         static const uint8_t kBaselinePf[] = {
-            2, 3, 6, 8, 9, 10, 12, 13, 14, 17, 20, 22, 23, 28, 36, 37, 38, 39, 40
+            2, 3, 6, 8, 9, 10, 12, 13, 14, 17, 20, 22, 23, 28, 36, 37, 38
         };
         for (uint8_t PfIdx : kBaselinePf) {
             Kusd[0x274 + PfIdx] = 1u;

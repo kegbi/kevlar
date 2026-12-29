@@ -10,6 +10,7 @@ namespace VirtualFs {
 void Initialize(const std::string& ExeDir, const std::string& DriverName);
 
 std::wstring NtPathToLocalW(const wchar_t* NtPath, bool* OutRejected = nullptr);
+std::wstring NtPathToReadOnlyPathW(const wchar_t* NtPath);
 
 bool LocalExists(const std::wstring& LocalPath);
 

@@ -288,44 +288,137 @@ NTSTATUS h_MmCreateSection(
     ULONG AllocationAttributes,
     HANDLE FileHandle,
     PVOID FileObject) {
-    (void)DesiredAccess; (void)ObjectAttributes; (void)InputMaximumSize;
-    (void)SectionPageProtection; (void)AllocationAttributes; (void)FileHandle; (void)FileObject;
+    (void)DesiredAccess;
     if (!SectionObject) return STATUS_INVALID_PARAMETER;
     auto* HostOut = UcPtr(SectionObject);
     if (!HostOut) return STATUS_INVALID_PARAMETER;
     uc_engine* Uc = CurrentUc();
     if (!Uc) return (NTSTATUS)0xC0000001L;
-    uint64_t SecUc = UnicornMem::AllocatePoolWithTag(Uc, 0x80, 'ceSM');
-    if (!SecUc) return (NTSTATUS)0xC000009AL;
-    if (auto* SecHost = UnicornMem::UcToHost(SecUc))
-        memset(SecHost, 0, 0x80);
-    *HostOut = (PVOID)SecUc;
+
+    std::wstring SecName;
+    bool IsPermanent = false;
+    if (ObjectAttributes) {
+        if (auto* HostOa = UcPtr(ObjectAttributes)) {
+            IsPermanent = (HostOa->Attributes & 0x10u /*OBJ_PERMANENT*/) != 0;
+            if (HostOa->ObjectName) {
+                if (auto* HostUs = UcPtr(HostOa->ObjectName); HostUs && HostUs->Buffer && HostUs->Length > 0) {
+                    if (const auto* HostBuf = UcPtr(HostUs->Buffer)) {
+                        SecName.assign(HostBuf, HostUs->Length / sizeof(wchar_t));
+                    }
+                }
+            }
+        }
+    }
+
+    HANDLE BackingFile = nullptr;
+    bool CloseTempFile = false;
+    if (FileHandle && FileHandle != INVALID_HANDLE_VALUE) {
+        const uintptr_t Mapped = HandleManager::GetHandle((uintptr_t)FileHandle);
+        BackingFile = Mapped ? (HANDLE)Mapped : FileHandle;
+    } else if (FileObject) {
+        HANDLE FoundH = nullptr;
+        if (ObLookupHandleForGuestObject((uint64_t)FileObject, FoundH) &&
+            FoundH && FoundH != INVALID_HANDLE_VALUE && (uintptr_t)FoundH < 0x10000000ULL) {
+            BackingFile = FoundH;
+        } else {
+            _FILE_OBJECT Fo{};
+            if (UnicornMem::ReadGuestBytes(Uc, (uint64_t)FileObject, &Fo, sizeof(Fo)) &&
+                Fo.FileName.Length > 0 && Fo.FileName.Buffer && Fo.FileName.Length <= 4096u) {
+                std::wstring NtName(Fo.FileName.Length / sizeof(wchar_t), L'\0');
+                if (UnicornMem::ReadGuestBytes(Uc, (uint64_t)Fo.FileName.Buffer, NtName.data(), NtName.size() * sizeof(wchar_t))) {
+                    std::wstring LocalPath = VirtualFs::NtPathToReadOnlyPathW(NtName.c_str());
+                    if (!LocalPath.empty()) {
+                        HANDLE H = CreateFileW(
+                            LocalPath.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (H != INVALID_HANDLE_VALUE) {
+                            BackingFile = H;
+                            CloseTempFile = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint64_t MaxSz = 0;
+    if (InputMaximumSize) {
+        if (auto* HostMax = UcPtr(InputMaximumSize); HostMax && HostMax->QuadPart > 0) {
+            MaxSz = (uint64_t)HostMax->QuadPart;
+        }
+    }
+    if (MaxSz == 0 && BackingFile && BackingFile != INVALID_HANDLE_VALUE && (uintptr_t)BackingFile < 0x10000000ULL) {
+        LARGE_INTEGER FileSz{};
+        if (GetFileSizeEx(BackingFile, &FileSz) && FileSz.QuadPart > 0) {
+            MaxSz = (uint64_t)FileSz.QuadPart;
+        }
+    }
+    if (MaxSz == 0) MaxSz = 0x10000ULL;
+
+    bool SecReadOnly = false;
+    if (SectionPageProtection != 0) {
+        const ULONG BaseProt = SectionPageProtection & 0xFFu;
+        if (BaseProt == PAGE_READONLY || BaseProt == PAGE_EXECUTE || BaseProt == PAGE_EXECUTE_READ || BaseProt == PAGE_NOACCESS)
+            SecReadOnly = true;
+    }
+
+    HANDLE SecH = nullptr;
+    const NTSTATUS St = SectionHandleManager::CreateSection(
+        MaxSz, BackingFile, SecName.empty() ? nullptr : SecName.c_str(),
+        SecReadOnly, AllocationAttributes, nullptr, SecH, IsPermanent);
+    if (CloseTempFile && BackingFile) {
+        CloseHandle(BackingFile);
+    }
+    if (St < 0) {
+        Logger::Log("{YEL}\tMmCreateSection: maxSize=0x%llx attrs=0x%x file=%p obj=%p -> 0x%08x{RESET}\n",
+            (unsigned long long)MaxSz, AllocationAttributes, FileHandle, FileObject, (uint32_t)St);
+        return St;
+    }
+
+    const uint64_t AllocUc = UnicornMem::AllocatePoolWithTag(Uc, 0xB0, 'ceSM');
+    if (!AllocUc) {
+        SectionHandleManager::FreeHandle(SecH);
+        return (NTSTATUS)0xC000009AL;
+    }
+    const uint64_t SecObjUc = AllocUc + 0x30ULL;
+    if (auto* AllocHost = (uint8_t*)UnicornMem::UcToHost(AllocUc)) {
+        memset(AllocHost, 0, 0xB0);
+        const uint64_t PtrCount = 1ULL;
+        const uint64_t HandleCount = 0ULL;
+        memcpy(AllocHost + 0x00, &PtrCount, sizeof(PtrCount));
+        memcpy(AllocHost + 0x08, &HandleCount, sizeof(HandleCount));
+        AllocHost[0x1B] = IsPermanent ? 0x12u : 0x02u;
+    }
+    SectionHandleManager::RegisterSectionObject(SecObjUc, SecH);
+    *HostOut = (PVOID)SecObjUc;
+    Logger::Log("{BLU}\tMmCreateSection: name=%ls maxSize=0x%llx attrs=0x%x -> obj=0x%llx{RESET}\n",
+        SecName.empty() ? L"(anon)" : SecName.c_str(), (unsigned long long)MaxSz, AllocationAttributes, (unsigned long long)SecObjUc);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS h_MmMapViewInSessionSpace(PVOID Section, PVOID* MappedBase, PSIZE_T ViewSize) {
-    (void)Section;
-    if (!MappedBase || !ViewSize) return STATUS_INVALID_PARAMETER;
+    if (!Section || !MappedBase || !ViewSize) return STATUS_INVALID_PARAMETER;
     auto* HostMappedBase = UcPtr(MappedBase);
     auto* HostViewSize = UcPtr(ViewSize);
     if (!HostMappedBase || !HostViewSize) return STATUS_INVALID_PARAMETER;
-    uc_engine* Uc = CurrentUc();
-    if (!Uc) return (NTSTATUS)0xC0000001L;
-    constexpr SIZE_T kMaxView = 64u * 1024u * 1024u;
-    SIZE_T WantSize = (*HostViewSize != 0) ? *HostViewSize : 0x1000u;
-    if (WantSize > kMaxView) return (NTSTATUS)0xC0000018L; // STATUS_CONFLICTING_ADDRESSES
-    uint64_t ViewUc = UnicornMem::AllocatePoolWithTag(Uc, WantSize, 'wVmM');
-    if (!ViewUc) return (NTSTATUS)0xC000009AL;
-    if (auto* ViewHost = UnicornMem::UcToHost(ViewUc))
-        memset(ViewHost, 0, WantSize);
-    *HostMappedBase = (PVOID)ViewUc;
-    *HostViewSize = WantSize;
+    uint64_t MappedVa = 0;
+    uint64_t MappedSz = 0;
+    const NTSTATUS St = SectionHandleManager::MapSectionView(
+        (HANDLE)Section, 0, (uint64_t)*HostViewSize, 0,
+        /*AutoCreateForSyntheticObject=*/true, MappedVa, MappedSz, 0, /*KernelSpace=*/true);
+    if (St < 0) return St;
+    *HostMappedBase = (PVOID)MappedVa;
+    *HostViewSize = (SIZE_T)MappedSz;
+    Logger::Log("{BLU}\tMmMapViewInSessionSpace: section=%p -> va=0x%llx size=0x%llx{RESET}\n",
+        Section, (unsigned long long)MappedVa, (unsigned long long)MappedSz);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS h_MmUnmapViewInSessionSpace(PVOID MappedBase) {
     if (!MappedBase) return STATUS_SUCCESS;
     const uint64_t Addr = (uint64_t)(uintptr_t)MappedBase;
+    if (SectionHandleManager::UnmapSectionView(Addr)) return STATUS_SUCCESS;
     if (UnicornMem::IsTracked(Addr)) {
         UnicornMem::FreePool(CurrentUc(), Addr);
     }

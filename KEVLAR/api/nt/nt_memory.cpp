@@ -891,3 +891,44 @@ NTSTATUS h_ZwWriteVirtualMemory(
     }
     return (NTSTATUS)0x8000000D; // STATUS_PARTIAL_COPY (never overwrite host KEVLAR.exe memory)
 }
+
+uint64_t ReadBackingFileBytes(HANDLE BackingFile, void* Dst, uint64_t MaxBytes) {
+    if (!BackingFile || BackingFile == INVALID_HANDLE_VALUE || !Dst || MaxBytes == 0)
+        return 0;
+    if ((uint64_t)(uintptr_t)BackingFile >= 0xFFFF000000000000ULL)
+        return 0;
+
+    auto ReadSequential = [&](HANDLE H, bool UseOverlapped) -> uint64_t {
+        uint64_t Total = 0;
+        while (Total < MaxBytes) {
+            DWORD Chunk = (DWORD)((MaxBytes - Total > 0x4000000ULL) ? 0x4000000ULL : (MaxBytes - Total));
+            DWORD Got = 0;
+            OVERLAPPED Ov = {};
+            Ov.Offset = (DWORD)(Total & 0xFFFFFFFFULL);
+            Ov.OffsetHigh = (DWORD)(Total >> 32);
+            if (!ReadFile(H, (uint8_t*)Dst + Total, Chunk, &Got, UseOverlapped ? &Ov : nullptr) || Got == 0)
+                break;
+            Total += Got;
+            if (Got < Chunk)
+                break;
+        }
+        return Total;
+    };
+
+    uint64_t Total = ReadSequential(BackingFile, true);
+    if (Total > 0) return Total;
+
+    wchar_t PathBuf[1024] = {};
+    DWORD Len = GetFinalPathNameByHandleW(BackingFile, PathBuf, 1020, 0);
+    if (Len > 0 && Len < 1020) {
+        HANDLE TempH = CreateFileW(
+            PathBuf, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (TempH != INVALID_HANDLE_VALUE) {
+            Total = ReadSequential(TempH, false);
+            CloseHandle(TempH);
+        }
+    }
+    return Total;
+}

@@ -497,6 +497,16 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
         (IsSecHandle && SectionHandleManager::IsSectionPermanent(handle)) ||
         ObjectDirectoryManager::IsPermanentEvent((uint64_t)(uintptr_t)handle) ||
         ObjectDirectoryManager::IsPermanentDirectory(handle);
+    std::wstring FileNtPath;
+    if (!IsSecHandle && (uintptr_t)handle > 0 && (uintptr_t)handle < 0x10000000ULL && GetFileType(handle) == FILE_TYPE_DISK) {
+        wchar_t FinalBuf[520] = {};
+        DWORD Len = GetFinalPathNameByHandleW(handle, FinalBuf, 512, 0);
+        if (Len > 0 && Len < 512) {
+            std::wstring DosP(FinalBuf, Len);
+            if (DosP.rfind(L"\\\\?\\", 0) == 0) DosP = DosP.substr(4);
+            FileNtPath = (DosP.size() >= 2 && DosP[1] == L':') ? (L"\\Device\\HarddiskVolume3" + DosP.substr(2)) : DosP;
+        }
+    }
     {
         std::lock_guard<std::mutex> G(gHandleObjLock);
         auto It = gHandleToGuestObj.find((uintptr_t)handle);
@@ -529,12 +539,14 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
                 break;
             }
         }
-        uint64_t AllocBaseUc = UnicornMem::AllocateVariable(Uc, 0x200, "ReferencedHandleObj");
+        const size_t NameBytes = FileNtPath.empty() ? 0 : ((FileNtPath.size() + 1) * sizeof(wchar_t));
+        const size_t AllocSz = 0x200 + NameBytes;
+        uint64_t AllocBaseUc = UnicornMem::AllocateVariable(Uc, AllocSz, "ReferencedHandleObj");
         if (AllocBaseUc) {
             const uint64_t HeaderUc = AllocBaseUc + 0x50ULL;
             const uint64_t GuestObjUc = AllocBaseUc + 0x80ULL;
             if (auto* AllocHost = (uint8_t*)UnicornMem::UcToHost(AllocBaseUc)) {
-                memset(AllocHost, 0, 0x200);
+                memset(AllocHost, 0, AllocSz);
                 // Populate Win10/11 _OBJECT_HEADER immediately preceding the object body at GuestObjUc - 0x30.
                 uint8_t* ObjHdr = AllocHost + 0x50;
                 const uint64_t PtrCount = 2ULL;
@@ -545,12 +557,21 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
                 memcpy(ObjHdr + 0x08, &HandleCount, sizeof(HandleCount));
                 ObjHdr[0x18] = EncodedTypeIdx;
                 ObjHdr[0x1B] = IsPermanentObj ? 0x12u : 0x02u; // OB_FLAG_KERNEL_OBJECT | optional OB_FLAG_PERMANENT_OBJECT
-
-                auto* Hdr = (_DISPATCHER_HEADER*)(AllocHost + 0x80);
-                Hdr->Type = 0;
-                uint64_t Wlh = GuestObjUc + offsetof(_DISPATCHER_HEADER, WaitListHead);
-                Hdr->WaitListHead.Flink = (PLIST_ENTRY)Wlh;
-                Hdr->WaitListHead.Blink = (PLIST_ENTRY)Wlh;
+                if (!FileNtPath.empty()) {
+                    auto* Fo = (_FILE_OBJECT*)(AllocHost + 0x80);
+                    Fo->Type = 5;
+                    Fo->Size = (SHORT)sizeof(_FILE_OBJECT);
+                    memcpy(AllocHost + 0x200, FileNtPath.c_str(), NameBytes);
+                    Fo->FileName.Buffer = (PWSTR)(AllocBaseUc + 0x200ULL);
+                    Fo->FileName.Length = (USHORT)(FileNtPath.size() * sizeof(wchar_t));
+                    Fo->FileName.MaximumLength = (USHORT)NameBytes;
+                } else {
+                    auto* Hdr = (_DISPATCHER_HEADER*)(AllocHost + 0x80);
+                    Hdr->Type = 0;
+                    uint64_t Wlh = GuestObjUc + offsetof(_DISPATCHER_HEADER, WaitListHead);
+                    Hdr->WaitListHead.Flink = (PLIST_ENTRY)Wlh;
+                    Hdr->WaitListHead.Blink = (PLIST_ENTRY)Wlh;
+                }
             }
             HandleManager::SetMap((uintptr_t)GuestObjUc, (uintptr_t)handle);
             if (SectionHandleManager::IsSectionHandle(handle)) {

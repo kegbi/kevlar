@@ -28,7 +28,8 @@ namespace SectionHandleManager {
         bool AutoCreateForSyntheticObject,
         uint64_t& OutViewVa,
         uint64_t& OutViewSize,
-        uint64_t OwnerProcUc = 0);
+        uint64_t OwnerProcUc = 0,
+        bool KernelSpace = false);
     bool UnmapSectionView(uint64_t BaseAddress, uint64_t OwnerProcUc = 0);
     bool LookupMappedViewImagePath(uint64_t BaseAddress, std::wstring& OutPath, uint64_t* OutViewBase = nullptr, uint64_t* OutViewSize = nullptr);
     void FreeHandle(HANDLE Handle);
@@ -38,6 +39,7 @@ namespace SectionHandleManager {
 
 uint32_t NtProtectToUcPerms(ULONG Protect);
 ULONG UcPermsToNtProtect(uint32_t Perms);
+uint64_t ReadBackingFileBytes(HANDLE BackingFile, void* Dst, uint64_t MaxBytes);
 
 namespace ProcessVmManager {
     struct GuestUserMappingSpan {

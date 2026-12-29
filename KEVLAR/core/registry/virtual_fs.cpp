@@ -248,6 +248,53 @@ bool VirtualFs::LocalExists(const std::wstring& LocalPath) {
     return Attrs != INVALID_FILE_ATTRIBUTES;
 }
 
+std::wstring VirtualFs::NtPathToReadOnlyPathW(const wchar_t* NtPath) {
+    if (!NtPath || !NtPath[0]) return L"";
+    std::wstring Local = NtPathToLocalW(NtPath, nullptr);
+    if (!Local.empty() && LocalExists(Local))
+        return Local;
+
+    std::wstring Path(NtPath);
+    if (Path.substr(0, 4) == L"\\??\\" || Path.substr(0, 4) == L"\\\\?\\")
+        Path = Path.substr(4);
+    else if (_wcsnicmp(Path.c_str(), L"\\DosDevices\\", 12) == 0)
+        Path = Path.substr(12);
+    else if (_wcsnicmp(Path.c_str(), L"\\Device\\HarddiskVolume", 22) == 0) {
+        size_t Pos = 22;
+        while (Pos < Path.size() && iswdigit(Path[Pos])) Pos++;
+        if (Pos > 22 && (Pos == Path.size() || Path[Pos] == L'\\' || Path[Pos] == L'/')) {
+            std::string WinDir = GetHostWindowsDir();
+            wchar_t SysDrive = (!WinDir.empty() && isalpha((unsigned char)WinDir[0]))
+                ? (wchar_t)toupper((unsigned char)WinDir[0]) : L'C';
+            std::wstring Rest = (Pos < Path.size()) ? Path.substr(Pos) : L"\\";
+            Path = std::wstring(1, SysDrive) + L":" + Rest;
+        } else {
+            return L"";
+        }
+    } else if (_wcsnicmp(Path.c_str(), L"\\Device\\", 8) == 0) {
+        return L"";
+    }
+
+    if (_wcsnicmp(Path.c_str(), L"SystemRoot\\", 11) == 0 || _wcsnicmp(Path.c_str(), L"SystemRoot/", 11) == 0) {
+        std::string WinDir = GetHostWindowsDir();
+        Path = std::wstring(WinDir.begin(), WinDir.end()) + Path.substr(11);
+    } else if (_wcsnicmp(Path.c_str(), L"\\SystemRoot\\", 12) == 0 || _wcsnicmp(Path.c_str(), L"\\SystemRoot/", 12) == 0) {
+        std::string WinDir = GetHostWindowsDir();
+        Path = std::wstring(WinDir.begin(), WinDir.end()) + Path.substr(12);
+    }
+
+    if (Path.size() >= 2 && iswalpha(Path[0]) && Path[1] == L':') {
+        wchar_t Drive = towupper(Path[0]);
+        std::wstring SafeRel;
+        if (!NormalizeSafeRelativeSubPath(Path.substr(2), SafeRel))
+            return L"";
+        std::wstring HostPath = std::wstring(1, Drive) + L":" + (SafeRel.empty() ? L"\\" : (L"\\" + SafeRel));
+        if (GetFileAttributesW(HostPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return HostPath;
+    }
+    return L"";
+}
+
 HANDLE VirtualFs::CreateLocalFile(const std::wstring& LocalPath, ACCESS_MASK DesiredAccess,
     ULONG FileAttributes, ULONG ShareAccess, ULONG CreateDisposition, ULONG CreateOptions) {
     if (LocalPath.empty()) return INVALID_HANDLE_VALUE;
