@@ -13,8 +13,23 @@ struct EmulationLoopResult {
     bool Ok;
     bool HostCrash;
     DWORD ExceptionCode;
+    uint64_t HostExceptionAddr;
+    uint64_t HostExceptionInfo0;
+    uint64_t HostExceptionInfo1;
     uint64_t CrashRip, CrashRsp, CrashRax, CrashRcx, CrashRdx, CrashR8, CrashR9, CrashRbx;
 };
+
+static DWORD CaptureHostExceptionFilter(EXCEPTION_POINTERS* Ep, EmulationLoopResult* R) {
+    if (Ep && Ep->ExceptionRecord && R) {
+        R->ExceptionCode = Ep->ExceptionRecord->ExceptionCode;
+        R->HostExceptionAddr = (uint64_t)(uintptr_t)Ep->ExceptionRecord->ExceptionAddress;
+        if (Ep->ExceptionRecord->NumberParameters >= 1)
+            R->HostExceptionInfo0 = (uint64_t)Ep->ExceptionRecord->ExceptionInformation[0];
+        if (Ep->ExceptionRecord->NumberParameters >= 2)
+            R->HostExceptionInfo1 = (uint64_t)Ep->ExceptionRecord->ExceptionInformation[1];
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 static void ResetEngineOldExceptionViaIret(uc_engine* Uc, uint64_t TargetRip) {
     static std::mutex sIretResetMu;
@@ -46,8 +61,13 @@ bool UnicornEmu::ConsumePendingSehResume(uc_engine* Uc, uint64_t& OutTargetRip) 
         return false;
     OutTargetRip = Resume.TargetRip;
     const bool DoResetOldExcp = Resume.ResetCpuOldException;
+    const bool DoFlushTb = Resume.FlushTbBeforeResume;
     Resume.Active = false;
     Resume.ResetCpuOldException = false;
+    Resume.FlushTbBeforeResume = false;
+    if (DoFlushTb && Uc) {
+        uc_ctl_flush_tb(Uc);
+    }
     if (DoResetOldExcp && Uc) {
         ResetEngineOldExceptionViaIret(Uc, OutTargetRip);
     }
@@ -169,10 +189,10 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
 
         break;
     }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (CaptureHostExceptionFilter(GetExceptionInformation(), &R)) {
         GdbStub::ExitGuestExec(Uc);
         R.HostCrash = true;
-        R.ExceptionCode = GetExceptionCode();
+        if (!R.ExceptionCode) R.ExceptionCode = GetExceptionCode();
         uc_reg_read(Uc, UC_X86_REG_RIP, &R.CrashRip);
         uc_reg_read(Uc, UC_X86_REG_RSP, &R.CrashRsp);
         uc_reg_read(Uc, UC_X86_REG_RAX, &R.CrashRax);
@@ -288,6 +308,8 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
 
     if (LoopResult.HostCrash) {
         Logger::Log("{RED}HOST CRASH in primary emulation thread! Exception code: 0x%08x{RESET}\n", LoopResult.ExceptionCode);
+        Logger::Log("{RED}  HostExcAddr=0x%llx Info[0]=0x%llx Info[1]=0x%llx{RESET}\n",
+            LoopResult.HostExceptionAddr, LoopResult.HostExceptionInfo0, LoopResult.HostExceptionInfo1);
         Logger::Log("{RED}  UC RIP=0x%llx (drv+0x%llx) RSP=0x%llx{RESET}\n", LoopResult.CrashRip,
             LoopResult.CrashRip >= DRIVER_BASE_UC ? LoopResult.CrashRip - DRIVER_BASE_UC : 0, LoopResult.CrashRsp);
         Logger::Log("{RED}  RAX=0x%llx RCX=0x%llx RDX=0x%llx RBX=0x%llx{RESET}\n",

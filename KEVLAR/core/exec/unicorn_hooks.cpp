@@ -10,6 +10,7 @@
 #include "core/exception/seh_dispatch.h"
 #include "core/debug/gdb_stub.h"
 #include "api/nt/nt_memory.h"
+#include "api/ke/ke_misc.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include <SymParser/symparser.hpp>
@@ -588,6 +589,38 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
                                 ExportName = "MmSetPageProtection";
                                 Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx){RESET}\n",
                                     ExportName, Rva);
+                            }
+                        }
+                        if (!ExportName && Rva + 0x20 <= Mod.Size) {
+                            // ntoskrnl!KdCopyDataBlock:
+                            //   cmp byte ptr [rip+KdpDataBlockEncoded], 0
+                            //   lea rdx, [rip+KdDebuggerDataBlock]
+                            //   mov r8, rcx
+                            //   je +disp8
+                            //   mov r9d, qwordCount
+                            if (Fn[0] == 0x80 && Fn[1] == 0x3D && Fn[6] == 0x00 &&
+                                Fn[7] == 0x48 && Fn[8] == 0x8D && Fn[9] == 0x15 &&
+                                Fn[14] == 0x4C && Fn[15] == 0x8B && Fn[16] == 0xC1 &&
+                                Fn[17] == 0x74 && Fn[19] == 0x41 && Fn[20] == 0xB9) {
+                                int32_t Disp = 0;
+                                uint32_t Qwords = 0;
+                                memcpy(&Disp, Fn + 10, sizeof(Disp));
+                                memcpy(&Qwords, Fn + 21, sizeof(Qwords));
+                                const int64_t KdbgRvaSigned = (int64_t)Rva + 14 + Disp;
+                                const uint32_t KdbgSize = Qwords * 8u;
+                                if (KdbgRvaSigned >= 0 && KdbgSize >= 0x300u && KdbgSize <= 0x1000u &&
+                                    (uint64_t)KdbgRvaSigned + KdbgSize <= Mod.Size) {
+                                    uint8_t* KdbgHost = (uint8_t*)UnicornMem::UcToHost(Mod.UcBase + (uint64_t)KdbgRvaSigned);
+                                    if (KdbgHost && *(uint32_t*)(KdbgHost + 0x10) == 0u) {
+                                        *(uint32_t*)(KdbgHost + 0x10) = 0x4742444Bu; // 'KDBG'
+                                        *(uint32_t*)(KdbgHost + 0x14) = KdbgSize;
+                                        *(uint64_t*)(KdbgHost + 0x18) = Mod.UcBase;
+                                    }
+                                    KeSetNtoskrnlKdbgBlock(Mod.UcBase + (uint64_t)KdbgRvaSigned, KdbgSize);
+                                    ExportName = "KdCopyDataBlock";
+                                    Logger::Log("{CYN}SysMod sig-match: {WHT}ntoskrnl.exe!%s {GRY}(RVA=0x%llx kdbg=0x%llx size=0x%x){RESET}\n",
+                                        ExportName, Rva, (uint64_t)KdbgRvaSigned, KdbgSize);
+                                }
                             }
                         }
                         if (!ExportName) {

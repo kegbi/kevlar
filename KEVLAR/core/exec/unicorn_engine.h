@@ -209,6 +209,7 @@ struct PendingSehResume {
     bool Active;
     uint64_t TargetRip;
     bool ResetCpuOldException;
+    bool FlushTbBeforeResume = false;
 };
 
 PendingSseFault& GetPendingSseFault();

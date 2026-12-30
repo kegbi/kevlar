@@ -121,12 +121,17 @@ bool UnicornEmu::Initialize() {
 
     uint32_t OldTcgBufSize = 0;
     uc_ctl_get_tcg_buffer_size(PrimaryEngine, &OldTcgBufSize);
-    uint32_t NewTcgBufSize = 128 * 1024 * 1024;
-    Err = (uc_err)uc_ctl_set_tcg_buffer_size(PrimaryEngine, NewTcgBufSize);
-    if (Err == UC_ERR_OK) {
-        Logger::Log("{GRN}TCG buffer size: %u -> %u MB{RESET}\n", OldTcgBufSize / (1024*1024), NewTcgBufSize / (1024*1024));
+    const uint32_t MinTcgBufSize = 1024u * 1024u * 1024u;
+    uint32_t NewTcgBufSize = (OldTcgBufSize >= MinTcgBufSize) ? OldTcgBufSize : MinTcgBufSize;
+    if (NewTcgBufSize != OldTcgBufSize) {
+        Err = (uc_err)uc_ctl_set_tcg_buffer_size(PrimaryEngine, NewTcgBufSize);
+        if (Err == UC_ERR_OK) {
+            Logger::Log("{GRN}TCG buffer size: %u -> %u MB{RESET}\n", OldTcgBufSize / (1024*1024), NewTcgBufSize / (1024*1024));
+        } else {
+            Logger::Log("{YEL}TCG buffer size set failed: %s (using default %u){RESET}\n", uc_strerror(Err), OldTcgBufSize);
+        }
     } else {
-        Logger::Log("{YEL}TCG buffer size set failed: %s (using default %u){RESET}\n", uc_strerror(Err), OldTcgBufSize);
+        Logger::Log("{GRN}TCG buffer size: keeping %u MB{RESET}\n", OldTcgBufSize / (1024*1024));
     }
 
     ZydisDecoderInit(&Decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);

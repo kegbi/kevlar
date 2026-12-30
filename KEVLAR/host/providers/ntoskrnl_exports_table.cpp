@@ -865,4 +865,6 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("KeSignalCallDpcSynchronize", h_KeSignalCallDpcSynchronize);
     Provider::AddFuncImpl("FirstEntrySList", h_FirstEntrySList);
     Provider::AddFuncImpl("ExCleanupRundownProtectionCacheAware", h_ExCleanupRundownProtectionCacheAware);
+    Provider::AddFuncImpl("KdCopyDataBlock", h_KdCopyDataBlock);
+    Provider::AddFuncImpl("KeInitializeCrashDumpHeader", h_KeInitializeCrashDumpHeader);
 }

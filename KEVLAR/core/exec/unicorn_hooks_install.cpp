@@ -15,6 +15,7 @@
 #include "host/providers/provider.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exec/insn_emulator_internal.h"
+#include "core/exec/sse2_fastpath.h"
 #include "core/exception/seh_dispatch.h"
 #include <PEMapper/pefile.h>
 #include <unordered_set>
@@ -749,6 +750,22 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
             KevlarTelemetry::Get().TotalBlocks.fetch_add(1, std::memory_order_relaxed);
             const bool InDriverRange = (Addr >= DRIVER_BASE_UC && Addr < DRIVER_BASE_UC + 0x10000000ULL);
+            if (InDriverRange && !UnicornEmu::GetPendingSehResume().Active) {
+                uint64_t FastNextRip = 0;
+                uint32_t FastInsns = 0;
+                if (Sse2Fastpath::TryExecPureSse2Run(Uc, Addr, FastNextRip, FastInsns)) {
+                    if (KevlarGlobal::MaxInsns == 0) {
+                        KevlarTelemetry::Get().TotalInsns.fetch_add(FastInsns, std::memory_order_relaxed);
+                    }
+                    auto& Resume = UnicornEmu::GetPendingSehResume();
+                    Resume.Active = true;
+                    Resume.TargetRip = FastNextRip;
+                    Resume.ResetCpuOldException = false;
+                    Resume.FlushTbBeforeResume = false;
+                    uc_emu_stop(Uc);
+                    return;
+                }
+            }
             if (UnicornEmu::DiagnosticHooksEnabled && InDriverRange) {
                 int CurRingIdx = RipRingIdx.fetch_add(1, std::memory_order_relaxed);
                 auto& RingEnt = RipRingBuf[CurRingIdx % RIP_RING_SIZE];
@@ -770,11 +787,15 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             static thread_local uc_engine* sLastScanUc = nullptr;
             static thread_local uint64_t sLastResetEpoch = 0;
             static thread_local std::unordered_map<uint64_t, uint32_t> sBbCache;
+            static thread_local uint32_t sNewTbsSinceFlush = 0;
+            static thread_local uint64_t sNewTbBytesSinceFlush = 0;
             const uint64_t CurResetEpoch = gCr8ResetEpoch.load(std::memory_order_acquire);
             if (sLastScanUc != Uc || sLastResetEpoch != CurResetEpoch) {
                 sLastScanUc = Uc;
                 sLastResetEpoch = CurResetEpoch;
                 sBbCache.clear();
+                sNewTbsSinceFlush = 0;
+                sNewTbBytesSinceFlush = 0;
             }
             const uint64_t ScanKey = Addr ^ ((uint64_t)ClampedSize << 48);
             auto CacheIt = sBbCache.find(ScanKey);
@@ -890,7 +911,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                         Off += Instr.length;
                     }
                     if (AddedNewCr8Hook) {
-                        if (sBbCache.size() > 65536) sBbCache.clear();
+                        if (sBbCache.size() > 524288) sBbCache.clear();
                         sBbCache[ScanKey] = BlockInsns;
                         uc_ctl_remove_cache(Uc, Addr, Addr + ResolvedLen);
                         UnicornEmu::GetPendingSehResume().Active = true;
@@ -906,9 +927,8 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                     uint32_t Decoded = 0;
                     uint32_t Off = 0;
                     ZydisDecodedInstruction Instr;
-                    ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
                     while (Off < ResolvedLen) {
-                        if (ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, HostCode + Off, ResolvedLen - Off, &Instr, Ops)) && Instr.length > 0) {
+                        if (ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&UnicornEmu::Decoder, (ZydisDecoderContext*)nullptr, HostCode + Off, ResolvedLen - Off, &Instr)) && Instr.length > 0) {
                             Decoded++;
                             Off += Instr.length;
                         } else {
@@ -918,8 +938,25 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                     }
                     if (Decoded > 0) BlockInsns = Decoded;
                 }
-                if (sBbCache.size() > 65536) sBbCache.clear();
+                if (sBbCache.size() > 524288) sBbCache.clear();
                 sBbCache[ScanKey] = BlockInsns;
+                sNewTbsSinceFlush++;
+                sNewTbBytesSinceFlush += ClampedSize;
+                // Periodically flush Unicorn's TCG code_gen_buffer outside active JIT frames
+                // so giant branchless SIMD regions cannot hit the guard-page write AV,
+                // clearing sBbCache so re-translated blocks are accurately recounted.
+                if (sNewTbsSinceFlush >= 15000u || sNewTbBytesSinceFlush >= (12u * 1024u * 1024u)) {
+                    sNewTbsSinceFlush = 0;
+                    sNewTbBytesSinceFlush = 0;
+                    sBbCache.clear();
+                    auto& Resume = UnicornEmu::GetPendingSehResume();
+                    Resume.Active = true;
+                    Resume.TargetRip = Addr;
+                    Resume.ResetCpuOldException = false;
+                    Resume.FlushTbBeforeResume = true;
+                    uc_emu_stop(Uc);
+                    return;
+                }
             }
             if (KevlarGlobal::MaxInsns == 0) {
                 KevlarTelemetry::Get().TotalInsns.fetch_add(BlockInsns, std::memory_order_relaxed);

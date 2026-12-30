@@ -916,3 +916,117 @@ ULONG h_KeGetProcessorIndexFromNumber(PPROCESSOR_NUMBER ProcNumber) {
         return 0xFFFFFFFFu;
     return Idx;
 }
+
+namespace {
+std::atomic<uint64_t> gNtoskrnlKdbgUc{ 0 };
+std::atomic<uint32_t> gNtoskrnlKdbgSize{ 0 };
+std::mutex gKdbgSynthLock;
+
+uint64_t EnsureKdbgBlockVa(uint32_t& OutSize) {
+    uint64_t Existing = gNtoskrnlKdbgUc.load(std::memory_order_acquire);
+    uint32_t ExistingSz = gNtoskrnlKdbgSize.load(std::memory_order_acquire);
+    if (Existing && ExistingSz >= 0x300u) {
+        OutSize = ExistingSz;
+        return Existing;
+    }
+    std::lock_guard<std::mutex> G(gKdbgSynthLock);
+    Existing = gNtoskrnlKdbgUc.load(std::memory_order_relaxed);
+    ExistingSz = gNtoskrnlKdbgSize.load(std::memory_order_relaxed);
+    if (Existing && ExistingSz >= 0x300u) {
+        OutSize = ExistingSz;
+        return Existing;
+    }
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    const uint32_t KdbgSz = 0x3A0u;
+    uint64_t KdbgUc = UnicornMem::AllocatePool(Uc, KdbgSz);
+    uint64_t UnloadedUc = UnicornMem::AllocatePool(Uc, 0x100u);
+    if (KdbgUc) {
+        if (auto* Host = static_cast<uint8_t*>(UnicornMem::UcToHost(KdbgUc))) {
+            memset(Host, 0, KdbgSz);
+            *(uint32_t*)(Host + 0x10) = 0x4742444Bu; // 'KDBG'
+            *(uint32_t*)(Host + 0x14) = KdbgSz;
+            for (const auto& Mod : UnicornEmu::MappedSysMods) {
+                if (_stricmp(Mod.Name.c_str(), "ntoskrnl.exe") == 0) {
+                    *(uint64_t*)(Host + 0x18) = Mod.UcBase;
+                    break;
+                }
+            }
+            *(uint64_t*)(Host + 0x48) = (uint64_t)Environment::PsLoadedModuleList;
+            *(uint64_t*)(Host + 0x220) = UnloadedUc; // MmUnloadedDrivers
+        }
+        gNtoskrnlKdbgSize.store(KdbgSz, std::memory_order_release);
+        gNtoskrnlKdbgUc.store(KdbgUc, std::memory_order_release);
+    }
+    OutSize = KdbgSz;
+    return KdbgUc;
+}
+} // namespace
+
+void KeSetNtoskrnlKdbgBlock(uint64_t UcAddr, uint32_t Size) {
+    if (UcAddr && Size >= 0x300u && Size <= 0x1000u) {
+        gNtoskrnlKdbgSize.store(Size, std::memory_order_release);
+        gNtoskrnlKdbgUc.store(UcAddr, std::memory_order_release);
+    }
+}
+
+NTSTATUS h_KdCopyDataBlock(PVOID OutBuffer) {
+    if (!OutBuffer) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    uint32_t KdbgSz = 0;
+    uint64_t KdbgUc = EnsureKdbgBlockVa(KdbgSz);
+    if (!KdbgUc || KdbgSz == 0) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    auto* SrcHost = static_cast<const uint8_t*>(UnicornMem::UcToHost(KdbgUc));
+    if (!SrcHost) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (!UnicornMem::WriteGuestBytes(Uc, (uint64_t)OutBuffer, SrcHost, KdbgSz)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Logger::Log("{CYN}\tKdCopyDataBlock: dst=0x%llx src=0x%llx size=0x%x -> 0{RESET}\n",
+        (uint64_t)OutBuffer, KdbgUc, KdbgSz);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS h_KeInitializeCrashDumpHeader(
+    ULONG DumpType, ULONG Flags, PVOID Buffer, ULONG BufferSize, PULONG BufferNeeded)
+{
+    (void)DumpType;
+    (void)Flags;
+    constexpr ULONG kHeaderSize = 0x2000u;
+    if (BufferNeeded) {
+        if (auto* HostNeed = UcPtr(BufferNeeded)) {
+            *HostNeed = kHeaderSize;
+        }
+    }
+    if (!Buffer || BufferSize < 0x1000u) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    uint32_t KdbgSz = 0;
+    uint64_t KdbgUc = EnsureKdbgBlockVa(KdbgSz);
+    const ULONG ZeroLen = (BufferSize < kHeaderSize) ? BufferSize : kHeaderSize;
+    std::vector<uint8_t> Hdr(ZeroLen, 0);
+    if (Hdr.size() >= 0x88u) {
+        *(uint32_t*)(Hdr.data() + 0x00) = 0x45474150u; // 'PAGE'
+        *(uint32_t*)(Hdr.data() + 0x04) = 0x34365544u; // 'DU64'
+        *(uint32_t*)(Hdr.data() + 0x08) = 15u;         // MajorVersion
+        *(uint32_t*)(Hdr.data() + 0x0C) = 26100u;
+        *(uint64_t*)(Hdr.data() + 0x20) = (uint64_t)Environment::PsLoadedModuleList;
+        *(uint32_t*)(Hdr.data() + 0x30) = 0x8664u;     // MachineImageType
+        *(uint32_t*)(Hdr.data() + 0x34) = (uint32_t)h_KeQueryActiveProcessorCountEx(0xFFFF);
+        *(uint64_t*)(Hdr.data() + 0x80) = KdbgUc;      // KdDebuggerDataBlock
+    }
+    uc_engine* Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (!UnicornMem::WriteGuestBytes(Uc, (uint64_t)Buffer, Hdr.data(), Hdr.size())) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Logger::Log("{CYN}\tKeInitializeCrashDumpHeader: buf=0x%llx size=0x%x kdbg=0x%llx (0x%x) -> 0{RESET}\n",
+        (uint64_t)Buffer, BufferSize, KdbgUc, KdbgSz);
+    return STATUS_SUCCESS;
+}

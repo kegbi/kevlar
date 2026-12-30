@@ -42,6 +42,10 @@ ULONG h_KeGetCurrentProcessorNumber();
 ULONG h_KeGetCurrentProcessorIndex();
 NTSTATUS h_KeGetProcessorNumberFromIndex(ULONG ProcIndex, PPROCESSOR_NUMBER ProcNumber);
 ULONG h_KeGetProcessorIndexFromNumber(PPROCESSOR_NUMBER ProcNumber);
+void KeSetNtoskrnlKdbgBlock(uint64_t UcAddr, uint32_t Size);
+NTSTATUS h_KdCopyDataBlock(PVOID OutBuffer);
+NTSTATUS h_KeInitializeCrashDumpHeader(
+    ULONG DumpType, ULONG Flags, PVOID Buffer, ULONG BufferSize, PULONG BufferNeeded);
 
 void h_KeSetSystemAffinityThread(KAFFINITY Affinity);
 KAFFINITY h_KeSetSystemAffinityThreadEx(KAFFINITY Affinity);
