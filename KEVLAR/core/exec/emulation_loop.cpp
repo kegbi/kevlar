@@ -4,6 +4,8 @@
 #include <Logger/Logger.h>
 #include "core/exec/instruction_emulator.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/memory/guest_page_tables.h"
+#include "api/ke/ke_apc.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/debug/gdb_stub.h"
 #include "host/config/config.h"
@@ -77,6 +79,25 @@ bool UnicornEmu::ConsumePendingSehResume(uc_engine* Uc, uint64_t& OutTargetRip) 
     return true;
 }
 
+static void RunFastTcgSliceMaintenance(
+    uc_engine* Uc,
+    uint64_t SliceRip,
+    uint64_t& FastProtEpoch,
+    uint64_t& FastCr3OvEpoch)
+{
+    GuestPageTables::FlushPendingWriteThrough(Uc);
+    if (FastProtEpoch != UnicornMem::GetProtectionEpoch()) {
+        UnicornMem::SyncEngineProtections(Uc, FastProtEpoch, SliceRip);
+    }
+    if (FastCr3OvEpoch != GuestPageTables::GetCr3OverrideEpoch()) {
+        GuestPageTables::SyncEngineCr3Overrides(Uc, FastCr3OvEpoch);
+    }
+    if (KeHasPendingKernelApcsFast()) {
+        GdbStub::ScopedHostCallback HostCb(Uc);
+        KeDeliverPendingApcsForCurrentThread();
+    }
+}
+
 static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) {
     EmulationLoopResult R = {};
     R.Ok = true;
@@ -86,11 +107,20 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
     UnicornEmu::GetPendingSehResume().Active = false;
     UnicornEmu::GetPendingSehResume().ResetCpuOldException = false;
 
+    static thread_local uc_engine* sLastFastUc = nullptr;
+    static thread_local uint64_t sFastProtEpoch = 0;
+    static thread_local uint64_t sFastCr3OvEpoch = 0;
+    if (sLastFastUc != Uc) {
+        sLastFastUc = Uc;
+        sFastProtEpoch = 0;
+        sFastCr3OvEpoch = 0;
+    }
+
     __try {
     for (;;) {
         if (GdbStub::IsActive()) GdbStub::EnterGuestExec(Uc);
         uc_err Err = uc_emu_start(Uc, CurrentEmuRip, SENTINEL_RET_ADDR, 0, 0);
-        GdbStub::ExitGuestExec(Uc);
+        if (GdbStub::IsActive()) GdbStub::ExitGuestExec(Uc);
 
         if (KevlarGlobal::StopRequested) {
             R.Ok = false;
@@ -185,6 +215,17 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
             Logger::Log("{RED}Emulation error at RIP={WHT}0x%llx{RED}: %s{RESET}\n", CurrentRip, uc_strerror(Err));
             R.Ok = false;
             return R;
+        }
+
+        if (KevlarGlobal::FastTcgMode) {
+            uint64_t SliceRip = 0;
+            uc_reg_read(Uc, UC_X86_REG_RIP, &SliceRip);
+            UnicornEmu::LastObservedRip.store(SliceRip, std::memory_order_relaxed);
+            if (SliceRip != SENTINEL_RET_ADDR) {
+                RunFastTcgSliceMaintenance(Uc, SliceRip, sFastProtEpoch, sFastCr3OvEpoch);
+                CurrentEmuRip = SliceRip;
+                continue;
+            }
         }
 
         break;

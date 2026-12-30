@@ -63,6 +63,7 @@ namespace KevlarGlobal {
     inline uint64_t SyntheticDebugPort = 0;
     inline uint16_t GdbPort = 0;
     inline bool TestDriverUnload = false;
+    inline bool FastTcgMode = false;
     inline uint32_t OverrideCpuCount = 0;
 
     struct PokeSpec {
@@ -77,6 +78,8 @@ namespace KevlarGlobal {
     inline std::string CheckTracePath;
     inline std::vector<PokeSpec> PokeList;
     inline std::vector<uint64_t> WatchRvas;
+    inline bool HasStopRva = false;
+    inline uint64_t StopRva = 0;
     inline std::vector<std::wstring> PrecreateEvents;
     struct PrecreateSectionSpec {
         std::wstring NtPath;

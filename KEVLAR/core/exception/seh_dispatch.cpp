@@ -407,6 +407,9 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
         UNWIND_INFO_HEADER* UnwindInfo = nullptr;
         uint8_t Flags = 0;
         uint32_t ControlPcRva = (Depth == 0 && !PoppedUnmappedCallTarget) ? FrameRva : (FrameRva - 1);
+        const uint64_t PreChainRsp = WalkRsp;
+        uint64_t PreChainGprs[16];
+        memcpy(PreChainGprs, UnwoundGprs, sizeof(PreChainGprs));
         bool MachTerminated = false;
         uint64_t MachRip = 0, MachRsp = 0;
         RtFunc = SehDetail::UnwindChainedPrefix(Uc, HostBase, ModSize, RtFunc, ControlPcRva, WalkRsp, UnwoundGprs,
@@ -465,6 +468,23 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
                     uint32_t FilterRva = 0;
                     uint32_t MatchedScopeIndex = 0;
                     if (SehDetail::FindScopeWithFilter(HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, 0, JumpTarget, FilterRva, MatchedScopeIndex)) {
+                        const uint32_t JumpRva = (uint32_t)(JumpTarget - UcBase);
+                        const bool TargetInRawChunk = (RawRtFunc != RtFunc &&
+                            JumpRva >= RawRtFunc->BeginAddress && JumpRva < RawRtFunc->EndAddress);
+                        const uint64_t DispatchRsp = TargetInRawChunk ? PreChainRsp : WalkRsp;
+                        const uint64_t* DispatchGprs = TargetInRawChunk ? PreChainGprs : UnwoundGprs;
+                        const uint64_t DispatchFrame = (TargetInRawChunk && EFrameReg == 0 && UnwindInfo->CountOfCodes == 0)
+                            ? PreChainRsp
+                            : EstablishedFrame;
+                        if (TargetInRawChunk) {
+                            WalkedScopes.push_back({ HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, DispatchFrame, Depth });
+                            Logger::Log("{GRN}  SEH walk[%d]: found chained chunk handler! scope[%u] jump=0x%llx filter=0x%x rsp=0x%llx{RESET}\n",
+                                Depth, MatchedScopeIndex, JumpTarget, FilterRva, DispatchRsp);
+                            return DispatchToHandler(Uc, ExceptionCode, FaultAddress, AccessType,
+                                OriginalRip, OriginalRsp, DispatchRsp, UcBase, HostBase, ModSize,
+                                ScopeTableRva, ScopeCheckRva, MatchedScopeIndex,
+                                UcBase + RtFunc->BeginAddress, Depth, DispatchFrame, JumpTarget, FilterRva, DispatchGprs, WalkedScopes);
+                        }
                         Logger::Log("{GRN}  SEH walk[%d]: found handler! scope[%u] jump=0x%llx filter=0x%x{RESET}\n",
                             Depth, MatchedScopeIndex, JumpTarget, FilterRva);
                         WalkedScopes.push_back({ HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, EstablishedFrame, Depth });
@@ -707,6 +727,9 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                     UNWIND_INFO_HEADER* UnwindInfo = nullptr;
                     uint8_t Flags = 0;
                     uint32_t ScopeCheckRva = (CurRva > 0) ? (CurRva - 1) : 0;
+                    const uint64_t PreChainRsp = WalkRsp;
+                    uint64_t PreChainGprs[16];
+                    memcpy(PreChainGprs, Flt.UnwoundGprs, sizeof(PreChainGprs));
                     bool MachDone = false;
                     uint64_t MachRip = 0, MachRsp = 0;
                     RtFunc = SehDetail::UnwindChainedPrefix(Uc, HostBase, ModSize, RtFunc, ScopeCheckRva, WalkRsp, Flt.UnwoundGprs,
@@ -746,27 +769,36 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                                 uint32_t OuterMatched = 0;
                                 if (SehDetail::FindScopeWithFilter(HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, 0,
                                                         NextJumpTarget, NextFilterRva, OuterMatched)) {
-                                    Flt.WalkedScopes.push_back({ HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, EstablishedFrame, Depth });
+                                    const uint32_t JumpRva = (uint32_t)(NextJumpTarget - UcBase);
+                                    const bool TargetInRawChunk = (RawRtFunc != RtFunc &&
+                                        JumpRva >= RawRtFunc->BeginAddress && JumpRva < RawRtFunc->EndAddress);
+                                    const uint64_t DispatchRsp = TargetInRawChunk ? PreChainRsp : WalkRsp;
+                                    const uint64_t* DispatchGprs = TargetInRawChunk ? PreChainGprs : Flt.UnwoundGprs;
+                                    const uint64_t DispatchFrame = (TargetInRawChunk && EFrameReg == 0 && UnwindInfo->CountOfCodes == 0)
+                                        ? PreChainRsp
+                                        : EstablishedFrame;
+                                    Flt.WalkedScopes.push_back({ HostBase, UcBase, ModSize, ScopeTableRva, ScopeCheckRva, DispatchFrame, Depth });
                                     if (NextFilterRva == 0) {
                                         Logger::Log("{GRN}SEH: EXCEPTION_CONTINUE_SEARCH -> outer frame[%d] __except at 0x%llx{RESET}\n",
                                             Depth, NextJumpTarget);
                                         return EnterTargetOrRunFinally(
                                             Uc, Flt.ExceptionCode,
                                             Flt.InitialFaultRsp, Flt.FilterRsp,
-                                            WalkRsp,
+                                            DispatchRsp,
                                             UcBase, HostBase, ModSize,
                                             ScopeTableRva, ScopeCheckRva,
-                                            OuterMatched, EstablishedFrame, NextJumpTarget,
+                                            OuterMatched, DispatchFrame, NextJumpTarget,
                                             Depth,
                                             Flt.ContextUcAddr, true,
-                                            Flt.UnwoundGprs, Flt.HasUnwoundGprs,
+                                            DispatchGprs, Flt.HasUnwoundGprs,
                                             Flt.WalkedScopes);
                                     }
                                     uint64_t FilterAddr = UcBase + NextFilterRva;
                                     Flt.Active = true;
-                                    Flt.OriginalRsp = WalkRsp;
+                                    Flt.OriginalRsp = DispatchRsp;
+                                    if (TargetInRawChunk) memcpy(Flt.UnwoundGprs, PreChainGprs, sizeof(Flt.UnwoundGprs));
                                     Flt.JumpTarget = NextJumpTarget;
-                                    Flt.EstablishedFrame = EstablishedFrame;
+                                    Flt.EstablishedFrame = DispatchFrame;
                                     Flt.UcBase = UcBase;
                                     Flt.HostBase = HostBase;
                                     Flt.ModSize = ModSize;

@@ -151,6 +151,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --bb-ring <N>                     Record trailing N basic blocks in summary JSON (0..1000000)\n");
     fprintf(stdout, "  --replay-ioctl <json>             Dispatch scripted CREATE/IOCTL/CLOSE IRPs\n");
     fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
+    fprintf(stdout, "  --fast-tcg                        Skip global UC_HOOK_BLOCK to enable TCG block chaining\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
     fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
     fprintf(stdout, "  --coverage-base <file>            Load baseline coverage TSV and report new edges\n");
@@ -158,6 +159,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --check <file>                    Verify execution against baseline trace TSV\n");
     fprintf(stdout, "  --poke <rva>=<val>[:<1|2|4|8>]    Patch driver image bytes before execution (repeatable)\n");
     fprintf(stdout, "  --watch-rva <rva>                 Log hits and GPRs at driver RVA (repeatable)\n");
+    fprintf(stdout, "  --stop-rva <rva>                  Stop emulation cleanly when driver RVA is reached\n");
     fprintf(stdout, "  --precreate-event <nt-path>       Pre-create a signaled named kernel event (repeatable)\n");
     fprintf(stdout, "  --precreate-section <path>[:<sz>] Pre-create a named kernel section (repeatable)\n");
     fprintf(stdout, "  --gdb <port>                      Start x86-64 GDB RSP server on 127.0.0.1:<port> (1..65535)\n");
@@ -185,6 +187,9 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         if (Arg.rfind("--", 0) == 0) {
             const char* Val = nullptr;
             if (Arg == "--batch") {
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--fast-tcg") {
+                KevlarGlobal::FastTcgMode = true;
                 KevlarGlobal::BatchMode = true;
             } else if (Arg == "--diag") {
                 UnicornEmu::DiagnosticHooksEnabled = true;
@@ -371,6 +376,18 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                     return Res;
                 }
                 KevlarGlobal::WatchRvas.push_back(Rva);
+            } else if (Arg == "--stop-rva") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Rva = 0;
+                if (!ParseStrictU64(Val, Rva, true)) {
+                    fprintf(stderr, "Invalid --stop-rva value: '%s' (expected hex or decimal RVA)\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::HasStopRva = true;
+                KevlarGlobal::StopRva = Rva;
+                KevlarGlobal::BatchMode = true;
             } else if (Arg == "--precreate-event") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 if (!Val || Val[0] == '\0') {

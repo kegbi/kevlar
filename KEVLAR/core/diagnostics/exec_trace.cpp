@@ -251,6 +251,33 @@ bool InstallWatchRvaHooks(uc_engine* Uc, const std::vector<uint64_t>& WatchRvas)
     return AllOk;
 }
 
+namespace {
+void OnStopRvaHit(uc_engine* Uc, uint64_t Address, uint32_t Size, void* UserData) {
+    (void)Size;
+    const uint64_t Rva = (uint64_t)(uintptr_t)UserData;
+    Logger::Log("{YEL}[STOP-RVA] hit rva=0x%llx addr=0x%llx{RESET}\n",
+        (unsigned long long)Rva, (unsigned long long)Address);
+    KevlarGlobal::SetStopReason("stop_rva");
+    KevlarGlobal::StopRequested = true;
+    uc_emu_stop(Uc);
+}
+} // namespace
+
+bool InstallStopRvaHook(uc_engine* Uc, uint64_t StopRva) {
+    if (!Uc) return true;
+    const uint64_t TargetVa = DRIVER_BASE_UC + StopRva;
+    uc_hook Hh = 0;
+    uc_err Err = uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)OnStopRvaHit, (void*)(uintptr_t)StopRva, TargetVa, TargetVa);
+    if (Err != UC_ERR_OK) {
+        Logger::Log("{RED}[STOP-RVA] Failed to hook rva=0x%llx (0x%llx): %s{RESET}\n",
+            (unsigned long long)StopRva, (unsigned long long)TargetVa, uc_strerror(Err));
+        return false;
+    }
+    Logger::Log("{CYN}[STOP-RVA] Installed hook at rva=0x%llx (0x%llx){RESET}\n",
+        (unsigned long long)StopRva, (unsigned long long)TargetVa);
+    return true;
+}
+
 std::vector<WatchRvaHit> GetWatchRvaHits() {
     std::lock_guard<std::mutex> Guard(gMu);
     std::vector<WatchRvaHit> Out;

@@ -32,6 +32,7 @@
 #include "core/coverage/edge_coverage.h"
 #include "core/diagnostics/exec_trace.h"
 #include "core/exec/timing_spoof.h"
+#include "core/exec/hash_fastpath.h"
 #include "api/io/io_device.h"
 #include "api/nt/nt_memory.h"
 #include "api/ob/ob_directory.h"
@@ -254,7 +255,9 @@ int main(int Argc, char* Argv[]) {
                     (unsigned long long)Poke.Rva, (unsigned)Poke.Width, (unsigned long long)AlignedDrvSize);
                 fprintf(stderr, "Out-of-bounds --poke RVA 0x%llx (width=%u, image_size=0x%llx)\n",
                     (unsigned long long)Poke.Rva, (unsigned)Poke.Width, (unsigned long long)AlignedDrvSize);
-                UnicornEmu::Shutdown();
+                HashFastpath::LogStats();
+    HashFastpath::Reset();
+    UnicornEmu::Shutdown();
                 Logger::CloseFile();
                 return 1;
             }
@@ -338,13 +341,17 @@ int main(int Argc, char* Argv[]) {
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);
     if (!EdgeCoverage::Initialize(KevlarGlobal::AflBitmapPath, KevlarGlobal::CoverageOutPath, KevlarGlobal::CoverageBasePath)) {
         Logger::Log("{RED}[COV] Failed to initialize edge coverage{RESET}\n");
-        UnicornEmu::Shutdown();
+        HashFastpath::LogStats();
+    HashFastpath::Reset();
+    UnicornEmu::Shutdown();
         Logger::CloseFile();
         return 1;
     }
     if (!ExecTrace::Initialize(KevlarGlobal::TraceOutPath, KevlarGlobal::CheckTracePath)) {
         Logger::Log("{RED}[TRACE] Failed to initialize execution trace{RESET}\n");
-        UnicornEmu::Shutdown();
+        HashFastpath::LogStats();
+    HashFastpath::Reset();
+    UnicornEmu::Shutdown();
         Logger::CloseFile();
         return 1;
     }
@@ -389,6 +396,7 @@ int main(int Argc, char* Argv[]) {
                         }
                     }
                     UnicornEmu::StopAllActiveTransientEngines();
+                    if (UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
                     for (int WaitIdx = 0; WaitIdx < 20 && WatchdogActive.load(std::memory_order_acquire); ++WaitIdx) {
                         Sleep(10);
                     }
@@ -427,6 +435,7 @@ int main(int Argc, char* Argv[]) {
                 KevlarSnapshot::EnableDrvWriteWatch(KevlarGlobal::WatchDrvLoRva, KevlarGlobal::WatchDrvHiRva);
             }
             if (KevlarGlobal::ResumeSnapshot) {
+                HashFastpath::ScanAndInstall(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC, MainModule->GetVirtualSize());
                 KevlarGlobal::SetStopReason("completed");
                 Result = UnicornEmu::ResumeEmulationFromSnapshot(UnicornEmu::PrimaryEngine, RestoredRip);
             } else {
@@ -434,6 +443,7 @@ int main(int Argc, char* Argv[]) {
             }
         }
     } else {
+        HashFastpath::ScanAndInstall(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC, MainModule->GetVirtualSize());
         Logger::Log("{CYN}Starting DriverEntry at RVA {WHT}0x%llx{RESET}\n", MainModule->GetEP());
         Result = UnicornEmu::StartEmulation(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC + MainModule->GetEP());
     }
@@ -693,6 +703,8 @@ int main(int Argc, char* Argv[]) {
             FinalStopReason.c_str(), KevlarTelemetry::GetElapsedSeconds(), ExitCode);
     }
 
+    HashFastpath::LogStats();
+    HashFastpath::Reset();
     UnicornEmu::Shutdown();
     UnicornEmu::CloseModReadLog();
     Logger::MarkThreadEnd("main");

@@ -43,6 +43,7 @@ bool Finalize(bool& OutDiverged);
 DivergenceInfo GetDivergenceInfo();
 
 bool InstallWatchRvaHooks(uc_engine* Uc, const std::vector<uint64_t>& WatchRvas);
+bool InstallStopRvaHook(uc_engine* Uc, uint64_t StopRva);
 std::vector<WatchRvaHit> GetWatchRvaHits();
 
 void Reset();

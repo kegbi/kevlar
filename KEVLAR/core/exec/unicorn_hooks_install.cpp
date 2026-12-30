@@ -491,6 +491,9 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
     InstallBatchExecutionHooks(Uc);
     UnicornEmu::InstallDiagTraceAndWatchHooks(Uc);
     ExecTrace::InstallWatchRvaHooks(Uc, KevlarGlobal::WatchRvas);
+    if (KevlarGlobal::HasStopRva) {
+        ExecTrace::InstallStopRvaHook(Uc, KevlarGlobal::StopRva);
+    }
 }
 
 void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
@@ -692,16 +695,42 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 uc_emu_stop(Uc);
                 return;
             }
+            struct L1BbEntry {
+                uint64_t Key;
+                uint32_t Insns;
+                uint8_t Flags; // bit 0: known non-SSE2 scalar block
+            };
+            static constexpr size_t kL1BbMask = 16383u;
+            static thread_local uc_engine* sLastProtUc = nullptr;
+            static thread_local uint64_t sSeenProtEpoch = 0;
+            static thread_local uint64_t sSeenCr3OvEpoch = 0;
+            static thread_local uint64_t sSeenKstructEpoch = 0;
+            static thread_local uc_engine* sLastScanUc = nullptr;
+            static thread_local uint64_t sLastResetEpoch = 0;
+            static thread_local std::unordered_map<uint64_t, uint32_t> sBbCache;
+            static thread_local std::vector<L1BbEntry> sL1BbCache;
+            static thread_local uint32_t sNewTbsSinceFlush = 0;
+            static thread_local uint64_t sNewTbBytesSinceFlush = 0;
+            static thread_local uint64_t sPendingBlocks = 0;
+            static thread_local uint64_t sPendingInsns = 0;
+            static thread_local uint32_t sRipSampleCtr = 0;
+            auto FlushPendingTelemetry = [&]() {
+                if (sPendingBlocks > 0) {
+                    KevlarTelemetry::Get().TotalBlocks.fetch_add(sPendingBlocks, std::memory_order_relaxed);
+                    sPendingBlocks = 0;
+                }
+                if (sPendingInsns > 0) {
+                    KevlarTelemetry::Get().TotalInsns.fetch_add(sPendingInsns, std::memory_order_relaxed);
+                    sPendingInsns = 0;
+                }
+            };
             if (GuestPageTables::FlushPendingWriteThrough(Uc)) {
+                FlushPendingTelemetry();
                 UnicornEmu::GetPendingSehResume().Active = true;
                 UnicornEmu::GetPendingSehResume().TargetRip = Addr;
                 uc_emu_stop(Uc);
                 return;
             }
-            static thread_local uc_engine* sLastProtUc = nullptr;
-            static thread_local uint64_t sSeenProtEpoch = 0;
-            static thread_local uint64_t sSeenCr3OvEpoch = 0;
-            static thread_local uint64_t sSeenKstructEpoch = 0;
             if (sLastProtUc != Uc) {
                 sLastProtUc = Uc;
                 sSeenProtEpoch = 0;
@@ -717,6 +746,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             }
             if (sSeenProtEpoch != UnicornMem::GetProtectionEpoch()) {
                 if (UnicornMem::SyncEngineProtections(Uc, sSeenProtEpoch, Addr)) {
+                    FlushPendingTelemetry();
                     UnicornEmu::GetPendingSehResume().Active = true;
                     UnicornEmu::GetPendingSehResume().TargetRip = Addr;
                     uc_emu_stop(Uc);
@@ -725,6 +755,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             }
             if (sSeenCr3OvEpoch != GuestPageTables::GetCr3OverrideEpoch()) {
                 if (GuestPageTables::SyncEngineCr3Overrides(Uc, sSeenCr3OvEpoch)) {
+                    FlushPendingTelemetry();
                     UnicornEmu::GetPendingSehResume().Active = true;
                     UnicornEmu::GetPendingSehResume().TargetRip = Addr;
                     uc_emu_stop(Uc);
@@ -732,6 +763,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 }
             }
             if (Addr >= SENTINEL_BASE_UC && Addr < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE) {
+                FlushPendingTelemetry();
                 return;
             }
             if (KeHasPendingKernelApcsFast()) {
@@ -741,22 +773,60 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                     Delivered = KeDeliverPendingApcsForCurrentThread();
                 }
                 if (Delivered) {
+                    FlushPendingTelemetry();
                     UnicornEmu::GetPendingSehResume().Active = true;
                     UnicornEmu::GetPendingSehResume().TargetRip = Addr;
                     uc_emu_stop(Uc);
                     return;
                 }
             }
+            const uint64_t CurResetEpoch = gCr8ResetEpoch.load(std::memory_order_acquire);
+            if (sLastScanUc != Uc || sLastResetEpoch != CurResetEpoch) {
+                sLastScanUc = Uc;
+                sLastResetEpoch = CurResetEpoch;
+                sBbCache.clear();
+                if (sL1BbCache.size() != (kL1BbMask + 1u)) {
+                    sL1BbCache.assign(kL1BbMask + 1u, L1BbEntry{});
+                } else {
+                    std::fill(sL1BbCache.begin(), sL1BbCache.end(), L1BbEntry{});
+                }
+                sNewTbsSinceFlush = 0;
+                sNewTbBytesSinceFlush = 0;
+            }
+
+            const uint32_t ClampedSize = (Size > 0 && Size <= 4096) ? Size : 16;
+            const uint64_t ScanKey = Addr ^ ((uint64_t)ClampedSize << 48);
+            const size_t L1Idx = static_cast<size_t>(((Addr >> 2) ^ (Addr >> 14)) & kL1BbMask);
+            const bool FastMode =
+                !UnicornEmu::DiagnosticHooksEnabled &&
+                !ExecTrace::IsTraceOrCheckEnabled() &&
+                !EdgeCoverage::IsEnabled() &&
+                KevlarGlobal::BbRingCapacity == 0;
+            if (FastMode && sL1BbCache[L1Idx].Key == ScanKey && (sL1BbCache[L1Idx].Flags & 1u) != 0u) {
+                sPendingBlocks++;
+                if (KevlarGlobal::MaxInsns == 0) {
+                    sPendingInsns += sL1BbCache[L1Idx].Insns;
+                }
+                if ((++sRipSampleCtr & 255u) == 0u) {
+                    UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
+                }
+                if (sPendingBlocks >= 4096u) {
+                    FlushPendingTelemetry();
+                }
+                return;
+            }
+
             UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
-            KevlarTelemetry::Get().TotalBlocks.fetch_add(1, std::memory_order_relaxed);
+            sPendingBlocks++;
             const bool InDriverRange = (Addr >= DRIVER_BASE_UC && Addr < DRIVER_BASE_UC + 0x10000000ULL);
             if (InDriverRange && !UnicornEmu::GetPendingSehResume().Active) {
                 uint64_t FastNextRip = 0;
                 uint32_t FastInsns = 0;
                 if (Sse2Fastpath::TryExecPureSse2Run(Uc, Addr, FastNextRip, FastInsns)) {
                     if (KevlarGlobal::MaxInsns == 0) {
-                        KevlarTelemetry::Get().TotalInsns.fetch_add(FastInsns, std::memory_order_relaxed);
+                        sPendingInsns += FastInsns;
                     }
+                    FlushPendingTelemetry();
                     auto& Resume = UnicornEmu::GetPendingSehResume();
                     Resume.Active = true;
                     Resume.TargetRip = FastNextRip;
@@ -776,6 +846,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             if (ExecTrace::IsTraceOrCheckEnabled()) {
                 ExecTrace::OnBlock(Uc, Addr, Size);
                 if (KevlarGlobal::StopRequested) {
+                    FlushPendingTelemetry();
                     return;
                 }
             }
@@ -783,21 +854,6 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 EdgeCoverage::RecordBlock(Addr);
             }
 
-            uint32_t ClampedSize = (Size > 0 && Size <= 4096) ? Size : 16;
-            static thread_local uc_engine* sLastScanUc = nullptr;
-            static thread_local uint64_t sLastResetEpoch = 0;
-            static thread_local std::unordered_map<uint64_t, uint32_t> sBbCache;
-            static thread_local uint32_t sNewTbsSinceFlush = 0;
-            static thread_local uint64_t sNewTbBytesSinceFlush = 0;
-            const uint64_t CurResetEpoch = gCr8ResetEpoch.load(std::memory_order_acquire);
-            if (sLastScanUc != Uc || sLastResetEpoch != CurResetEpoch) {
-                sLastScanUc = Uc;
-                sLastResetEpoch = CurResetEpoch;
-                sBbCache.clear();
-                sNewTbsSinceFlush = 0;
-                sNewTbBytesSinceFlush = 0;
-            }
-            const uint64_t ScanKey = Addr ^ ((uint64_t)ClampedSize << 48);
             auto CacheIt = sBbCache.find(ScanKey);
             const bool CacheHit = (CacheIt != sBbCache.end());
             const bool NeedCr8Scan = (ClampedSize >= 2) && !CacheHit;
@@ -914,6 +970,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                         if (sBbCache.size() > 524288) sBbCache.clear();
                         sBbCache[ScanKey] = BlockInsns;
                         uc_ctl_remove_cache(Uc, Addr, Addr + ResolvedLen);
+                        FlushPendingTelemetry();
                         UnicornEmu::GetPendingSehResume().Active = true;
                         UnicornEmu::GetPendingSehResume().TargetRip = Addr;
                         uc_emu_stop(Uc);
@@ -944,11 +1001,13 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 sNewTbBytesSinceFlush += ClampedSize;
                 // Periodically flush Unicorn's TCG code_gen_buffer outside active JIT frames
                 // so giant branchless SIMD regions cannot hit the guard-page write AV,
-                // clearing sBbCache so re-translated blocks are accurately recounted.
-                if (sNewTbsSinceFlush >= 15000u || sNewTbBytesSinceFlush >= (12u * 1024u * 1024u)) {
+                // clearing both caches so re-translated blocks are accurately recounted.
+                if (sNewTbsSinceFlush >= 120000u || sNewTbBytesSinceFlush >= (96u * 1024u * 1024u)) {
                     sNewTbsSinceFlush = 0;
                     sNewTbBytesSinceFlush = 0;
                     sBbCache.clear();
+                    std::fill(sL1BbCache.begin(), sL1BbCache.end(), L1BbEntry{});
+                    FlushPendingTelemetry();
                     auto& Resume = UnicornEmu::GetPendingSehResume();
                     Resume.Active = true;
                     Resume.TargetRip = Addr;
@@ -958,19 +1017,29 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                     return;
                 }
             }
+            // Populate direct-mapped L1 slot as a known non-SSE2 scalar block.
+            sL1BbCache[L1Idx] = L1BbEntry{ ScanKey, BlockInsns, 1u };
             if (KevlarGlobal::MaxInsns == 0) {
-                KevlarTelemetry::Get().TotalInsns.fetch_add(BlockInsns, std::memory_order_relaxed);
+                sPendingInsns += BlockInsns;
+            }
+            if (sPendingBlocks >= 4096u) {
+                FlushPendingTelemetry();
             }
             if (KevlarGlobal::BbRingCapacity > 0) {
                 uint64_t Rva = (Addr >= DRIVER_BASE_UC) ? (Addr - DRIVER_BASE_UC) : 0;
                 KevlarTelemetry::RecordBb(Addr, Rva, Size, KevlarGlobal::BbRingCapacity);
             }
             if (KevlarGlobal::StopRequested) {
+                FlushPendingTelemetry();
                 uc_emu_stop(Uc);
             }
         };
         using BlockFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
         static BlockFn BlockPtr = OnBatchBlock;
-        uc_hook_add(Uc, &Hh, UC_HOOK_BLOCK, (void*)BlockPtr, nullptr, 1, 0);
+        if (KevlarGlobal::FastTcgMode) {
+            Logger::Log("{YEL}FAST TCG MODE: Skipping global UC_HOOK_BLOCK (TCG block chaining enabled){RESET}\n");
+        } else {
+            uc_hook_add(Uc, &Hh, UC_HOOK_BLOCK, (void*)BlockPtr, nullptr, 1, 0);
+        }
     }
 }
