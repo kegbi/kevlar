@@ -119,6 +119,294 @@ void ClearCr8HookSitesForEngine(uc_engine* Uc) {
 }
 }
 
+static void OnPrivilegedSiteHook(uc_engine* Uc, uint64_t Addr, uint32_t Size, void* UserData) {
+    (void)Size; (void)UserData;
+    if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
+        return;
+    GuestPageTables::FlushPendingWriteThrough(Uc);
+    uint8_t Raw[16] = {};
+    uint32_t RawLen = 0;
+    const uint8_t* CodePtr = ResolveContiguousCodeSpan(Uc, Addr, 16, Raw, sizeof(Raw), RawLen);
+    if (!CodePtr || RawLen == 0) {
+        return;
+    }
+    ZydisDecodedInstruction Instr;
+    ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, CodePtr, RawLen, &Instr, Ops)) || Instr.length == 0)
+        return;
+    if ((!UnicornEmu::RdmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR) ||
+        (!UnicornEmu::WrmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR)) {
+        const bool IsRead = (Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR);
+        if (IsRead) UnicornEmu::Hooks::OnRdmsr(Uc, nullptr);
+        else UnicornEmu::Hooks::OnWrmsr(Uc, nullptr);
+        if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
+            return;
+        uint64_t NextRip = Addr + Instr.length;
+        uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
+        UnicornEmu::GetPendingSehResume() = { true, NextRip, false };
+        uc_emu_stop(Uc);
+        return;
+    }
+    if (Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_CLTS ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_INVD ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_WBINVD ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_INVLPG ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_RDPMC ||
+        Instr.mnemonic == ZYDIS_MNEMONIC_INVPCID ||
+        IsInterceptedVexInsn(Instr, Ops)) {
+        InsnEmulator::GetPendingInsnFault() = {};
+        if (InsnEmulator::TryEmulate(Uc, Addr)) {
+            uint64_t NewRip = 0;
+            uc_reg_read(Uc, UC_X86_REG_RIP, &NewRip);
+            UnicornEmu::GetPendingSehResume().Active = true;
+            UnicornEmu::GetPendingSehResume().TargetRip = NewRip;
+            uc_emu_stop(Uc);
+            return;
+        }
+        auto& InsnFault = InsnEmulator::GetPendingInsnFault();
+        if (InsnFault.Active) {
+            uint32_t Code = InsnFault.ExceptionCode;
+            uint64_t FaultAddr = InsnFault.FaultAddress;
+            uint64_t AccType = InsnFault.AccessType;
+            InsnFault = {};
+            uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
+            if (SehDispatch::DispatchException(Uc, Code, FaultAddr, AccType)) {
+                uint64_t TargetRip = 0;
+                uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+                UnicornEmu::GetPendingSehResume().Active = true;
+                UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
+                uc_emu_stop(Uc);
+                return;
+            }
+            uc_emu_stop(Uc);
+        }
+        return;
+    }
+    if (Instr.mnemonic != ZYDIS_MNEMONIC_MOV)
+        return;
+
+    bool Handled = false;
+    bool LoweredIrqlToZero = false;
+    auto RequireCpl0OrGp = [&]() -> bool {
+        uint16_t Cs = 0x10;
+        uc_reg_read(Uc, UC_X86_REG_CS, &Cs);
+        if ((Cs & 3u) != 0u) {
+            uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
+            if (SehDispatch::DispatchException(Uc, 0xC0000096u, 0ULL, 0ULL)) {
+                uint64_t TargetRip = 0;
+                uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+                UnicornEmu::GetPendingSehResume().Active = true;
+                UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
+            }
+            uc_emu_stop(Uc);
+            return false;
+        }
+        return true;
+    };
+    if (Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[0].reg.value == ZYDIS_REGISTER_CR8 &&
+        Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        if (!RequireCpl0OrGp()) return;
+        int SrcUc = ZydisRegToUcGpr(Ops[1].reg.value);
+        if (SrcUc) {
+            uint64_t Val = 0;
+            uc_reg_read(Uc, SrcUc, &Val);
+            if ((Val & ~0xFULL) != 0ULL) {
+                uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
+                if (SehDispatch::DispatchException(Uc, 0xC0000096u, 0ULL, 0ULL)) {
+                    uint64_t TargetRip = 0;
+                    uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+                    UnicornEmu::GetPendingSehResume().Active = true;
+                    UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
+                }
+                uc_emu_stop(Uc);
+                return;
+            }
+            uint8_t NewIrql = (uint8_t)(Val & 0xFu);
+            UnicornEmu::SetEngineIrql(Uc, NewIrql);
+            LoweredIrqlToZero = (NewIrql == 0u);
+            Handled = true;
+        }
+    } else if (Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].reg.value == ZYDIS_REGISTER_CR8 &&
+               Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        if (!RequireCpl0OrGp()) return;
+        int DstUc = ZydisRegToUcGpr(Ops[0].reg.value);
+        if (DstUc) {
+            uint64_t Val = UnicornEmu::GetEngineIrql(Uc);
+            uc_reg_write(Uc, DstUc, &Val);
+            Handled = true;
+        }
+    } else if (Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[0].reg.value == ZYDIS_REGISTER_CR3 &&
+               Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        if (!RequireCpl0OrGp()) return;
+        int SrcUc = ZydisRegToUcGpr(Ops[1].reg.value);
+        if (SrcUc) {
+            uint64_t NewCr3 = 0;
+            uc_reg_read(Uc, SrcUc, &NewCr3);
+            GuestPageTables::InvalidateEngineSelfRefMappings(Uc, true);
+            uc_reg_write(Uc, UC_X86_REG_CR3, &NewCr3);
+            // Real x86-64 hardware does not update KPROCESS.DirectoryTableBase on MOV CR3, r64;
+            // mirror it here so guest process metadata stays consistent with the active CR3.
+            uint64_t CurProcUc = ProcessVmManager::GetCurrentProcessSpaceUc();
+            if (!CurProcUc) CurProcUc = EPROCESS_BASE_UC;
+            static_assert(offsetof(_KPROCESS, DirectoryTableBase) == 0x28, "_KPROCESS.DirectoryTableBase must be at +0x28");
+            UnicornMem::WriteGuestBytes(Uc, CurProcUc + offsetof(_KPROCESS, DirectoryTableBase), &NewCr3, sizeof(NewCr3));
+            GuestPageTables::EnsureHierarchyForProcess(NewCr3, CurProcUc);
+            GuestPageTables::ApplyCr3OverridesToEngine(Uc);
+            Handled = true;
+        }
+    }
+    if (Handled) {
+        uint64_t NextRip = Addr + Instr.length;
+        uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
+        if (LoweredIrqlToZero && KeHasPendingKernelApcsFast()) {
+            GdbStub::ScopedHostCallback HostCb(Uc);
+            KeDeliverPendingApcsForCurrentThread();
+        }
+        UnicornEmu::GetPendingSehResume().Active = true;
+        UnicornEmu::GetPendingSehResume().TargetRip = NextRip;
+        uc_emu_stop(Uc);
+    }
+}
+
+void UnicornEmu::ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t ImageBase, uint64_t ImageSize) {
+    if (!Uc || !ImageBase) return;
+    std::vector<std::pair<uint64_t, uint64_t>> ExecRanges;
+    uint8_t Hdr[0x1000] = {};
+    if (uc_mem_read(Uc, ImageBase, Hdr, sizeof(Hdr)) == UC_ERR_OK &&
+        Hdr[0] == 'M' && Hdr[1] == 'Z') {
+        uint32_t PeOff = 0;
+        memcpy(&PeOff, Hdr + 0x3C, 4);
+        if (PeOff + 0x18 + 0x70 <= sizeof(Hdr) &&
+            memcmp(Hdr + PeOff, "PE\0\0", 4) == 0) {
+            uint16_t NumSecs = 0, OptSz = 0;
+            memcpy(&NumSecs, Hdr + PeOff + 6, 2);
+            memcpy(&OptSz, Hdr + PeOff + 20, 2);
+            if (ImageSize == 0 && PeOff + 0x18 + 0x38 + 4 <= sizeof(Hdr)) {
+                uint32_t SizeOfImg = 0;
+                memcpy(&SizeOfImg, Hdr + PeOff + 0x18 + 0x38, 4);
+                ImageSize = SizeOfImg;
+            }
+            const size_t SecTbl = (size_t)PeOff + 0x18u + OptSz;
+            for (uint16_t S = 0; S < NumSecs && SecTbl + (size_t)(S + 1) * 40u <= sizeof(Hdr); ++S) {
+                const uint8_t* Sh = Hdr + SecTbl + (size_t)S * 40u;
+                uint32_t VirtSz = 0, VirtAddr = 0, RawSz = 0, Chars = 0;
+                memcpy(&VirtSz, Sh + 8, 4);
+                memcpy(&VirtAddr, Sh + 12, 4);
+                memcpy(&RawSz, Sh + 16, 4);
+                memcpy(&Chars, Sh + 36, 4);
+                if ((Chars & 0x20000000u) == 0u) continue; // IMAGE_SCN_MEM_EXECUTE
+                const uint64_t Span = (VirtSz > RawSz) ? VirtSz : RawSz;
+                if (Span > 0) ExecRanges.emplace_back(ImageBase + VirtAddr, ImageBase + VirtAddr + Span);
+            }
+        }
+    }
+    if (ExecRanges.empty()) {
+        if (ImageSize == 0) return;
+        ExecRanges.emplace_back(ImageBase, ImageBase + ImageSize);
+    }
+
+    size_t RdmsrCnt = 0, WrmsrCnt = 0, CrCnt = 0, SysCnt = 0, TotalHooked = 0;
+    const bool WantRdmsr = !UnicornEmu::RdmsrInsnHookSupported;
+    const bool WantWrmsr = !UnicornEmu::WrmsrInsnHookSupported;
+    using Cr8CodeFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
+    static Cr8CodeFn Cr8CodePtr = OnPrivilegedSiteHook;
+
+    auto TryInstall = [&](uint64_t SiteVa, const uint8_t* CodePtr, size_t Avail, int Category) {
+        ZydisDecodedInstruction Instr;
+        ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, CodePtr, Avail, &Instr, Ops)) || Instr.length == 0)
+            return;
+        bool Match = false;
+        if (Category == 1) {
+            Match = (WantRdmsr && Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR);
+        } else if (Category == 2) {
+            Match = (WantWrmsr && Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR);
+        } else if (Category == 3) {
+            Match = (Instr.mnemonic == ZYDIS_MNEMONIC_MOV &&
+                ((Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                  (Ops[0].reg.value == ZYDIS_REGISTER_CR8 || Ops[0].reg.value == ZYDIS_REGISTER_CR3)) ||
+                 (Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].reg.value == ZYDIS_REGISTER_CR8)));
+        } else if (Category == 4) {
+            Match = (Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
+                     Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
+                     Instr.mnemonic == ZYDIS_MNEMONIC_RDPMC ||
+                     Instr.mnemonic == ZYDIS_MNEMONIC_INVPCID);
+        }
+        if (!Match) return;
+        bool NeedInstall = false;
+        {
+            std::lock_guard<std::mutex> G(gCr8HookLock);
+            auto& Set = gInstalledCr8Sites[Uc];
+            if (!Set.contains(SiteVa)) {
+                Set.insert(SiteVa);
+                NeedInstall = true;
+            }
+        }
+        if (!NeedInstall) return;
+        uc_hook Hk = 0;
+        if (uc_hook_add(Uc, &Hk, UC_HOOK_CODE, (void*)Cr8CodePtr, nullptr, SiteVa, SiteVa) == UC_ERR_OK) {
+            uc_ctl_remove_cache(Uc, SiteVa, SiteVa + Instr.length);
+            TotalHooked++;
+            if (Category == 1) RdmsrCnt++;
+            else if (Category == 2) WrmsrCnt++;
+            else if (Category == 3) CrCnt++;
+            else SysCnt++;
+        }
+    };
+
+    for (const auto& Range : ExecRanges) {
+        uint64_t Cur = Range.first;
+        while (Cur < Range.second) {
+            uint64_t AllocBase = 0, AllocSz = 0;
+            void* Host = nullptr;
+            if (!UnicornMem::FindAllocation(Cur, AllocBase, Host, AllocSz) || !Host || AllocSz == 0) {
+                Cur += 0x1000ULL;
+                continue;
+            }
+            const uint64_t SpanEnd = (Range.second < (AllocBase + AllocSz)) ? Range.second : (AllocBase + AllocSz);
+            if (SpanEnd <= Cur) {
+                Cur += 0x1000ULL;
+                continue;
+            }
+            const uint8_t* Buf = static_cast<const uint8_t*>(Host) + (Cur - AllocBase);
+            const size_t Len = (size_t)(SpanEnd - Cur);
+            for (size_t I = 0; I + 2 <= Len; ++I) {
+                const uint8_t B0 = Buf[I];
+                if (B0 == 0x0Fu) {
+                    const uint8_t B1 = Buf[I + 1];
+                    if (B1 == 0x32u && WantRdmsr) {
+                        TryInstall(Cur + I, Buf + I, Len - I, 1);
+                    } else if (B1 == 0x30u && WantWrmsr) {
+                        TryInstall(Cur + I, Buf + I, Len - I, 2);
+                    } else if (B1 == 0x33u) {
+                        TryInstall(Cur + I, Buf + I, Len - I, 4);
+                    } else if (B1 == 0x01u && I + 3 <= Len && (Buf[I + 2] == 0xD0u || Buf[I + 2] == 0xD1u)) {
+                        TryInstall(Cur + I, Buf + I, Len - I, 4);
+                    } else if (B1 == 0x22u && I + 3 <= Len && Buf[I + 2] >= 0xD8u && Buf[I + 2] <= 0xDFu) {
+                        TryInstall(Cur + I, Buf + I, Len - I, 3);
+                    }
+                } else if ((B0 == 0x44u || B0 == 0x45u) && I + 4 <= Len && Buf[I + 1] == 0x0Fu &&
+                           (Buf[I + 2] == 0x20u || Buf[I + 2] == 0x22u) &&
+                           Buf[I + 3] >= 0xC0u && Buf[I + 3] <= 0xC7u) {
+                    TryInstall(Cur + I, Buf + I, Len - I, 3);
+                } else if (B0 == 0x41u && I + 4 <= Len && Buf[I + 1] == 0x0Fu && Buf[I + 2] == 0x22u &&
+                           Buf[I + 3] >= 0xD8u && Buf[I + 3] <= 0xDFu) {
+                    TryInstall(Cur + I, Buf + I, Len - I, 3);
+                } else if (B0 == 0x66u && I + 4 <= Len && Buf[I + 1] == 0x0Fu && Buf[I + 2] == 0x38u && Buf[I + 3] == 0x82u) {
+                    TryInstall(Cur + I, Buf + I, Len - I, 4);
+                }
+            }
+            Cur = SpanEnd;
+        }
+    }
+    if (TotalHooked > 0) {
+        Logger::Log("{YEL}FAST TCG MODE: pre-hooked %zu privileged/MSR sites (rdmsr=%zu wrmsr=%zu cr=%zu sys=%zu){RESET}\n",
+            TotalHooked, RdmsrCnt, WrmsrCnt, CrCnt, SysCnt);
+    }
+}
+
 void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
     uc_hook Hh;
 
@@ -536,158 +824,8 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
         uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)InsnPtr, nullptr, 1, 0);
     }
     {
-        static auto OnCr8CodeHook = [](uc_engine* Uc, uint64_t Addr, uint32_t Size, void* UserData) {
-            (void)Size; (void)UserData;
-            if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
-                return;
-            GuestPageTables::FlushPendingWriteThrough(Uc);
-            uint8_t Raw[16] = {};
-            uint32_t RawLen = 0;
-            const uint8_t* CodePtr = ResolveContiguousCodeSpan(Uc, Addr, 16, Raw, sizeof(Raw), RawLen);
-            if (!CodePtr || RawLen == 0) {
-                return;
-            }
-            ZydisDecodedInstruction Instr;
-            ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
-            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&UnicornEmu::Decoder, CodePtr, RawLen, &Instr, Ops)) || Instr.length == 0)
-                return;
-            if ((!UnicornEmu::RdmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR) ||
-                (!UnicornEmu::WrmsrInsnHookSupported && Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR)) {
-                const bool IsRead = (Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR);
-                if (IsRead) Hooks::OnRdmsr(Uc, nullptr);
-                else Hooks::OnWrmsr(Uc, nullptr);
-                if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
-                    return;
-                uint64_t NextRip = Addr + Instr.length;
-                uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
-                UnicornEmu::GetPendingSehResume() = { true, NextRip, false };
-                uc_emu_stop(Uc);
-                return;
-            }
-            if (Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_CLTS ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_INVD ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_WBINVD ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_INVLPG ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_RDPMC ||
-                Instr.mnemonic == ZYDIS_MNEMONIC_INVPCID ||
-                IsInterceptedVexInsn(Instr, Ops)) {
-                InsnEmulator::GetPendingInsnFault() = {};
-                if (InsnEmulator::TryEmulate(Uc, Addr)) {
-                    uint64_t NewRip = 0;
-                    uc_reg_read(Uc, UC_X86_REG_RIP, &NewRip);
-                    UnicornEmu::GetPendingSehResume().Active = true;
-                    UnicornEmu::GetPendingSehResume().TargetRip = NewRip;
-                    uc_emu_stop(Uc);
-                    return;
-                }
-                auto& InsnFault = InsnEmulator::GetPendingInsnFault();
-                if (InsnFault.Active) {
-                    uint32_t Code = InsnFault.ExceptionCode;
-                    uint64_t FaultAddr = InsnFault.FaultAddress;
-                    uint64_t AccType = InsnFault.AccessType;
-                    InsnFault = {};
-                    uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
-                    if (SehDispatch::DispatchException(Uc, Code, FaultAddr, AccType)) {
-                        uint64_t TargetRip = 0;
-                        uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
-                        UnicornEmu::GetPendingSehResume().Active = true;
-                        UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
-                        uc_emu_stop(Uc);
-                        return;
-                    }
-                    uc_emu_stop(Uc);
-                }
-                return;
-            }
-            if (Instr.mnemonic != ZYDIS_MNEMONIC_MOV)
-                return;
-
-            bool Handled = false;
-            bool LoweredIrqlToZero = false;
-            auto RequireCpl0OrGp = [&]() -> bool {
-                uint16_t Cs = 0x10;
-                uc_reg_read(Uc, UC_X86_REG_CS, &Cs);
-                if ((Cs & 3u) != 0u) {
-                    uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
-                    if (SehDispatch::DispatchException(Uc, 0xC0000096u, 0ULL, 0ULL)) {
-                        uint64_t TargetRip = 0;
-                        uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
-                        UnicornEmu::GetPendingSehResume().Active = true;
-                        UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
-                    }
-                    uc_emu_stop(Uc);
-                    return false;
-                }
-                return true;
-            };
-            if (Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[0].reg.value == ZYDIS_REGISTER_CR8 &&
-                Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (!RequireCpl0OrGp()) return;
-                int SrcUc = ZydisRegToUcGpr(Ops[1].reg.value);
-                if (SrcUc) {
-                    uint64_t Val = 0;
-                    uc_reg_read(Uc, SrcUc, &Val);
-                    if ((Val & ~0xFULL) != 0ULL) {
-                        uc_reg_write(Uc, UC_X86_REG_RIP, &Addr);
-                        if (SehDispatch::DispatchException(Uc, 0xC0000096u, 0ULL, 0ULL)) {
-                            uint64_t TargetRip = 0;
-                            uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
-                            UnicornEmu::GetPendingSehResume().Active = true;
-                            UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
-                        }
-                        uc_emu_stop(Uc);
-                        return;
-                    }
-                    uint8_t NewIrql = (uint8_t)(Val & 0xFu);
-                    UnicornEmu::SetEngineIrql(Uc, NewIrql);
-                    LoweredIrqlToZero = (NewIrql == 0u);
-                    Handled = true;
-                }
-            } else if (Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].reg.value == ZYDIS_REGISTER_CR8 &&
-                       Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (!RequireCpl0OrGp()) return;
-                int DstUc = ZydisRegToUcGpr(Ops[0].reg.value);
-                if (DstUc) {
-                    uint64_t Val = UnicornEmu::GetEngineIrql(Uc);
-                    uc_reg_write(Uc, DstUc, &Val);
-                    Handled = true;
-                }
-            } else if (Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[0].reg.value == ZYDIS_REGISTER_CR3 &&
-                       Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-                if (!RequireCpl0OrGp()) return;
-                int SrcUc = ZydisRegToUcGpr(Ops[1].reg.value);
-                if (SrcUc) {
-                    uint64_t NewCr3 = 0;
-                    uc_reg_read(Uc, SrcUc, &NewCr3);
-                    GuestPageTables::InvalidateEngineSelfRefMappings(Uc, true);
-                    uc_reg_write(Uc, UC_X86_REG_CR3, &NewCr3);
-                    // Real x86-64 hardware does not update KPROCESS.DirectoryTableBase on MOV CR3, r64;
-                    // mirror it here so guest process metadata stays consistent with the active CR3.
-                    uint64_t CurProcUc = ProcessVmManager::GetCurrentProcessSpaceUc();
-                    if (!CurProcUc) CurProcUc = EPROCESS_BASE_UC;
-                    static_assert(offsetof(_KPROCESS, DirectoryTableBase) == 0x28, "_KPROCESS.DirectoryTableBase must be at +0x28");
-                    UnicornMem::WriteGuestBytes(Uc, CurProcUc + offsetof(_KPROCESS, DirectoryTableBase), &NewCr3, sizeof(NewCr3));
-                    GuestPageTables::EnsureHierarchyForProcess(NewCr3, CurProcUc);
-                    GuestPageTables::ApplyCr3OverridesToEngine(Uc);
-                    Handled = true;
-                }
-            }
-            if (Handled) {
-                uint64_t NextRip = Addr + Instr.length;
-                uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
-                if (LoweredIrqlToZero && KeHasPendingKernelApcsFast()) {
-                    GdbStub::ScopedHostCallback HostCb(Uc);
-                    KeDeliverPendingApcsForCurrentThread();
-                }
-                UnicornEmu::GetPendingSehResume().Active = true;
-                UnicornEmu::GetPendingSehResume().TargetRip = NextRip;
-                uc_emu_stop(Uc);
-            }
-        };
         using Cr8CodeFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
-        static Cr8CodeFn Cr8CodePtr = OnCr8CodeHook;
+        static Cr8CodeFn Cr8CodePtr = OnPrivilegedSiteHook;
 
         static auto OnBatchBlock = [](uc_engine* Uc, uint64_t Addr, uint32_t Size, void* UserData) {
             (void)UserData;
@@ -1037,6 +1175,7 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
         using BlockFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
         static BlockFn BlockPtr = OnBatchBlock;
         if (KevlarGlobal::FastTcgMode) {
+            UnicornEmu::ScanAndHookFastTcgPrivilegedSites(Uc, DRIVER_BASE_UC, 0);
             Logger::Log("{YEL}FAST TCG MODE: Skipping global UC_HOOK_BLOCK (TCG block chaining enabled){RESET}\n");
         } else {
             uc_hook_add(Uc, &Hh, UC_HOOK_BLOCK, (void*)BlockPtr, nullptr, 1, 0);

@@ -436,6 +436,9 @@ int main(int Argc, char* Argv[]) {
             }
             if (KevlarGlobal::ResumeSnapshot) {
                 HashFastpath::ScanAndInstall(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC, MainModule->GetVirtualSize());
+                if (KevlarGlobal::FastTcgMode) {
+                    UnicornEmu::ScanAndHookFastTcgPrivilegedSites(UnicornEmu::PrimaryEngine, DRIVER_BASE_UC, MainModule->GetVirtualSize());
+                }
                 KevlarGlobal::SetStopReason("completed");
                 Result = UnicornEmu::ResumeEmulationFromSnapshot(UnicornEmu::PrimaryEngine, RestoredRip);
             } else {

@@ -318,6 +318,7 @@ void InstallFocusedTrace(uc_engine* Uc, uint64_t Start, uint64_t End);
 void InstallStackWriteWatch(uc_engine* Uc, uint64_t WatchAddr, uint64_t WatchSize);
 void InitMsrStore();
 void InstallWatchpoints(uc_engine* Uc);
+void ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t ImageBase, uint64_t ImageSize = 0);
 void CloseModReadLog();
 
 extern std::atomic<uint64_t> KstructWatchEpoch;
