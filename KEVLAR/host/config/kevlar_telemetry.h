@@ -62,6 +62,7 @@ struct State {
     uint64_t DriverUnloadAddr = 0;
     double ElapsedSeconds = 0.0;
     uint32_t SehCount = 0;
+    std::atomic<uint64_t> HostStepSimdCount{0};
     ProfileConfig Profile;
     TimingModelConfig TimingModel;
     std::map<std::string, ApiRecord> ResolvedApis;
@@ -109,6 +110,7 @@ void RecordCallback(const char* Kind, uint64_t CallbackAddr, uint64_t CallerRva,
 void RecordVfsPath(const std::wstring& Path);
 void RecordVregPath(const std::wstring& Path);
 void RecordSeh();
+void RecordHostStepSimd();
 void RecordIoctlReplay(const IoctlReplayRecord& Rec);
 void RecordBb(uint64_t Rip, uint64_t Rva, uint32_t Size, uint32_t Capacity);
 void RecordFinalRegs(const std::array<uint64_t, 18>& Regs);

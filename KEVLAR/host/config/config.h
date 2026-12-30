@@ -64,6 +64,7 @@ namespace KevlarGlobal {
     inline uint16_t GdbPort = 0;
     inline bool TestDriverUnload = false;
     inline bool FastTcgMode = false;
+    inline bool HostStepSimdEnabled = false;
     inline uint32_t OverrideCpuCount = 0;
 
     struct PokeSpec {

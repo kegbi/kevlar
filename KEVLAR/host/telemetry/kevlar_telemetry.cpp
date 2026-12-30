@@ -273,6 +273,10 @@ void RecordSeh() {
     S.SehCount++;
 }
 
+void RecordHostStepSimd() {
+    Get().HostStepSimdCount.fetch_add(1, std::memory_order_relaxed);
+}
+
 void RecordIoctlReplay(const IoctlReplayRecord& Rec) {
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
@@ -545,6 +549,7 @@ bool WriteSummaryJson(const std::string& Path) {
     Out << "  \"total_blocks\": " << TotalBlocksVal << ",\n";
     Out << "  \"total_insns\": " << TotalInsnsVal << ",\n";
     Out << "  \"seh_count\": " << S.SehCount << ",\n";
+    Out << "  \"host_step_simd_count\": " << S.HostStepSimdCount.load(std::memory_order_relaxed) << ",\n";
 
     Out << "  \"profile\": {\n";
     Out << "    \"loaded\": " << (S.Profile.Loaded ? "true" : "false") << ",\n";

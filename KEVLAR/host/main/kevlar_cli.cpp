@@ -152,6 +152,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --replay-ioctl <json>             Dispatch scripted CREATE/IOCTL/CLOSE IRPs\n");
     fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
     fprintf(stdout, "  --fast-tcg                        Skip global UC_HOOK_BLOCK to enable TCG block chaining\n");
+    fprintf(stdout, "  --host-step-simd                  Opt-in native host CPU stepping for unhandled SIMD/BMI opcodes\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
     fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
     fprintf(stdout, "  --coverage-base <file>            Load baseline coverage TSV and report new edges\n");
@@ -191,6 +192,8 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             } else if (Arg == "--fast-tcg") {
                 KevlarGlobal::FastTcgMode = true;
                 KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--host-step-simd") {
+                KevlarGlobal::HostStepSimdEnabled = true;
             } else if (Arg == "--diag") {
                 UnicornEmu::DiagnosticHooksEnabled = true;
             } else if (Arg == "--no-seh") {

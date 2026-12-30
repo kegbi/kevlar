@@ -228,3 +228,4 @@ extern std::unordered_map<uint64_t, std::vector<uint8_t>> YmmPatchMap;
 bool TryEmulateCrypto(uc_engine* Uc, const ZydisDecodedInstruction& Instr, ZydisDecodedOperand* Operands, uint64_t Rip);
 bool TryEmulateAvx(uc_engine* Uc, const ZydisDecodedInstruction& Instr, ZydisDecodedOperand* Operands, uint64_t Rip);
 bool TryEmulateAvxExt(uc_engine* Uc, const ZydisDecodedInstruction& Instr, ZydisDecodedOperand* Operands, uint64_t Rip);
+bool TryHostStepSimd(uc_engine* Uc, const ZydisDecodedInstruction& Instr, ZydisDecodedOperand* Operands, uint64_t Rip, const uint8_t* CodeBytes);

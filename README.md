@@ -140,6 +140,7 @@ KEVLAR.exe <driver.sys> [options]
 | `--no-seh` | Disable SEH dispatch |
 | `--modreads` | Log driver reads into system modules (`<out-dir>\modreads.tsv`) |
 | `--intel` | Apply generic Intel CPUID spoof |
+| `--host-step-simd` | Opt-in native host CPU stepping for unhandled non-privileged SIMD/BMI/FMA opcodes (memory proxied via `InsnMemRead`/`InsnMemWrite`) |
 | `--pause` | Pause before starting emulation |
 
 ## Profiles (`--profile`)

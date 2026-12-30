@@ -740,6 +740,8 @@ bool InsnEmulator::TryEmulate(uc_engine* Uc, uint64_t Rip) {
             break;
         if (TryEmulateAvxExt(Uc, Instr, Operands, Rip))
             break;
+        if (TryHostStepSimd(Uc, Instr, Operands, Rip, Code))
+            break;
         return false;
     }
 

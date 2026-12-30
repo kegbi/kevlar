@@ -171,6 +171,15 @@
     <ClCompile Include="core\exec\insn_avx_ext.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\insn_host_step.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
+    <ClCompile Include="core\exec\sse2_fastpath.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
+    <ClCompile Include="core\exec\hash_fastpath.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exception\seh_dispatch.cpp">
       <Filter>core\exception</Filter>
     </ClCompile>
@@ -588,6 +597,12 @@
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\timing_spoof.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\sse2_fastpath.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\hash_fastpath.h">
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exception\seh_dispatch.h">

@@ -143,6 +143,9 @@
     <ClCompile Include="core\exec\insn_crypto.cpp" />
     <ClCompile Include="core\exec\insn_avx.cpp" />
     <ClCompile Include="core\exec\insn_avx_ext.cpp" />
+    <ClCompile Include="core\exec\insn_host_step.cpp" />
+    <ClCompile Include="core\exec\sse2_fastpath.cpp" />
+    <ClCompile Include="core\exec\hash_fastpath.cpp" />
     <ClCompile Include="core\exception\seh_dispatch.cpp" />
     <ClCompile Include="core\exception\seh_handler_classify.cpp" />
     <ClCompile Include="core\exception\seh_unwind_helpers.cpp" />
@@ -284,6 +287,8 @@
     <ClInclude Include="core\exec\instruction_emulator.h" />
     <ClInclude Include="core\exec\insn_emulator_internal.h" />
     <ClInclude Include="core\exec\timing_spoof.h" />
+    <ClInclude Include="core\exec\sse2_fastpath.h" />
+    <ClInclude Include="core\exec\hash_fastpath.h" />
     <ClInclude Include="core\exception\seh_dispatch.h" />
     <ClInclude Include="core\exception\seh_unwind_helpers.h" />
     <ClInclude Include="core\diagnostics\diag_center.h" />

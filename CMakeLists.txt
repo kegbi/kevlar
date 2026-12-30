@@ -80,6 +80,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/insn_crypto.cpp
     KEVLAR/core/exec/insn_avx.cpp
     KEVLAR/core/exec/insn_avx_ext.cpp
+    KEVLAR/core/exec/insn_host_step.cpp
     KEVLAR/core/exec/sse2_fastpath.cpp
     KEVLAR/core/exec/hash_fastpath.cpp
     KEVLAR/core/exception/seh_dispatch.cpp
