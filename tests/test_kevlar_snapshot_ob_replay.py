@@ -519,6 +519,157 @@ class TestKevlarSnapshotObReplay(KevlarTestBase):
             self.assertEqual(int(replays[0]["status"], 16), 0, replays[0])
             self.assertEqual(int(replays[1]["status"], 16), 0xC0000022, replays[1])
 
+    def test_ps_get_thread_teb_system_and_ioctl_replay(self) -> None:
+        imports = [
+            "IoCreateDevice",
+            "IofCompleteRequest",
+            "KeGetCurrentThread",
+            "PsGetThreadTeb",
+            "PsGetCurrentThreadTeb",
+        ]
+        data_init = bytearray(0x200)
+        dev_len, dev_max = _put_wstr(data_init, 0x040, "\\Device\\TebProbeTest")
+
+        def build_code(a: Asm64, iat: dict[str, int]) -> int:
+            a.push_reg(RBX)
+            a.sub_rsp(0x40)
+            a.mov_reg_reg(RBX, RCX)
+
+            # During DriverEntry (system thread), both TEB queries must return NULL.
+            a.call_iat(iat["PsGetCurrentThreadTeb"])
+            a.test_rax_rax()
+            a.jz("sys_cur_teb_ok")
+            a.mov_reg_imm64(RAX, 0xC0000F11)
+            a.jmp_label("epilog")
+            a.label("sys_cur_teb_ok")
+
+            a.call_iat(iat["KeGetCurrentThread"])
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["PsGetThreadTeb"])
+            a.test_rax_rax()
+            a.jz("sys_thr_teb_ok")
+            a.mov_reg_imm64(RAX, 0xC0000F12)
+            a.jmp_label("epilog")
+            a.label("sys_thr_teb_ok")
+
+            a.mov_reg_imm64(RAX, (dev_len & 0xFFFF) | ((dev_max & 0xFFFF) << 16))
+            a.mov_rva64_rax(0x3000)
+            a.lea_reg_rva(RAX, 0x3040)
+            a.mov_rva64_rax(0x3008)
+
+            a.mov_reg_reg(RCX, RBX)
+            _emit_create_device(a, iat, 0x3000, 0x3100, 1)
+
+            a.lea_reg_label(RAX, "mj_ok")
+            a.emit(b"\x48\x89\x43\x70")  # IRP_MJ_CREATE (+0x70)
+            a.emit(b"\x48\x89\x83\x80\x00\x00\x00")  # IRP_MJ_CLOSE (+0x80)
+            a.lea_reg_label(RAX, "mj_ioctl")
+            a.emit(b"\x48\x89\x83\xE0\x00\x00\x00")  # IRP_MJ_DEVICE_CONTROL (+0xE0)
+
+            a.xor_reg_reg(RAX)
+            a.label("epilog")
+            a.add_rsp(0x40)
+            a.pop_reg(RBX)
+            a.ret()
+
+            a.label("mj_ok")
+            a.push_reg(RBX)
+            a.sub_rsp(0x20)
+            a.mov_reg_reg(RBX, RDX)
+            a.emit(b"\xC7\x43\x30\x00\x00\x00\x00")
+            a.emit(b"\x48\xC7\x43\x38\x00\x00\x00\x00")
+            a.mov_reg_reg(RCX, RBX)
+            a.xor_reg_reg(RDX)
+            a.call_iat(iat["IofCompleteRequest"])
+            a.xor_reg_reg(RAX)
+            a.add_rsp(0x20)
+            a.pop_reg(RBX)
+            a.ret()
+
+            # IRP_MJ_DEVICE_CONTROL: verify non-null TEB, equality with PsGetCurrentThreadTeb(),
+            # and NtTib.Self ([teb+0x30]) == teb.
+            a.label("mj_ioctl")
+            a.push_reg(RBX)
+            a.sub_rsp(0x30)
+            a.mov_reg_reg(RBX, RDX)
+
+            a.call_iat(iat["KeGetCurrentThread"])
+            a.mov_reg_reg(RCX, RAX)
+            a.call_iat(iat["PsGetThreadTeb"])
+            a.emit(b"\x48\x89\x44\x24\x20")  # save teb1 at [rsp+0x20]
+            a.test_rax_rax()
+            a.jz("teb_null_fail")
+
+            a.call_iat(iat["PsGetCurrentThreadTeb"])
+            a.emit(b"\x48\x3B\x44\x24\x20")  # cmp rax, [rsp+0x20]
+            a.jz("teb_match_ok")
+            a.mov_reg_imm64(RAX, 0xC0000F22)
+            a.jmp_label("ioctl_done")
+
+            a.label("teb_match_ok")
+            a.emit(b"\x48\x8B\x48\x30")      # mov rcx, [rax+0x30] (NtTib.Self)
+            a.emit(b"\x48\x3B\x4C\x24\x20")  # cmp rcx, [rsp+0x20]
+            a.jz("teb_self_ok")
+            a.mov_reg_imm64(RAX, 0xC0000F23)
+            a.jmp_label("ioctl_done")
+
+            a.label("teb_null_fail")
+            a.mov_reg_imm64(RAX, 0xC0000F21)
+            a.jmp_label("ioctl_done")
+
+            a.label("teb_self_ok")
+            a.xor_reg_reg(RAX)
+
+            a.label("ioctl_done")
+            a.emit(b"\x89\x43\x30")
+            a.emit(b"\x48\xC7\x43\x38\x00\x00\x00\x00")
+            a.push_reg(RAX)
+            a.sub_rsp(0x28)
+            a.mov_reg_reg(RCX, RBX)
+            a.xor_reg_reg(RDX)
+            a.call_iat(iat["IofCompleteRequest"])
+            a.add_rsp(0x28)
+            a.pop_reg(RAX)
+            a.add_rsp(0x30)
+            a.pop_reg(RBX)
+            a.ret()
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, build_code, data_blob=bytes(data_init))
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            save_dir = tpath / "save_run"
+            snap_dir = tpath / "snap"
+            save_dir.mkdir()
+            _, sum_save = self.run_kevlar(save_dir, sys_bytes, extra_args=["--save-snapshot", str(snap_dir)])
+            self.assertEqual(int(sum_save["driver_entry_status"], 16), 0, json.dumps(sum_save, indent=2))
+            self.assertEqual(sum_save["unimplemented_stubs"], [])
+
+            replay_path = tpath / "replay.json"
+            replay_path.write_text(
+                json.dumps(
+                    {
+                        "ops": [
+                            {"op": "create"},
+                            {"op": "ioctl", "ioctl": "0x220004", "in_hex": "00000000", "out_len": 8},
+                            {"op": "close"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            load_dir = tpath / "load_run"
+            load_dir.mkdir()
+            _, sum_load = self.run_kevlar(
+                load_dir,
+                sys_bytes,
+                extra_args=["--load-snapshot", str(snap_dir), "--replay-ioctl", str(replay_path)],
+            )
+            self.assertEqual(sum_load["seh_count"], 0, json.dumps(sum_load, indent=2))
+            replays = sum_load.get("ioctl_replay_results", [])
+            self.assertEqual(len(replays), 3, json.dumps(sum_load, indent=2))
+            self.assertEqual(int(replays[1]["status"], 16), 0, json.dumps(replays, indent=2))
+
 
 if __name__ == "__main__":
     unittest.main()

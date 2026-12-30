@@ -217,6 +217,7 @@ void ntoskrnl_provider::Initialize() {
     Provider::AddFuncImpl("PsEtwTraceNotifyRoutine", h_PsEtwTraceNotifyRoutine);
     Provider::AddFuncImpl("PsGetCurrentProcessId", h_PsGetCurrentThreadProcessId);
     Provider::AddFuncImpl("PsGetThreadId", h_PsGetThreadId);
+    Provider::AddFuncImpl("PsGetThreadTeb", h_PsGetThreadTeb);
     Provider::AddFuncImpl("PsGetThreadProcessId", h_PsGetThreadProcessId);
     Provider::AddFuncImpl("PsGetThreadProcess", h_PsGetThreadProcess);
     Provider::AddFuncImpl("PsAcquireProcessExitSynchronization", h_PsAcquireProcessExitSynchronization);

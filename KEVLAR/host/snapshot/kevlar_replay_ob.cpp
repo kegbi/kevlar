@@ -125,6 +125,13 @@ bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::V
                 if (HasPrevMode) {
                     HostEth->Tcb.PreviousMode = (CHAR)(PrevMode & 1u);
                 }
+                if ((Pid != 0 && Pid != 4ULL) || (HasPrevMode && (PrevMode & 1u) != 0)) {
+                    uint64_t PebUc = 0;
+                    if (const auto* HostProc = (const _EPROCESS*)UnicornMem::UcToHost(ProcUc)) {
+                        PebUc = (uint64_t)OsLayout::GetProcessPeb(HostProc);
+                    }
+                    HostEth->Tcb.Teb = (PVOID)EnsureSyntheticUserTeb(Uc, Pid, 8ULL, PebUc);
+                }
             }
             Rec.Status = 0;
             Rec.Information = Pid;

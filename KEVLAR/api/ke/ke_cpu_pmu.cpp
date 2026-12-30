@@ -4,6 +4,7 @@
 #include "api/ke/ke_timer.h"
 #include "api/ke/ke_sync.h"
 #include "api/ke/ke_misc.h"
+#include "api/ps/ps_process.h"
 #include "core/exec/timing_spoof.h"
 #include <cstdint>
 #include <cstring>
@@ -201,7 +202,9 @@ void h_KeReleaseSpinLockForDpc(PKSPIN_LOCK SpinLock, UCHAR OldIrql) {
 }
 
 PVOID h_PsGetCurrentThreadTeb() {
-    return nullptr; // System threads have no user-mode TEB.
+    uint64_t CurThrUc = UnicornThread::GetCurrentEthreadUc();
+    if (!CurThrUc) return nullptr;
+    return h_PsGetThreadTeb((_ETHREAD*)CurThrUc);
 }
 
 } // namespace

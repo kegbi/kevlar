@@ -8,6 +8,7 @@
 #include "core/loader/os_layout.h"
 #include "host/config/config.h"
 #include "api/mm/mm_mdl.h"
+#include "api/ps/ps_process.h"
 #include <Logger/Logger.h>
 #include <malloc.h>
 
@@ -283,6 +284,20 @@ static IoManager::DispatchResult DispatchDeviceIoControlSeh(
     Logger::Log("{CYN}IoManager::DispatchIoctl IOCTL=0x%08x Method=%u InLen=%u OutLen=%u TopDev=0x%llx Slots=%d -> 0x%llx{RESET}\n",
         IoControlCode, Method, InputLength, OutputLength, TopDevUc, (int)StackSlots, DispatchAddr);
 
+    uint64_t ReplayTebUc = 0;
+    const uint64_t CallerPid = ResolveReplayCallerPid();
+    uint64_t CallerPebUc = 0;
+    if (const auto* BaseEth = (const _ETHREAD*)UnicornMem::UcToHost(ETHREAD_BASE_UC)) {
+        if (BaseEth->Tcb.Process) {
+            if (const auto* BaseProc = (const _EPROCESS*)UnicornMem::UcToHost((uint64_t)BaseEth->Tcb.Process)) {
+                CallerPebUc = (uint64_t)OsLayout::GetProcessPeb(BaseProc);
+            }
+        }
+    }
+    if (IrpHost->RequestorMode == 1) {
+        ReplayTebUc = EnsureSyntheticUserTeb(UnicornEmu::PrimaryEngine, CallerPid, 8ULL, CallerPebUc);
+    }
+
     ThreadContext* DispatchThread = UnicornThread::CreateEx(
         DispatchAddr,
         TopDevUc,
@@ -322,6 +337,10 @@ static IoManager::DispatchResult DispatchDeviceIoControlSeh(
         return Result;
     }
     IrpHost->Tail.Overlay.Thread = (_ETHREAD*)DispatchThread->EthreadUcAddr;
+    if (ReplayTebUc && DispatchThread->EthreadHostPtr) {
+        EnsureSyntheticUserTeb(UnicornEmu::PrimaryEngine, CallerPid, DispatchThread->ThreadId, CallerPebUc);
+        DispatchThread->EthreadHostPtr->Tcb.Teb = (PVOID)ReplayTebUc;
+    }
 
     UnicornThread::Resume(DispatchThread);
 

@@ -31,7 +31,53 @@ PVOID h_PsGetProcessWow64Process(_EPROCESS* Process) {
 }
 
 static std::unordered_map<uint64_t, uint64_t> FakeThreadMap;
+static std::unordered_map<uint64_t, uint64_t> FakeTebByPid;
 static constexpr uint64_t THREAD_MAP_MISS = (uint64_t)-1;
+
+static uint64_t PopulateSyntheticUserTebLocked(uc_engine* Uc, uint64_t Pid, uint64_t Tid, uint64_t PebUc) {
+    if (!Uc) return 0;
+    const uint64_t Key = Pid ? Pid : 4ULL;
+    uint64_t TebUc = 0;
+    auto It = FakeTebByPid.find(Key);
+    if (It != FakeTebByPid.end() && It->second != 0 && UnicornMem::IsTracked(It->second)) {
+        TebUc = It->second;
+    } else {
+        void* Buf = _aligned_malloc(0x2000, 0x1000);
+        if (!Buf) return 0;
+        memset(Buf, 0, 0x2000);
+        TebUc = UnicornMem::AllocateUsermode(Uc, 0x2000, Buf);
+        if (!TebUc) {
+            _aligned_free(Buf);
+            return 0;
+        }
+        FakeTebByPid[Key] = TebUc;
+    }
+    if (auto* HostTeb = (uint8_t*)UnicornMem::UcToHost(TebUc)) {
+        *(uint64_t*)(HostTeb + 0x08) = 0x0000007F00100000ULL; // NtTib.StackBase
+        *(uint64_t*)(HostTeb + 0x10) = 0x0000007F000F0000ULL; // NtTib.StackLimit
+        *(uint64_t*)(HostTeb + 0x30) = TebUc;                 // NtTib.Self
+        *(uint64_t*)(HostTeb + 0x40) = Key;                   // ClientId.UniqueProcess
+        *(uint64_t*)(HostTeb + 0x48) = Tid ? Tid : 8ULL;      // ClientId.UniqueThread
+        if (PebUc != 0) {
+            *(uint64_t*)(HostTeb + 0x60) = PebUc;             // ProcessEnvironmentBlock
+        }
+    }
+    return TebUc;
+}
+
+uint64_t EnsureSyntheticUserTeb(uc_engine* Uc, uint64_t Pid, uint64_t Tid, uint64_t PebUc) {
+    if (!Uc) Uc = UnicornThread::GetCurrentEngine();
+    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
+    if (!Uc) return 0;
+    std::lock_guard<std::mutex> Lock(FakeProcessLock);
+    return PopulateSyntheticUserTebLocked(Uc, Pid, Tid, PebUc);
+}
+
+PVOID h_PsGetThreadTeb(_ETHREAD* Thread) {
+    if (!Thread) return nullptr;
+    auto* HostThread = UcPtr(Thread);
+    return HostThread ? HostThread->Tcb.Teb : nullptr;
+}
 
 NTSTATUS LookupThreadByThreadIdInternal(HANDLE ThreadId, PVOID* HostThread) {
     if (!HostThread)
@@ -401,6 +447,9 @@ static void EnsureSyntheticProcessList() {
                 uint64_t Apc1 = EthUc + offsetof(_ETHREAD, Tcb.ApcState.ApcListHead[1]);
                 HostEth->Tcb.ApcState.ApcListHead[1].Flink = (PLIST_ENTRY)Apc1;
                 HostEth->Tcb.ApcState.ApcListHead[1].Blink = (PLIST_ENTRY)Apc1;
+                if (uint64_t TebUc = PopulateSyntheticUserTebLocked(Uc, Pid, InitTid, Peb64Uc)) {
+                    HostEth->Tcb.Teb = (PVOID)TebUc;
+                }
                 FakeThreadMap[InitTid] = EthUc;
             }
         }

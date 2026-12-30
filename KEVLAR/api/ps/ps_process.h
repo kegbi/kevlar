@@ -38,6 +38,8 @@ NTSTATUS h_PsSetCreateThreadNotifyRoutine(PVOID NotifyRoutine);
 NTSTATUS h_PsSetLoadImageNotifyRoutine(PVOID NotifyRoutine);
 NTSTATUS h_PsLookupThreadByThreadId(HANDLE ThreadId, PVOID* Thread);
 HANDLE h_PsGetThreadId(_ETHREAD* Thread);
+PVOID h_PsGetThreadTeb(_ETHREAD* Thread);
+uint64_t EnsureSyntheticUserTeb(uc_engine* Uc, uint64_t Pid, uint64_t Tid, uint64_t PebUc);
 HANDLE h_PsGetThreadProcessId(_ETHREAD* Thread);
 HANDLE h_PsGetThreadProcess(_ETHREAD* Thread);
 char* h_PsGetProcessImageFileName(_EPROCESS* Process);
