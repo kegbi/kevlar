@@ -1,0 +1,26 @@
+{
+  "name": "physical_workstation",
+  "os": {
+    "major": 10,
+    "minor": 0,
+    "build": 26100,
+    "ubr": 0,
+    "product_type": 1,
+    "suite_mask": 256
+  },
+  "cpu_vendor": "AuthenticAMD",
+  "cpu_brand": "Generic x64 8-Core Processor",
+  "hypervisor_present": false,
+  "smbios_manufacturer": "Example Vendor",
+  "smbios_product": "Example Workstation",
+  "bios_vendor": "Example UEFI BIOS",
+  "bios_version": "1.00",
+  "bios_date": "01/01/2025",
+  "smbios_version": "1.0",
+  "smbios_serial": "SN-000001",
+  "baseboard_product": "Example Baseboard",
+  "baseboard_serial": "BB-000001",
+  "cpuid_leaves": {
+    "0x1": [10744336, 526336, 1207575043, 395049983]
+  }
+}

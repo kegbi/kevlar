@@ -161,6 +161,15 @@ KEVLAR.exe <driver.sys> [options]
 
 ## Profiles (`--profile`)
 
+Sample profile and timing-model configs are bundled under `profiles/`:
+- [`profiles/physical_workstation.json`](profiles/physical_workstation.json) — bare-metal Windows 11 24H2 (`10.0.26100`) workstation baseline (`hypervisor_present: false`).
+- [`profiles/vm_guest.json`](profiles/vm_guest.json) — KVM/QEMU Windows 10 22H2 (`10.0.19045`) VM guest (`hypervisor_present: true`, `hypervisor_vendor: "KVMKVMKVM"`).
+- [`profiles/timing_models.json`](profiles/timing_models.json) — paired CPUID/RDTSC timing models (`physical_workstation` vs `vm_guest`) for `--timing-model`.
+
+```text
+KEVLAR.exe driver.sys --profile profiles/physical_workstation.json --timing-model profiles/timing_models.json
+```
+
 Profiles are strictly parsed as RFC-8259 JSON (`MiniJson`) and customize OS version, CPUID leaves/subleaves, CPU vendor/brand strings, hypervisor visibility, and SMBIOS/firmware metadata:
 
 ```json
@@ -178,7 +187,7 @@ Profiles are strictly parsed as RFC-8259 JSON (`MiniJson`) and customize OS vers
   "cpu_brand": "Generic x64 8-Core Processor",
   "hypervisor_present": false,
   "smbios_manufacturer": "Example Vendor",
-  "smbios_product": "Example Board",
+  "smbios_product": "Example Workstation",
   "bios_vendor": "Example UEFI BIOS",
   "bios_version": "1.00",
   "bios_date": "01/01/2025",
@@ -187,7 +196,7 @@ Profiles are strictly parsed as RFC-8259 JSON (`MiniJson`) and customize OS vers
   "baseboard_product": "Example Baseboard",
   "baseboard_serial": "BB-000001",
   "cpuid_leaves": {
-    "0x1": [10744336, 16777216, 2147024895, 395049983]
+    "0x1": [10744336, 526336, 1207575043, 395049983]
   }
 }
 ```

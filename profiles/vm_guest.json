@@ -1,0 +1,27 @@
+{
+  "name": "vm_guest",
+  "os": {
+    "major": 10,
+    "minor": 0,
+    "build": 19045,
+    "ubr": 0,
+    "product_type": 1,
+    "suite_mask": 256
+  },
+  "cpu_vendor": "GenuineIntel",
+  "cpu_brand": "Generic x64 Virtual CPU",
+  "hypervisor_present": true,
+  "hypervisor_vendor": "KVMKVMKVM",
+  "smbios_manufacturer": "QEMU",
+  "smbios_product": "Standard PC (Q35 + ICH9, 2009)",
+  "bios_vendor": "SeaBIOS",
+  "bios_version": "1.16.0",
+  "bios_date": "04/01/2014",
+  "smbios_version": "pc-q35-8.2",
+  "smbios_serial": "VM-000001",
+  "baseboard_product": "Q35 Virtual Board",
+  "baseboard_serial": "VMBB-000001",
+  "cpuid_leaves": {
+    "0x1": [591593, 264192, 3355058691, 395049983]
+  }
+}

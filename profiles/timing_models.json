@@ -1,0 +1,26 @@
+{
+  "profiles": [
+    {
+      "profile_name": "physical_workstation",
+      "kind": "physical",
+      "cpuid_cycles_mean": 110.0,
+      "cpuid_cycles_std": 15.0,
+      "rdtsc_delta_mean": 32.0,
+      "rdtsc_delta_std": 8.0,
+      "tsc_hz": 3600000000.0,
+      "qpc_hz": 10000000.0,
+      "tsc_to_qpc_ratio": 360.0
+    },
+    {
+      "profile_name": "vm_guest",
+      "kind": "vm",
+      "cpuid_cycles_mean": 1450.0,
+      "cpuid_cycles_std": 250.0,
+      "rdtsc_delta_mean": 180.0,
+      "rdtsc_delta_std": 45.0,
+      "tsc_hz": 3000000000.0,
+      "qpc_hz": 10000000.0,
+      "tsc_to_qpc_ratio": 300.0
+    }
+  ]
+}
