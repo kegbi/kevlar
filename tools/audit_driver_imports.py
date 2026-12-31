@@ -12,7 +12,10 @@ import struct
 import sys
 from typing import Any
 
-import pefile
+try:
+    import pefile
+except ImportError:  # pragma: no cover
+    pefile = None
 
 DEFAULT_SYSTEM_MODULES = (
     ("ntoskrnl.exe", "ntoskrnl.exe"),
@@ -66,42 +69,155 @@ def collect_kevlar_providers(kevlar_src: pathlib.Path) -> set[str]:
     return names
 
 
+def _parse_pe_layout(data: bytes) -> tuple[bool, int, list[tuple[int, int]], Any] | None:
+    """Parse minimal PE32/PE32+ header layout (data directories + RVA-to-file-offset mapper)."""
+    n = len(data)
+    if n < 0x40 or data[:2] != b"MZ":
+        return None
+    e_lfanew = struct.unpack_from("<i", data, 0x3C)[0]
+    if e_lfanew < 0 or e_lfanew + 24 > n or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return None
+    _, num_secs, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, e_lfanew + 4)
+    opt_off = e_lfanew + 24
+    if opt_off + opt_sz > n or opt_sz < 0x60:
+        return None
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x020B:
+        is_pe64 = True
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+        num_dirs_off, dirs_off = opt_off + 108, opt_off + 112
+    elif magic == 0x010B:
+        is_pe64 = False
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        num_dirs_off, dirs_off = opt_off + 92, opt_off + 96
+    else:
+        return None
+    num_dirs = struct.unpack_from("<I", data, num_dirs_off)[0] if num_dirs_off + 4 <= opt_off + opt_sz else 0
+    max_dirs = min(num_dirs, max(0, (opt_off + opt_sz - dirs_off) // 8), 16)
+    dirs = [struct.unpack_from("<II", data, dirs_off + i * 8) for i in range(max_dirs)]
+    sec_off = opt_off + opt_sz
+    secs: list[tuple[int, int, int]] = []
+    for i in range(num_secs):
+        so = sec_off + i * 40
+        if so + 40 > n:
+            break
+        vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, so + 8)
+        span = rsize if vsize == 0 else max(vsize, rsize)
+        secs.append((va, va + span, rptr - va))
+
+    def rva2off(rva: int) -> int | None:
+        if rva < 0:
+            return None
+        for lo, hi, delta in secs:
+            if lo <= rva < hi:
+                off = rva + delta
+                return off if 0 <= off < n else None
+        return rva if rva < n else None
+
+    return is_pe64, image_base, dirs, rva2off
+
+
+def _read_cstr_at(data: bytes, off: int | None) -> str:
+    if off is None or off < 0 or off >= len(data):
+        return ""
+    end = data.find(b"\x00", off)
+    if end == -1:
+        end = len(data)
+    return data[off:end].decode("ascii", errors="ignore")
+
+
+def _read_thunk_imports(data: bytes, is_pe64: bool, rva2off: Any, thunk_rva: int) -> list[str]:
+    names: list[str] = []
+    step = 8 if is_pe64 else 4
+    ord_flag = (1 << 63) if is_pe64 else (1 << 31)
+    fmt = "<Q" if is_pe64 else "<I"
+    cur_rva = thunk_rva
+    seen_limit = 65536
+    for _ in range(seen_limit):
+        toff = rva2off(cur_rva)
+        if toff is None or toff + step > len(data):
+            break
+        val = struct.unpack_from(fmt, data, toff)[0]
+        if val == 0:
+            break
+        if val & ord_flag:
+            names.append(f"#{val & 0xFFFF}")
+        else:
+            ibn_off = rva2off(val & 0x7FFFFFFF)
+            if ibn_off is None or ibn_off + 2 >= len(data):
+                break
+            sym = _read_cstr_at(data, ibn_off + 2)
+            if sym:
+                names.append(sym)
+        cur_rva += step
+    return names
+
+
+def _read_pe_imports_pure(data: bytes) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Pure-stdlib PE32/PE32+ static & delay import parser matching pefile output."""
+    layout = _parse_pe_layout(data)
+    if layout is None:
+        return {}, {}
+    is_pe64, image_base, dirs, rva2off = layout
+    static_imports: dict[str, list[str]] = {}
+    delay_imports: dict[str, list[str]] = {}
+
+    if len(dirs) > 1 and dirs[1][0]:
+        imp_rva, imp_sz = dirs[1]
+        cur_rva = imp_rva
+        end_rva = imp_rva + imp_sz if imp_sz else imp_rva + 20 * 4096
+        while cur_rva + 20 <= end_rva:
+            doff = rva2off(cur_rva)
+            if doff is None or doff + 20 > len(data):
+                break
+            oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", data, doff)
+            if oft == 0 and name_rva == 0 and ft == 0:
+                break
+            dll = _read_cstr_at(data, rva2off(name_rva))
+            if dll:
+                thunk_rva = oft or ft
+                syms = _read_thunk_imports(data, is_pe64, rva2off, thunk_rva) if thunk_rva else []
+                static_imports.setdefault(dll, []).extend(syms)
+            cur_rva += 20
+
+    if len(dirs) > 13 and dirs[13][0]:
+        dimp_rva, dimp_sz = dirs[13]
+        cur_rva = dimp_rva
+        end_rva = dimp_rva + dimp_sz if dimp_sz else dimp_rva + 32 * 4096
+        while cur_rva + 32 <= end_rva:
+            doff = rva2off(cur_rva)
+            if doff is None or doff + 32 > len(data):
+                break
+            attrs, dll_ptr, _hmod, iat_ptr, int_ptr, _biat, _uiat, _ts = struct.unpack_from("<8I", data, doff)
+            if attrs == 0 and dll_ptr == 0 and int_ptr == 0 and iat_ptr == 0:
+                break
+            is_rva = (attrs & 1) != 0
+            dll_rva = dll_ptr if is_rva else (dll_ptr - image_base)
+            int_rva = (int_ptr if is_rva else (int_ptr - image_base)) if int_ptr else 0
+            iat_rva = (iat_ptr if is_rva else (iat_ptr - image_base)) if iat_ptr else 0
+            dll = _read_cstr_at(data, rva2off(dll_rva))
+            if dll:
+                thunk_rva = int_rva or iat_rva
+                syms = _read_thunk_imports(data, is_pe64, rva2off, thunk_rva) if thunk_rva else []
+                delay_imports.setdefault(dll, []).extend(syms)
+            cur_rva += 32
+
+    return static_imports, delay_imports
+
+
 def _read_pe64_export_names(path: pathlib.Path) -> list[str]:
     """Fast minimal PE64 export-name reader; falls back to pefile on unusual images."""
     try:
         data = path.read_bytes()
-        if len(data) < 0x40 or data[:2] != b"MZ":
+        layout = _parse_pe_layout(data)
+        if layout is None:
             return []
-        e_lfanew = struct.unpack_from("<i", data, 0x3C)[0]
-        if e_lfanew < 0 or e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
-            return []
-        _, num_secs, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, e_lfanew + 4)
-        opt_off = e_lfanew + 24
-        if opt_off + opt_sz > len(data) or opt_sz < 0x78:
-            return []
-        magic = struct.unpack_from("<H", data, opt_off)[0]
-        if magic != 0x020B:
+        is_pe64, _image_base, dirs, rva2off = layout
+        if not is_pe64:
             raise ValueError("not pe32+")
-        exp_rva, exp_sz = struct.unpack_from("<II", data, opt_off + 0x70)
-        if not exp_rva or not exp_sz:
+        if not dirs or not dirs[0][0] or not dirs[0][1]:
             return []
-        sec_off = opt_off + opt_sz
-        secs: list[tuple[int, int, int]] = []
-        for i in range(num_secs):
-            so = sec_off + i * 40
-            if so + 40 > len(data):
-                break
-            vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, so + 8)
-            secs.append((va, va + max(vsize, rsize), rptr - va))
-
-        def rva2off(rva: int) -> int | None:
-            for lo, hi, delta in secs:
-                if lo <= rva < hi:
-                    off = rva + delta
-                    return off if 0 <= off < len(data) else None
-            return rva if 0 <= rva < len(data) else None
-
-        eoff = rva2off(exp_rva)
+        eoff = rva2off(dirs[0][0])
         if eoff is None or eoff + 40 > len(data):
             return []
         num_names = struct.unpack_from("<I", data, eoff + 24)[0]
@@ -115,12 +231,13 @@ def _read_pe64_export_names(path: pathlib.Path) -> list[str]:
             soff = rva2off(nrva)
             if soff is None:
                 continue
-            end = data.find(b"\x00", soff)
-            if end == -1:
-                continue
-            out.append(data[soff:end].decode("ascii", errors="ignore"))
+            sym = _read_cstr_at(data, soff)
+            if sym:
+                out.append(sym)
         return out
     except Exception:
+        if pefile is None:
+            return []
         pe = pefile.PE(str(path), fast_load=True)
         try:
             pe.parse_data_directories(
@@ -185,18 +302,23 @@ def audit_driver(
     """Audit static imports, delay imports, and optional export strings against KEVLAR."""
     providers = collect_kevlar_providers(kevlar_src)
     raw = driver_path.read_bytes()
-    pe = pefile.PE(data=raw, fast_load=True)
     try:
-        pe.parse_data_directories(
-            directories=[
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
-            ]
-        )
-        static_imports = _extract_imports(pe, "DIRECTORY_ENTRY_IMPORT")
-        delay_imports = _extract_imports(pe, "DIRECTORY_ENTRY_DELAY_IMPORT")
-    finally:
-        pe.close()
+        static_imports, delay_imports = _read_pe_imports_pure(raw)
+    except Exception:
+        if pefile is None:
+            raise
+        pe = pefile.PE(data=raw, fast_load=True)
+        try:
+            pe.parse_data_directories(
+                directories=[
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                    pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
+                ]
+            )
+            static_imports = _extract_imports(pe, "DIRECTORY_ENTRY_IMPORT")
+            delay_imports = _extract_imports(pe, "DIRECTORY_ENTRY_DELAY_IMPORT")
+        finally:
+            pe.close()
 
     def _missing_from(import_map: dict[str, list[str]]) -> list[str]:
         gaps: list[str] = []

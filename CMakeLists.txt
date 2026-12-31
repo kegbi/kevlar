@@ -278,9 +278,13 @@ if(MSVC)
         KEVLAR/host/snapshot/kevlar_snapshot.cpp
     )
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    foreach(_lib IN ITEMS Logger SymParser PEMapper)
+        target_compile_options(${_lib} PRIVATE /EHsc /MP)
+    endforeach()
     target_compile_options(KEVLAR PRIVATE
+        /MP
         /wd4005
-        $<$<CONFIG:Release>:/Oi /Ot /Gy /GL>
+        $<$<CONFIG:Release>:/Oi /Ot /Gy /GL /arch:AVX2>
     )
     target_link_options(KEVLAR PRIVATE
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
@@ -301,6 +305,9 @@ add_executable(zydis_classifier
 )
 set_target_properties(zydis_classifier PROPERTIES OUTPUT_NAME zydis_vm_classifier)
 target_link_libraries(zydis_classifier PRIVATE ${KEVLAR_ZYDIS_TARGET})
+if(MSVC)
+    target_compile_options(zydis_classifier PRIVATE /EHsc /MP)
+endif()
 
 if(WIN32)
     add_custom_command(TARGET KEVLAR POST_BUILD
@@ -382,6 +389,9 @@ if(KEVLAR_BUILD_PDB_LAYOUT AND WIN32)
         add_executable(pdb_layout tools/pdb_layout/pdb_layout.cpp)
         target_include_directories(pdb_layout PRIVATE "${_KEVLAR_DIA_ROOT}/include")
         target_link_libraries(pdb_layout PRIVATE "${_KEVLAR_DIA_ROOT}/lib/amd64/diaguids.lib" ole32 oleaut32)
+        if(MSVC)
+            target_compile_options(pdb_layout PRIVATE /EHsc /MP)
+        endif()
         if(EXISTS "${_KEVLAR_DIA_ROOT}/bin/amd64/msdia140.dll")
             add_custom_command(TARGET pdb_layout POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
