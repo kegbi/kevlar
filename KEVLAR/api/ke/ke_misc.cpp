@@ -387,6 +387,8 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
             LocalPeerCtx.Running = true;
 
             DWORD PeerOsTid = GetCurrentThreadId();
+            UnicornThread::ScopedTlsContext TlsGuard(&LocalPeerCtx);
+            UnicornThread::ScopedActiveWorker WorkerGuard;
             {
                 std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
                 UnicornThread::ThreadMap[PeerOsTid] = &LocalPeerCtx;

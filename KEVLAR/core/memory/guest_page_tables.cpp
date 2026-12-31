@@ -17,18 +17,19 @@ std::unordered_map<uint64_t, ProcessHierarchy> gHierarchies;
 std::unordered_set<uint64_t> gDirectoryTablePages;
 std::unordered_map<uint64_t, PtFrameMeta> gPtFrames;
 
+std::atomic<uint64_t> gMappingTopologyEpoch{ 1 };
 std::mutex gSelfRefMapLock;
 std::unordered_map<uc_engine*, std::unordered_set<uint64_t>> gEngineSelfRefPages;
 std::atomic<bool> gHasAnyCr3Overrides{ false };
 std::atomic<uint64_t> gCr3OverrideEpoch{ 0 };
 uint64_t gHugeDirOverrideEpoch = 0;
 
-std::unordered_map<uint64_t, std::unordered_map<uint64_t, EnginePteOverride>> gCr3PteOverrides;
+std::unordered_map<uint64_t, std::map<uint64_t, EnginePteOverride>> gCr3PteOverrides;
 std::unordered_map<uint64_t, std::unordered_set<uint64_t>> gCr3Blocked2MbChunks;
 std::unordered_map<uint64_t, std::unordered_map<uint64_t, Huge1GbOverride>> gCr3Huge1GbOverrides;
 std::unordered_map<uint64_t, std::unordered_set<uint64_t>> gCr3Blocked512GbSlots;
 
-std::unordered_map<uc_engine*, std::unordered_map<uint64_t, EnginePteOverride>> gEngineAppliedOverrides;
+std::unordered_map<uc_engine*, std::map<uint64_t, EnginePteOverride>> gEngineAppliedOverrides;
 std::unordered_map<uc_engine*, uint64_t> gEngineAppliedHugeDirEpoch;
 
 std::atomic<bool> gHasPendingWriteThrough{ false };
@@ -342,20 +343,15 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
 
     if (!Present || RsvdInvalid) {
         {
+            const uint64_t ChunkEnd = TargetChunk2MbVa + 0x200000ULL;
             std::lock_guard<std::mutex> SGuard(gSelfRefMapLock);
             auto& OvMap = gCr3PteOverrides[ScopeKey];
-            for (auto It = OvMap.begin(); It != OvMap.end(); ) {
-                if (It->first >= TargetChunk2MbVa && It->first < TargetChunk2MbVa + 0x200000ULL)
-                    It = OvMap.erase(It);
-                else
-                    ++It;
+            for (auto It = OvMap.lower_bound(TargetChunk2MbVa); It != OvMap.end() && It->first < ChunkEnd; ) {
+                It = OvMap.erase(It);
             }
             auto& AppMap = gEngineAppliedOverrides[Uc];
-            for (auto It = AppMap.begin(); It != AppMap.end(); ) {
-                if (It->first >= TargetChunk2MbVa && It->first < TargetChunk2MbVa + 0x200000ULL)
-                    It = AppMap.erase(It);
-                else
-                    ++It;
+            for (auto It = AppMap.lower_bound(TargetChunk2MbVa); It != AppMap.end() && It->first < ChunkEnd; ) {
+                It = AppMap.erase(It);
             }
             gCr3Blocked2MbChunks[ScopeKey].insert(TargetChunk2MbVa);
             gHugeDirOverrideEpoch++;
@@ -454,8 +450,76 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
         }
     }
     if (HavePt) {
+        struct PendingPage {
+            uint64_t Va;
+            bool Present;
+            uint32_t Perms;
+            void* HostPage;
+        };
+        std::vector<PendingPage> Resolved;
+        Resolved.reserve(512u);
         for (uint64_t I = 0; I < 512ULL; ++I) {
-            ApplyPteValueToEngine(Uc, TargetChunk2MbVa + (I << 12), PtEntries[I]);
+            const uint64_t PageVa = TargetChunk2MbVa + (I << 12);
+            if (IsProtectedEmulatorPage(PageVa))
+                continue;
+            const uint64_t NewPte = PtEntries[I];
+            if ((NewPte & 1ULL) == 0) {
+                Resolved.push_back({ PageVa, false, UC_PROT_NONE, nullptr });
+                continue;
+            }
+            const uint64_t NewPa = NewPte & kPtePfnMask;
+            void* NewHostPage = ProcessVmManager::ResolvePhysAddrToHostPtr(NewPa);
+            if (!NewHostPage && ProcessVmManager::IsPhysicalAddressInRam(NewPa)) {
+                NewHostPage = ProcessVmManager::EnsureSpecificPhysicalPage(NewPa);
+            }
+            if (!NewHostPage)
+                continue;
+            uint32_t NewPerms = UC_PROT_READ;
+            if ((NewPte & 2ULL) != 0) NewPerms |= UC_PROT_WRITE;
+            if ((NewPte & (1ULL << 63)) == 0) NewPerms |= UC_PROT_EXEC;
+            Resolved.push_back({ PageVa, true, NewPerms, NewHostPage });
+        }
+        if (!Resolved.empty()) {
+            {
+                std::lock_guard<std::mutex> SGuard(gSelfRefMapLock);
+                auto& OvMap = gCr3PteOverrides[ScopeKey];
+                auto& Applied = gEngineAppliedOverrides[Uc];
+                for (const auto& P : Resolved) {
+                    EnginePteOverride Ov{ P.Present, P.Perms, P.HostPage };
+                    OvMap[P.Va] = Ov;
+                    Applied[P.Va] = Ov;
+                }
+                gHasAnyCr3Overrides.store(true, std::memory_order_release);
+                gCr3OverrideEpoch.fetch_add(1, std::memory_order_acq_rel);
+            }
+            std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+            for (size_t I = 0; I < Resolved.size(); ) {
+                const auto& First = Resolved[I];
+                size_t Run = 1;
+                while (I + Run < Resolved.size()) {
+                    const auto& Next = Resolved[I + Run];
+                    if (Next.Va != First.Va + ((uint64_t)Run << 12) ||
+                        Next.Present != First.Present ||
+                        Next.Perms != First.Perms) {
+                        break;
+                    }
+                    if (First.Present &&
+                        (uint8_t*)Next.HostPage != (uint8_t*)First.HostPage + ((uint64_t)Run << 12)) {
+                        break;
+                    }
+                    ++Run;
+                }
+                const uint64_t Span = (uint64_t)Run << 12;
+                if (uc_mem_unmap(Uc, First.Va, Span) != UC_ERR_OK) {
+                    for (size_t K = 0; K < Run; ++K)
+                        uc_mem_unmap(Uc, First.Va + ((uint64_t)K << 12), 0x1000ULL);
+                }
+                if (First.Present) {
+                    uc_mem_map_ptr(Uc, First.Va, Span, First.Perms, First.HostPage);
+                }
+                I += Run;
+            }
+            uc_ctl_remove_cache(Uc, TargetChunk2MbVa, TargetChunk2MbVa + 0x200000ULL);
         }
     }
 }
@@ -484,10 +548,23 @@ void EnsureHierarchyForProcess(uint64_t Cr3, uint64_t OwnerProcUc) {
     if (!OwnerProcUc)
         OwnerProcUc = (Cr3Phys == 0x1AD000ULL) ? EPROCESS_BASE_UC : ProcessVmManager::GetCurrentProcessSpaceUc();
 
-    std::vector<detail::RawVaRange> Ranges;
-    detail::CollectMappedVaRangesOutsideLock(OwnerProcUc, Ranges);
+    const uint64_t CurTopoEpoch = gMappingTopologyEpoch.load(std::memory_order_acquire);
     uint64_t LowPhysEnd = 0, HighPhysEnd = 0;
     ProcessVmManager::GetAllocatedPhysRanges(LowPhysEnd, HighPhysEnd);
+    {
+        std::lock_guard<std::mutex> Lock(gPtMutex);
+        auto It = gHierarchies.find(Cr3Phys);
+        if (It != gHierarchies.end() && It->second.Pml4Host &&
+            It->second.LastEnsuredTopologyEpoch == CurTopoEpoch &&
+            It->second.LastEnsuredPhysLowEnd == LowPhysEnd &&
+            It->second.LastEnsuredPhysHighEnd == HighPhysEnd &&
+            (OwnerProcUc == EPROCESS_BASE_UC || It->second.OwnerProcUc == OwnerProcUc)) {
+            return;
+        }
+    }
+
+    std::vector<detail::RawVaRange> Ranges;
+    detail::CollectMappedVaRangesOutsideLock(OwnerProcUc, Ranges);
 
     std::lock_guard<std::mutex> Lock(gPtMutex);
     ProcessHierarchy& H = detail::EnsureProcessRootLocked(Cr3Phys, OwnerProcUc);
@@ -506,6 +583,9 @@ void EnsureHierarchyForProcess(uint64_t Cr3, uint64_t OwnerProcUc) {
         }
     }
     detail::EnsurePfnDatabaseChunksLocked(H, LowPhysEnd, HighPhysEnd);
+    H.LastEnsuredTopologyEpoch = CurTopoEpoch;
+    H.LastEnsuredPhysLowEnd = LowPhysEnd;
+    H.LastEnsuredPhysHighEnd = HighPhysEnd;
 }
 
 void SyncForPhysicalSpan(uint64_t PhysAddr, uint64_t SpanBytes) {
@@ -561,6 +641,7 @@ void SyncForPhysicalSpan(uint64_t PhysAddr, uint64_t SpanBytes) {
 void NotifyVaRangeChanged(uint64_t StartVa, uint64_t EndVa) {
     if (EndVa <= StartVa || IsSelfRefVa(StartVa) || IsPfnDatabaseVa(StartVa))
         return;
+    gMappingTopologyEpoch.fetch_add(1, std::memory_order_acq_rel);
     const uint64_t LoPage = StartVa & ~0xFFFULL;
     const uint64_t HiPage = PAGE_ALIGN_UP(EndVa);
     const uint64_t HiLast = (HiPage > LoPage) ? (HiPage - 1ULL) : LoPage;
@@ -570,13 +651,9 @@ void NotifyVaRangeChanged(uint64_t StartVa, uint64_t EndVa) {
         bool ErasedDir = false;
         for (auto& [Scope, OvMap] : gCr3PteOverrides) {
             (void)Scope;
-            for (auto It = OvMap.begin(); It != OvMap.end(); ) {
-                if (It->first >= LoPage && It->first <= HiLast) {
-                    It = OvMap.erase(It);
-                    ErasedAny = true;
-                } else {
-                    ++It;
-                }
+            for (auto It = OvMap.lower_bound(LoPage); It != OvMap.end() && It->first <= HiLast; ) {
+                It = OvMap.erase(It);
+                ErasedAny = true;
             }
         }
         for (auto& [Scope, Blocked2Mb] : gCr3Blocked2MbChunks) {
@@ -626,41 +703,25 @@ void NotifyVaRangeChanged(uint64_t StartVa, uint64_t EndVa) {
         return;
 
     if (StartVa >= 0xFFFF800000000000ULL) {
-        auto FirstH = gHierarchies.begin();
         for (uint64_t C = LoChunk; C <= HiChunk; ++C) {
-            if (!gSharedKernelChunkPts.count(C) && FirstH != gHierarchies.end() && FirstH->second.Pml4Host) {
-                detail::EnsurePtFor2MbChunkLocked(FirstH->second, 0xFFFF000000000000ULL | (C << 21));
-            }
             auto KIt = gSharedKernelChunkPts.find(C);
             if (KIt == gSharedKernelChunkPts.end()) continue;
             auto FIt = gPtFrames.find(KIt->second);
-            if (FIt != gPtFrames.end()) {
-                if (!FIt->second.Populated) {
-                    PopulatePtFrameRangeLocked(FIt->second, FIt->second.ChunkVaBase, FIt->second.ChunkVaBase + 0x200000ULL);
-                } else {
-                    PopulatePtFrameRangeLocked(FIt->second, StartVa, EndVa);
-                }
+            if (FIt != gPtFrames.end() && FIt->second.Populated) {
+                PopulatePtFrameRangeLocked(FIt->second, StartVa, EndVa);
             }
         }
         return;
     }
 
-    const uint64_t CurOwner = ProcessVmManager::GetCurrentProcessSpaceUc();
     for (auto& [Cr3Pa, H] : gHierarchies) {
         (void)Cr3Pa;
         for (uint64_t C = LoChunk; C <= HiChunk; ++C) {
-            if (!H.ChunkToPtPa.count(C) && H.Pml4Host && (H.OwnerProcUc == CurOwner || H.OwnerProcUc == EPROCESS_BASE_UC)) {
-                detail::EnsurePtFor2MbChunkLocked(H, C << 21);
-            }
             auto UIt = H.ChunkToPtPa.find(C);
             if (UIt == H.ChunkToPtPa.end()) continue;
             auto FIt = gPtFrames.find(UIt->second);
-            if (FIt != gPtFrames.end()) {
-                if (!FIt->second.Populated) {
-                    PopulatePtFrameRangeLocked(FIt->second, FIt->second.ChunkVaBase, FIt->second.ChunkVaBase + 0x200000ULL);
-                } else {
-                    PopulatePtFrameRangeLocked(FIt->second, StartVa, EndVa);
-                }
+            if (FIt != gPtFrames.end() && FIt->second.Populated) {
+                PopulatePtFrameRangeLocked(FIt->second, StartVa, EndVa);
             }
         }
     }
@@ -767,6 +828,7 @@ void ResetAll() {
     gHierarchies.clear();
     gDirectoryTablePages.clear();
     gPtFrames.clear();
+    gMappingTopologyEpoch.fetch_add(1, std::memory_order_acq_rel);
     ResetPfnDatabaseLocked();
 }
 

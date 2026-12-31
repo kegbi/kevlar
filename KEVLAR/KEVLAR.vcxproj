@@ -72,7 +72,7 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
       <BasicRuntimeChecks>Default</BasicRuntimeChecks>
-      <ExceptionHandling>Async</ExceptionHandling>
+      <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <DisableSpecificWarnings>4005;%(DisableSpecificWarnings)</DisableSpecificWarnings>
@@ -101,7 +101,7 @@
       <OmitFramePointers>true</OmitFramePointers>
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <FloatingPointModel>Fast</FloatingPointModel>
-      <ExceptionHandling>Async</ExceptionHandling>
+      <ExceptionHandling>Sync</ExceptionHandling>
       <ControlFlowGuard>false</ControlFlowGuard>
       <DebugInformationFormat>None</DebugInformationFormat>
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
@@ -124,12 +124,16 @@
   <ItemGroup>
     <ClCompile Include="core\exec\unicorn_engine.cpp" />
     <ClCompile Include="core\exec\unicorn_engine_util.cpp" />
-    <ClCompile Include="core\exec\emulation_loop.cpp" />
+    <ClCompile Include="core\exec\emulation_loop.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\exec\timing_spoof.cpp" />
     <ClCompile Include="core\exec\module_mapper.cpp" />
     <ClCompile Include="core\exec\module_mapper_loader.cpp" />
     <ClCompile Include="core\exec\module_mapper_system.cpp" />
-    <ClCompile Include="core\exec\unicorn_hooks.cpp" />
+    <ClCompile Include="core\exec\unicorn_hooks.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\exec\unicorn_hooks_memfault.cpp" />
     <ClCompile Include="core\exec\unicorn_hooks_exception.cpp" />
     <ClCompile Include="core\exec\unicorn_hooks_portio.cpp" />
@@ -143,7 +147,9 @@
     <ClCompile Include="core\exec\insn_crypto.cpp" />
     <ClCompile Include="core\exec\insn_avx.cpp" />
     <ClCompile Include="core\exec\insn_avx_ext.cpp" />
-    <ClCompile Include="core\exec\insn_host_step.cpp" />
+    <ClCompile Include="core\exec\insn_host_step.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\exec\sse2_fastpath.cpp" />
     <ClCompile Include="core\exec\hash_fastpath.cpp" />
     <ClCompile Include="core\exception\seh_dispatch.cpp" />
@@ -151,10 +157,16 @@
     <ClCompile Include="core\exception\seh_unwind_helpers.cpp" />
     <ClCompile Include="core\diagnostics\diag_center.cpp" />
     <ClCompile Include="core\diagnostics\diag_center_resolver.cpp" />
-    <ClCompile Include="core\io\io_manager.cpp" />
+    <ClCompile Include="core\io\io_manager.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\io\ioctl_framing_xxtea.cpp" />
-    <ClCompile Include="core\io\irp_ioctl.cpp" />
-    <ClCompile Include="core\io\irp_readwrite.cpp" />
+    <ClCompile Include="core\io\irp_ioctl.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
+    <ClCompile Include="core\io\irp_readwrite.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\io\irp_async_pending.cpp" />
     <ClCompile Include="core\loader\environment.cpp" />
     <ClCompile Include="core\loader\kernel_structs.cpp" />
@@ -165,25 +177,33 @@
     <ClCompile Include="core\memory\guest_page_tables_huge.cpp" />
     <ClCompile Include="core\memory\guest_pfn_database.cpp" />
     <ClCompile Include="core\object\handle_manager.cpp" />
-    <ClCompile Include="core\process\unicorn_threading.cpp" />
+    <ClCompile Include="core\process\unicorn_threading.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\coverage\edge_coverage.cpp" />
     <ClCompile Include="core\diagnostics\exec_trace.cpp" />
     <ClCompile Include="core\registry\virtual_fs.cpp" />
     <ClCompile Include="core\debug\dbg_print.cpp" />
     <ClCompile Include="core\debug\dbg_misc.cpp" />
     <ClCompile Include="core\debug\dbg_render.cpp" />
-    <ClCompile Include="core\debug\dbg_bugcheck.cpp" />
+    <ClCompile Include="core\debug\dbg_bugcheck.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="core\debug\gdb_stub.cpp" />
     <ClCompile Include="core\debug\gdb_stub_rsp.cpp" />
     <ClCompile Include="core\debug\gdb_stub_commands.cpp" />
     <ClCompile Include="api\ke\ke_apc.cpp" />
     <ClCompile Include="api\ke\ke_affinity_bound.cpp" />
     <ClCompile Include="api\ke\ke_event.cpp" />
-    <ClCompile Include="api\ke\ke_timer.cpp" />
+    <ClCompile Include="api\ke\ke_timer.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\ke\ke_sync.cpp" />
     <ClCompile Include="api\ke\ke_misc.cpp" />
     <ClCompile Include="api\ke\ke_cpu_pmu.cpp" />
-    <ClCompile Include="api\ex\ex_pool.cpp" />
+    <ClCompile Include="api\ex\ex_pool.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\ex\ex_sync.cpp" />
     <ClCompile Include="api\ex\ex_pushlock.cpp" />
     <ClCompile Include="api\ex\ex_rundown_queue.cpp" />
@@ -200,7 +220,9 @@
     <ClCompile Include="api\mm\mm_virtual.cpp" />
     <ClCompile Include="api\mm\mm_pagable_verifier.cpp" />
     <ClCompile Include="api\mm\mm_ex_ext.cpp" />
-    <ClCompile Include="api\io\io_device.cpp" />
+    <ClCompile Include="api\io\io_device.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\io\io_dma_pofx.cpp" />
     <ClCompile Include="api\io\io_driver_ext.cpp" />
     <ClCompile Include="api\io\io_driver_info.cpp" />
@@ -217,10 +239,14 @@
     <ClCompile Include="api\io\flt_comm_and_context.cpp" />
     <ClCompile Include="api\io\flt_ecp_and_info.cpp" />
     <ClCompile Include="api\io\flt_pushlock_name.cpp" />
-    <ClCompile Include="api\nt\nt_query.cpp" />
+    <ClCompile Include="api\nt\nt_query.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\nt\nt_query_firmware.cpp" />
     <ClCompile Include="api\nt\nt_query_process.cpp" />
-    <ClCompile Include="api\nt\nt_file.cpp" />
+    <ClCompile Include="api\nt\nt_file.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\nt\nt_file_ops.cpp" />
     <ClCompile Include="api\nt\nt_registry.cpp" />
     <ClCompile Include="api\nt\nt_reg_notify.cpp" />
@@ -228,7 +254,9 @@
     <ClCompile Include="api\nt\nt_memory_phys.cpp" />
     <ClCompile Include="api\nt\nt_section.cpp" />
     <ClCompile Include="api\nt\nt_ktm.cpp" />
-    <ClCompile Include="api\ps\ps_process.cpp" />
+    <ClCompile Include="api\ps\ps_process.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="api\ps\ps_notify.cpp" />
     <ClCompile Include="api\ps\ps_silo_prefix.cpp" />
     <ClCompile Include="api\ps\se_token.cpp" />
@@ -267,7 +295,9 @@
     <ClCompile Include="host\main\kevlar_cli.cpp" />
     <ClCompile Include="host\main\kevlar_vreg_seed.cpp" />
     <ClCompile Include="host\config\mini_json.cpp" />
-    <ClCompile Include="host\snapshot\kevlar_snapshot.cpp" />
+    <ClCompile Include="host\snapshot\kevlar_snapshot.cpp">
+      <ExceptionHandling>Async</ExceptionHandling>
+    </ClCompile>
     <ClCompile Include="host\snapshot\kevlar_snapshot_v4.cpp" />
     <ClCompile Include="host\snapshot\kevlar_snapshot_trace.cpp" />
     <ClCompile Include="host\snapshot\kevlar_ioctl_replay.cpp" />

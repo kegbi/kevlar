@@ -55,6 +55,7 @@ inline uint16_t HashAddr16(uint64_t Addr) noexcept {
 struct ThreadState {
     uint64_t Epoch = 0;
     uint64_t LastBlock = 0;
+    uint16_t LastLoc = 0;
     std::unordered_map<EdgeKey, uint64_t, EdgeKeyHash> Edges;
     std::vector<uint8_t> Bitmap;
 
@@ -143,9 +144,9 @@ void RecordBlock(uint64_t Addr) {
     Ts.LastBlock = Addr;
     Ts.Edges[{ From, Addr }] += 1u;
 
-    const uint16_t PrevLoc = (uint16_t)(HashAddr16(From) >> 1);
     const uint16_t CurLoc = HashAddr16(Addr);
-    const size_t Idx = (size_t)((PrevLoc ^ CurLoc) & 0xFFFFu);
+    const size_t Idx = (size_t)((Ts.LastLoc ^ CurLoc) & 0xFFFFu);
+    Ts.LastLoc = (uint16_t)(CurLoc >> 1);
     if (Ts.Bitmap[Idx] < 255u) {
         Ts.Bitmap[Idx] = (uint8_t)(Ts.Bitmap[Idx] + 1u);
     }

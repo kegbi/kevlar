@@ -3,10 +3,11 @@
 #include <iosfwd>
 #include <unordered_map>
 #include <mutex>
+#include <shared_mutex>
 #include "include/ntoskrnl_struct.h"
 
 namespace HandleManager {
-    extern std::mutex HandleLock;
+    extern std::shared_mutex HandleLock;
     bool AddMap(uintptr_t, uintptr_t);
     void SetMap(uintptr_t, uintptr_t);
     uintptr_t RemoveMap(uintptr_t);

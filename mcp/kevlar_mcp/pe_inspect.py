@@ -1,6 +1,7 @@
 """Pure-Python PE64 static header, section, import, and export inspector."""
 from __future__ import annotations
 
+import mmap
 import struct
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,36 @@ def _rva_to_off(data: bytes, sections: list[dict[str, Any]], rva: int) -> int | 
     return None
 
 
-def _read_cstr(data: bytes, off: int, max_len: int = 256) -> str:
+def _make_rva_mapper(data: bytes | mmap.mmap, sections: list[dict[str, Any]]):
+    ranges = [
+        (s["virtual_address"], s["virtual_address"] + max(s["virtual_size"], s["raw_size"]), s["raw_pointer"] - s["virtual_address"])
+        for s in sections
+    ]
+    data_len = len(data)
+    last_lo = 0
+    last_hi = 0
+    last_delta = 0
+
+    def rva_to_off(rva: int) -> int | None:
+        nonlocal last_lo, last_hi, last_delta
+        if rva < 0:
+            return None
+        if last_lo <= rva < last_hi:
+            off = rva + last_delta
+            return off if 0 <= off < data_len else None
+        for lo, hi, delta in ranges:
+            if lo <= rva < hi:
+                last_lo, last_hi, last_delta = lo, hi, delta
+                off = rva + delta
+                return off if 0 <= off < data_len else None
+        if rva < data_len:
+            return rva
+        return None
+
+    return rva_to_off
+
+
+def _read_cstr(data: bytes | mmap.mmap, off: int, max_len: int = 256) -> str:
     if off < 0 or off >= len(data):
         return ""
     end = data.find(b"\x00", off, min(len(data), off + max_len))
@@ -36,10 +66,7 @@ def _read_cstr(data: bytes, off: int, max_len: int = 256) -> str:
     return data[off:end].decode("ascii", errors="replace")
 
 
-def inspect_pe64(path: str | Path) -> dict[str, Any]:
-    """Inspect a PE64 driver image without executing it."""
-    p = Path(path)
-    data = p.read_bytes()
+def _inspect_pe64_buf(p: Path, data: bytes | mmap.mmap) -> dict[str, Any]:
     if len(data) < 0x40 or data[:2] != b"MZ":
         return {"ok": False, "path": str(p), "error": "not_mz"}
 
@@ -99,10 +126,12 @@ def inspect_pe64(path: str | Path) -> dict[str, Any]:
             }
         )
 
+    rva_to_off = _make_rva_mapper(data, sections)
+
     export_rva, export_size = get_dir(0)
     export_count = 0
     if export_rva and export_size:
-        eoff = _rva_to_off(data, sections, export_rva)
+        eoff = rva_to_off(export_rva)
         if eoff is not None and eoff + 40 <= len(data):
             _, _, _, _, _, _, num_funcs, num_names = struct.unpack_from("<IIHHIIII", data, eoff)
             export_count = max(num_funcs, num_names)
@@ -110,7 +139,7 @@ def inspect_pe64(path: str | Path) -> dict[str, Any]:
     imports: dict[str, list[str]] = {}
     imp_rva, imp_size = get_dir(1)
     if imp_rva and imp_size:
-        ioff = _rva_to_off(data, sections, imp_rva)
+        ioff = rva_to_off(imp_rva)
         if ioff is not None:
             for idx in range(256):
                 desc = ioff + idx * 20
@@ -119,10 +148,10 @@ def inspect_pe64(path: str | Path) -> dict[str, Any]:
                 orig_first, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, desc)
                 if orig_first == 0 and name_rva == 0 and first_thunk == 0:
                     break
-                noff = _rva_to_off(data, sections, name_rva)
+                noff = rva_to_off(name_rva)
                 dll_name = _read_cstr(data, noff) if noff is not None else "<invalid>"
                 thunk_rva = orig_first or first_thunk
-                toff = _rva_to_off(data, sections, thunk_rva)
+                toff = rva_to_off(thunk_rva)
                 funcs: list[str] = []
                 if toff is not None:
                     for t in range(4096):
@@ -135,7 +164,7 @@ def inspect_pe64(path: str | Path) -> dict[str, Any]:
                         if val & (1 << 63):
                             funcs.append(f"ordinal:{val & 0xFFFF}")
                         else:
-                            hint_off = _rva_to_off(data, sections, int(val & 0xFFFFFFFF))
+                            hint_off = rva_to_off(int(val & 0xFFFFFFFF))
                             if hint_off is not None and hint_off + 2 < len(data):
                                 funcs.append(_read_cstr(data, hint_off + 2))
                 imports[dll_name] = funcs
@@ -170,3 +199,18 @@ def inspect_pe64(path: str | Path) -> dict[str, Any]:
         "imports": imports,
         "export_count": export_count,
     }
+
+
+def inspect_pe64(path: str | Path) -> dict[str, Any]:
+    """Inspect a PE64 driver image without executing it."""
+    p = Path(path)
+    try:
+        with p.open("rb") as f:
+            sz = f.seek(0, 2)
+            if sz == 0:
+                return _inspect_pe64_buf(p, b"")
+            f.seek(0)
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                return _inspect_pe64_buf(p, mm)
+    except (OSError, ValueError):
+        return _inspect_pe64_buf(p, p.read_bytes())

@@ -30,7 +30,7 @@ std::unordered_map<uc_engine*, uint64_t> gEngineXcr0;
 
 uint64_t GetSupportedXcr0Mask() {
     uint64_t Mask = 0x3ULL; // x87 | SSE
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
     if (Prof.Loaded) {
         uint64_t Key0D = (0x0DULL << 32);
         auto SubIt = Prof.CpuidSubLeaves.find(Key0D);
@@ -49,7 +49,7 @@ uint64_t GetSupportedXcr0Mask() {
 void GetSupportedPmuCounterLimits(uint32_t& OutMaxGp, uint32_t& OutMaxFixed) {
     OutMaxGp = 4u;
     OutMaxFixed = 3u;
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
     if (Prof.Loaded) {
         uint32_t Eax0A = 0, Edx0A = 0;
         bool Found = false;
@@ -102,6 +102,20 @@ bool ValidateAndEnsureGuestRange(uc_engine* Uc, uint64_t Addr, size_t Size, bool
     }
 
     const uint32_t ReqPerm = IsWrite ? UC_PROT_WRITE : UC_PROT_READ;
+    if (!UnicornMem::HasProtectionOverrides() &&
+        !GuestPageTables::HasAnyCr3Overrides() &&
+        !GuestPageTables::IsSelfRefVa(Addr) &&
+        !GuestPageTables::IsPfnDatabaseVa(Addr)) {
+        uint64_t AllocBase = 0, AllocSize = 0;
+        void* AllocHost = nullptr;
+        if (UnicornMem::FindAllocation(Addr, AllocBase, AllocHost, AllocSize) &&
+            AllocHost &&
+            EndAddr < AllocBase + AllocSize &&
+            !(Addr < GuestPageTables::kSelfRefWindowStart && EndAddr >= GuestPageTables::kSelfRefWindowStart) &&
+            !(Addr < GuestPageTables::kPfnDatabaseBaseVa && EndAddr >= GuestPageTables::kPfnDatabaseBaseVa)) {
+            return true;
+        }
+    }
     uint64_t PageStart = Addr & ~0xFFFULL;
     uint64_t PageEnd = EndAddr & ~0xFFFULL;
 

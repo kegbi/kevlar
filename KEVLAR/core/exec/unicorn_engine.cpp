@@ -69,7 +69,7 @@ namespace UnicornEmu {
         return State;
     }
 
-    volatile int64_t HookTimeAccumulated = 0;
+    std::atomic<int64_t> HookTimeAccumulated{ 0 };
     int64_t EmulationStartQpc = 0;
     int64_t EmulationStartSystemTime = 0;
     int64_t QpcFrequency = 0;
@@ -300,6 +300,7 @@ void UnicornEmu::Shutdown() {
 
     {
         std::unique_lock<std::shared_mutex> Guard(EngineLock);
+        ClearSentinelSlots();
         SentinelMap.clear();
         SentinelByKey.clear();
         NextSentinelAddr = SENTINEL_BASE_UC;
@@ -471,7 +472,6 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
         if (!KevlarGlobal::WatchRvas.empty()) {
             ExecTrace::InstallWatchRvaHooks(Uc, KevlarGlobal::WatchRvas);
         }
-        GdbStub::AttachEngine(Uc);
     }
 
     return Uc;

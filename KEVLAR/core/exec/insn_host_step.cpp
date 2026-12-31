@@ -214,13 +214,45 @@ public:
         return Dst;
     }
 
+    const uint8_t* GetOrPlaceRipRelSlot(
+        const std::array<uint8_t, kSlotSize>& KeyWithZeroDisp,
+        uint8_t InsnLen,
+        uint8_t DispOff)
+    {
+        auto It = RipRelCache_.find(KeyWithZeroDisp);
+        if (It != RipRelCache_.end()) {
+            return Slots_ + It->second * kSlotSize;
+        }
+        if (NextSlot_ >= kMaxSlots) {
+            return nullptr;
+        }
+        const size_t Idx = NextSlot_++;
+        uint8_t* Dst = Slots_ + Idx * kSlotSize;
+        std::array<uint8_t, kSlotSize> Patched = KeyWithZeroDisp;
+        const int64_t Target = reinterpret_cast<int64_t>(Scratch_);
+        const int64_t NextIp = reinterpret_cast<int64_t>(Dst + InsnLen);
+        const int32_t NewDisp = static_cast<int32_t>(Target - NextIp);
+        std::memcpy(Patched.data() + DispOff, &NewDisp, 4);
+        DWORD OldProt = 0;
+        if (!VirtualProtect(Slots_, kPageSize, PAGE_READWRITE, &OldProt)) {
+            return nullptr;
+        }
+        std::memcpy(Dst, Patched.data(), kSlotSize);
+        DWORD Unused = 0;
+        VirtualProtect(Slots_, kPageSize, PAGE_EXECUTE_READ, &Unused);
+        FlushInstructionCache(GetCurrentProcess(), Dst, kSlotSize);
+        RipRelCache_[KeyWithZeroDisp] = Idx;
+        return Dst;
+    }
+
 private:
     uint8_t* Base_ = nullptr;
     uint8_t* Slots_ = nullptr;
     uint8_t* Scratch_ = nullptr;
     TrampolineFn Trampoline_ = nullptr;
     std::map<std::array<uint8_t, kSlotSize>, size_t> Cache_;
-    size_t NextSlot_ = 1; // Slot 0 reserved for dynamically patched RIP-relative instructions.
+    std::map<std::array<uint8_t, kSlotSize>, size_t> RipRelCache_;
+    size_t NextSlot_ = 1; // Slot 0 reserved for fallback dynamically patched RIP-relative instructions.
     bool Ready_ = false;
     bool Failed_ = false;
 };
@@ -376,14 +408,34 @@ bool TryHostStepSimd(
     }
 
     alignas(32) HostStepFrame Frame{};
-    for (int I = 0; I < 16; ++I) {
-        uc_reg_read(Uc, UC_X86_REG_YMM0 + I, Frame.Ymm[I]);
-        uc_reg_read(Uc, kUcGprIds[I], &Frame.Gpr[I]);
-    }
-    uc_reg_read(Uc, UC_X86_REG_RFLAGS, &Frame.Rflags);
+    static int kReadRegIds[34] = {
+        UC_X86_REG_YMM0,  UC_X86_REG_YMM1,  UC_X86_REG_YMM2,  UC_X86_REG_YMM3,
+        UC_X86_REG_YMM4,  UC_X86_REG_YMM5,  UC_X86_REG_YMM6,  UC_X86_REG_YMM7,
+        UC_X86_REG_YMM8,  UC_X86_REG_YMM9,  UC_X86_REG_YMM10, UC_X86_REG_YMM11,
+        UC_X86_REG_YMM12, UC_X86_REG_YMM13, UC_X86_REG_YMM14, UC_X86_REG_YMM15,
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+        UC_X86_REG_RFLAGS, UC_X86_REG_MXCSR
+    };
     uint32_t Mxcsr = 0x1F80;
-    if (uc_reg_read(Uc, UC_X86_REG_MXCSR, &Mxcsr) != UC_ERR_OK) {
-        Mxcsr = 0x1F80;
+    void* ReadVals[34];
+    for (int I = 0; I < 16; ++I) {
+        ReadVals[I] = Frame.Ymm[I];
+        ReadVals[16 + I] = &Frame.Gpr[I];
+    }
+    ReadVals[32] = &Frame.Rflags;
+    ReadVals[33] = &Mxcsr;
+    if (uc_reg_read_batch(Uc, kReadRegIds, ReadVals, 34) != UC_ERR_OK) {
+        for (int I = 0; I < 16; ++I) {
+            uc_reg_read(Uc, UC_X86_REG_YMM0 + I, Frame.Ymm[I]);
+            uc_reg_read(Uc, kUcGprIds[I], &Frame.Gpr[I]);
+        }
+        uc_reg_read(Uc, UC_X86_REG_RFLAGS, &Frame.Rflags);
+        if (uc_reg_read(Uc, UC_X86_REG_MXCSR, &Mxcsr) != UC_ERR_OK) {
+            Mxcsr = 0x1F80;
+        }
     }
     // Preserve rounding/FTZ/DAZ bits, clear sticky flags, and keep SIMD FP exceptions masked
     // (Unicorn initializes MXCSR to 0x0, which would unmask host #XM exceptions).
@@ -432,25 +484,29 @@ bool TryHostStepSimd(
 
     const uint8_t* Slot = nullptr;
     if (IsRipRel) {
-        // Use slot index 0 for RIP-relative patched instructions under lock.
-        std::memset(SlotBytes.data() + Instr.length + 1, 0xCC, kSlotSize - Instr.length - 1);
-        uint8_t* DynSlot = gSlab.SlotsBase();
-        const int64_t Target = reinterpret_cast<int64_t>(gSlab.Scratch());
-        const int64_t NextIp = reinterpret_cast<int64_t>(DynSlot + Instr.length);
-        const int32_t NewDisp = static_cast<int32_t>(Target - NextIp);
         if (Instr.raw.disp.offset + 4 > Instr.length) {
             return false;
         }
-        std::memcpy(SlotBytes.data() + Instr.raw.disp.offset, &NewDisp, 4);
-        DWORD OldProt = 0;
-        if (!VirtualProtect(DynSlot, kPageSize, PAGE_READWRITE, &OldProt)) {
-            return false;
+        std::array<uint8_t, kSlotSize> ZeroDispKey = SlotBytes;
+        std::memset(ZeroDispKey.data() + Instr.raw.disp.offset, 0, 4);
+        Slot = gSlab.GetOrPlaceRipRelSlot(ZeroDispKey, Instr.length, Instr.raw.disp.offset);
+        if (!Slot) {
+            // Fallback to slot 0 if cache page is full.
+            uint8_t* DynSlot = gSlab.SlotsBase();
+            const int64_t Target = reinterpret_cast<int64_t>(gSlab.Scratch());
+            const int64_t NextIp = reinterpret_cast<int64_t>(DynSlot + Instr.length);
+            const int32_t NewDisp = static_cast<int32_t>(Target - NextIp);
+            std::memcpy(SlotBytes.data() + Instr.raw.disp.offset, &NewDisp, 4);
+            DWORD OldProt = 0;
+            if (!VirtualProtect(DynSlot, kPageSize, PAGE_READWRITE, &OldProt)) {
+                return false;
+            }
+            std::memcpy(DynSlot, SlotBytes.data(), kSlotSize);
+            DWORD Unused = 0;
+            VirtualProtect(DynSlot, kPageSize, PAGE_EXECUTE_READ, &Unused);
+            FlushInstructionCache(GetCurrentProcess(), DynSlot, kSlotSize);
+            Slot = DynSlot;
         }
-        std::memcpy(DynSlot, SlotBytes.data(), kSlotSize);
-        DWORD Unused = 0;
-        VirtualProtect(DynSlot, kPageSize, PAGE_EXECUTE_READ, &Unused);
-        FlushInstructionCache(GetCurrentProcess(), DynSlot, kSlotSize);
-        Slot = DynSlot;
     } else {
         Slot = gSlab.GetOrPlaceSlot(SlotBytes);
     }
@@ -469,13 +525,25 @@ bool TryHostStepSimd(
         return false;
     }
 
+    static int kWriteRegIds[32] = {
+        UC_X86_REG_YMM0,  UC_X86_REG_YMM1,  UC_X86_REG_YMM2,  UC_X86_REG_YMM3,
+        UC_X86_REG_YMM4,  UC_X86_REG_YMM5,  UC_X86_REG_YMM6,  UC_X86_REG_YMM7,
+        UC_X86_REG_YMM8,  UC_X86_REG_YMM9,  UC_X86_REG_YMM10, UC_X86_REG_YMM11,
+        UC_X86_REG_YMM12, UC_X86_REG_YMM13, UC_X86_REG_YMM14, UC_X86_REG_YMM15,
+        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+        /* skip RSP */  UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+        UC_X86_REG_RFLAGS
+    };
+    void* WriteVals[32];
+    int WIdx = 0;
+    for (int I = 0; I < 16; ++I) WriteVals[WIdx++] = Frame.Ymm[I];
     for (int I = 0; I < 16; ++I) {
-        uc_reg_write(Uc, UC_X86_REG_YMM0 + I, Frame.Ymm[I]);
-        if (I != 4) { // never clobber RSP
-            uc_reg_write(Uc, kUcGprIds[I], &Frame.Gpr[I]);
-        }
+        if (I != 4) WriteVals[WIdx++] = &Frame.Gpr[I];
     }
-    uc_reg_write(Uc, UC_X86_REG_RFLAGS, &Frame.Rflags);
+    WriteVals[WIdx++] = &Frame.Rflags;
+    uc_reg_write_batch(Uc, kWriteRegIds, WriteVals, WIdx);
     KevlarTelemetry::RecordHostStepSimd();
     return true;
 }

@@ -31,11 +31,12 @@ namespace GdbStub {
 
     struct ScopedGuestExec {
         uc_engine* Target;
-        explicit ScopedGuestExec(uc_engine* U) : Target(U) {
-            if (IsActive()) EnterGuestExec(Target);
+        bool WasActive;
+        explicit ScopedGuestExec(uc_engine* U) : Target(U), WasActive(IsActive()) {
+            if (WasActive) EnterGuestExec(Target);
         }
         ~ScopedGuestExec() {
-            if (Target) ExitGuestExec(Target);
+            if (Target && (WasActive || IsActive())) ExitGuestExec(Target);
         }
     };
 

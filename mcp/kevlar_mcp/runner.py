@@ -73,6 +73,8 @@ class ManagedRun:
     stderr_path: Path | None = None
     cancelled: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
+    _cached_summary: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    _summary_stat: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     def poll_status(self) -> str:
         if self.proc is not None and self.exit_code is None:
@@ -87,12 +89,20 @@ class ManagedRun:
         return "completed" if self.exit_code == 0 else "failed"
 
     def load_summary(self) -> dict[str, Any] | None:
-        if not self.summary_path.is_file():
-            return None
         try:
-            return json.loads(self.summary_path.read_text(encoding="utf-8", errors="replace"))
+            st = self.summary_path.stat()
+        except OSError:
+            return None
+        key = (st.st_mtime_ns, st.st_size)
+        if self._cached_summary is not None and self._summary_stat == key:
+            return self._cached_summary
+        try:
+            parsed = json.loads(self.summary_path.read_text(encoding="utf-8", errors="replace"))
         except (OSError, json.JSONDecodeError):
             return None
+        self._cached_summary = parsed
+        self._summary_stat = key
+        return parsed
 
     def to_dict(self, include_summary: bool = False) -> dict[str, Any]:
         status = self.poll_status()
@@ -253,7 +263,8 @@ class RunManager:
 
     def list_runs(self) -> dict[str, Any]:
         with self._lock:
-            items = [r.to_dict(include_summary=False) for r in self._runs.values()]
+            runs = list(self._runs.values())
+        items = [r.to_dict(include_summary=False) for r in runs]
         items.sort(key=lambda x: x["started_at"], reverse=True)
         return {"runs": items, "count": len(items)}
 
@@ -261,15 +272,37 @@ class RunManager:
         run = self._get(run_id)
         if not run.log_path.is_file():
             return {"run_id": run_id, "lines": [], "total_lines": 0, "exists": False}
-        lines = run.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
         start = max(0, int(offset_lines))
         limit = max(1, min(2000, int(max_lines)))
+        end = start + limit
+        out_lines: list[str] = []
+        total_lines = 0
+        last_ended_with_nl = True
+        with run.log_path.open("rb") as f:
+            while total_lines < end:
+                raw_line = f.readline()
+                if not raw_line:
+                    break
+                if total_lines >= start:
+                    out_lines.append(raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+                total_lines += 1
+                last_ended_with_nl = raw_line.endswith(b"\n")
+            if total_lines == end:
+                last_byte = b"\n" if last_ended_with_nl else b""
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_lines += chunk.count(b"\n")
+                    last_byte = chunk[-1:]
+                if last_byte and last_byte != b"\n":
+                    total_lines += 1
         return {
             "run_id": run_id,
             "exists": True,
-            "total_lines": len(lines),
+            "total_lines": total_lines,
             "offset_lines": start,
-            "lines": lines[start : start + limit],
+            "lines": out_lines,
         }
 
     def search_run_log(self, run_id: str, pattern: str, max_hits: int = 100) -> dict[str, Any]:

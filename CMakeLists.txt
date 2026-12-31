@@ -260,7 +260,40 @@ target_compile_definitions(KEVLAR PRIVATE
     _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS
 )
 if(MSVC)
-    target_compile_options(KEVLAR PRIVATE /EHa /wd4005)
+    set(KEVLAR_SEH_SOURCES
+        KEVLAR/api/ex/ex_pool.cpp
+        KEVLAR/api/io/io_device.cpp
+        KEVLAR/api/ke/ke_timer.cpp
+        KEVLAR/api/nt/nt_file.cpp
+        KEVLAR/api/nt/nt_query.cpp
+        KEVLAR/api/ps/ps_process.cpp
+        KEVLAR/core/debug/dbg_bugcheck.cpp
+        KEVLAR/core/exec/emulation_loop.cpp
+        KEVLAR/core/exec/insn_host_step.cpp
+        KEVLAR/core/exec/unicorn_hooks.cpp
+        KEVLAR/core/io/io_manager.cpp
+        KEVLAR/core/io/irp_ioctl.cpp
+        KEVLAR/core/io/irp_readwrite.cpp
+        KEVLAR/core/process/unicorn_threading.cpp
+        KEVLAR/host/snapshot/kevlar_snapshot.cpp
+    )
+    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    target_compile_options(KEVLAR PRIVATE
+        /wd4005
+        $<$<CONFIG:Release>:/Oi /Ot /Gy /GL>
+    )
+    target_link_options(KEVLAR PRIVATE
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+    )
+    foreach(_src IN LISTS KEVLAR_SOURCES)
+        if(_src MATCHES "\\.cpp$")
+            if(_src IN_LIST KEVLAR_SEH_SOURCES)
+                set_source_files_properties("${_src}" PROPERTIES COMPILE_OPTIONS "/EHa")
+            else()
+                set_source_files_properties("${_src}" PROPERTIES COMPILE_OPTIONS "/EHsc")
+            endif()
+        endif()
+    endforeach()
 endif()
 
 add_executable(zydis_classifier

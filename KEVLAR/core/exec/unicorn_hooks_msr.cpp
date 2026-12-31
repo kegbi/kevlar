@@ -69,16 +69,19 @@ bool IsCanonicalMsrVa(uint64_t Va) {
 }
 
 void GetEffectiveCpuVendorAndHv(bool& OutIsIntel, bool& OutIsAmd, bool& OutHvPresent) {
-    int HostLeaf0[4] = {};
-    __cpuid(HostLeaf0, 0);
-    char HostVendorBuf[13] = {};
-    memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
-    memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
-    memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
-    std::string EffVendor(HostVendorBuf, 12);
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
+    static const std::string sHostVendor = []() {
+        int HostLeaf0[4] = {};
+        __cpuid(HostLeaf0, 0);
+        char HostVendorBuf[13] = {};
+        memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
+        memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
+        memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
+        return std::string(HostVendorBuf, 12);
+    }();
+    std::string_view EffVendor = sHostVendor;
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
     if (Prof.Loaded && Prof.CpuVendor.size() >= 12) {
-        EffVendor = Prof.CpuVendor.substr(0, 12);
+        EffVendor = std::string_view(Prof.CpuVendor).substr(0, 12);
     } else if (UnicornEmu::IntelCpuSpoofEnabled) {
         EffVendor = "GenuineIntel";
     }

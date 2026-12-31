@@ -244,10 +244,13 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
         uint32_t SavedCount = 0;
         std::vector<std::pair<uint64_t, uint64_t>> SavedRanges;
         SavedRanges.reserve(Count);
+        std::sort(SavedRanges.begin(), SavedRanges.end());
         auto IsRangeCovered = [&SavedRanges](uint64_t SBegin, uint64_t SSize) -> bool {
             const uint64_t SEnd = SBegin + SSize;
-            for (const auto& R : SavedRanges) {
-                if (SBegin >= R.first && SEnd <= R.second) return true;
+            auto It = std::upper_bound(SavedRanges.begin(), SavedRanges.end(), std::make_pair(SBegin, UINT64_MAX));
+            if (It != SavedRanges.begin()) {
+                --It;
+                if (SBegin >= It->first && SEnd <= It->second) return true;
             }
             return false;
         };
@@ -260,16 +263,20 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
                 const uint64_t SliceSize = (Size - SliceOff > kSnapshotChunkSize) ? kSnapshotChunkSize : (Size - SliceOff);
                 std::vector<uint8_t> Buf((size_t)SliceSize, 0);
                 bool AnyPageOk = false;
-                for (uint64_t Off = 0; Off < SliceSize; ) {
-                    size_t Chunk = (size_t)((SliceSize - Off > 0x1000ULL) ? 0x1000ULL : (SliceSize - Off));
-                    uint64_t PageVa = SliceBegin + Off;
-                    if (PageVa >= 0xFFFFB00000000000ULL && PageVa < UnicornMem::NextPoolAddr &&
-                        !UnicornMem::UcToHost(PageVa) && !ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(PageVa)) {
+                if (SafeReadUcChunk(Uc, SliceBegin, Buf.data(), (size_t)SliceSize)) {
+                    AnyPageOk = true;
+                } else {
+                    for (uint64_t Off = 0; Off < SliceSize; ) {
+                        size_t Chunk = (size_t)((SliceSize - Off > 0x1000ULL) ? 0x1000ULL : (SliceSize - Off));
+                        uint64_t PageVa = SliceBegin + Off;
+                        if (PageVa >= 0xFFFFB00000000000ULL && PageVa < UnicornMem::NextPoolAddr &&
+                            !UnicornMem::UcToHost(PageVa) && !ProcessVmManager::ResolveProcessOrAliasVaToHostPtr(PageVa)) {
+                            Off += Chunk;
+                            continue;
+                        }
+                        if (SafeReadUcChunk(Uc, PageVa, Buf.data() + Off, Chunk)) AnyPageOk = true;
                         Off += Chunk;
-                        continue;
                     }
-                    if (SafeReadUcChunk(Uc, PageVa, Buf.data() + Off, Chunk)) AnyPageOk = true;
-                    Off += Chunk;
                 }
                 if (!AnyPageOk) continue;
                 char NameBuf[64] = {};
@@ -312,6 +319,7 @@ bool SaveSnapshot(uc_engine* Uc, const std::string& DirPath, bool AllowRemap) {
                 }
             }
         }
+        std::sort(SavedRanges.begin(), SavedRanges.end());
         Logger::Log("{GRN}[SNAPSHOT] Saved %u regions and %u devices to %s{RESET}\n", SavedCount, Hdr.DeviceCount, DirPath.c_str());
     }
 

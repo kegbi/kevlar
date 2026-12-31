@@ -859,11 +859,24 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
         }
         QueryPerformanceCounter(&T1);
         KevlarGlobal::IoctlWaitTimeoutMs = SavedTimeoutMs;
-        if (detail::g_DrvWriteWatch.Enabled && Op == "ioctl") {
-            for (uint64_t Rva = detail::g_DrvWriteWatch.LoRva; Rva + 8 <= detail::g_DrvWriteWatch.HiRva; Rva += 8) {
-                uint64_t Qv = 0;
-                if (uc_mem_read(Uc, DRIVER_BASE_UC + Rva, &Qv, 8) == UC_ERR_OK && Qv != 0)
-                    Logger::Log("[DRV_POST 0x%08x] drv+0x%llx = 0x%016llx\n", IoctlCode, Rva, Qv);
+        if (detail::g_DrvWriteWatch.Enabled && Op == "ioctl" && detail::g_DrvWriteWatch.HiRva > detail::g_DrvWriteWatch.LoRva) {
+            const uint64_t WatchSpan = detail::g_DrvWriteWatch.HiRva - detail::g_DrvWriteWatch.LoRva;
+            const size_t QwordCount = (size_t)(WatchSpan / 8);
+            if (QwordCount > 0 && QwordCount <= 0x10000) {
+                std::vector<uint64_t> DumpBuf(QwordCount, 0);
+                if (uc_mem_read(Uc, DRIVER_BASE_UC + detail::g_DrvWriteWatch.LoRva, DumpBuf.data(), QwordCount * 8) == UC_ERR_OK) {
+                    for (size_t Qi = 0; Qi < QwordCount; ++Qi) {
+                        if (DumpBuf[Qi] != 0)
+                            Logger::Log("[DRV_POST 0x%08x] drv+0x%llx = 0x%016llx\n",
+                                IoctlCode, detail::g_DrvWriteWatch.LoRva + Qi * 8, DumpBuf[Qi]);
+                    }
+                } else {
+                    for (uint64_t Rva = detail::g_DrvWriteWatch.LoRva; Rva + 8 <= detail::g_DrvWriteWatch.HiRva; Rva += 8) {
+                        uint64_t Qv = 0;
+                        if (uc_mem_read(Uc, DRIVER_BASE_UC + Rva, &Qv, 8) == UC_ERR_OK && Qv != 0)
+                            Logger::Log("[DRV_POST 0x%08x] drv+0x%llx = 0x%016llx\n", IoctlCode, Rva, Qv);
+                    }
+                }
             }
         }
         double ElapsedMs = (double)(T1.QuadPart - T0.QuadPart) * 1000.0 / (double)Freq.QuadPart;
@@ -880,16 +893,25 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
             Rec.HasOutputU32 = true;
             Rec.OutputU32 = (uint32_t)OutBuf[0] | ((uint32_t)OutBuf[1] << 8) | ((uint32_t)OutBuf[2] << 16) | ((uint32_t)OutBuf[3] << 24);
         }
+        static constexpr char kHexDigits[] = "0123456789abcdef";
+        auto AppendHexBytes = [](std::string& Out, const uint8_t* Data, size_t Len) {
+            const size_t OldSize = Out.size();
+            Out.resize(OldSize + Len * 2);
+            char* Dst = Out.data() + OldSize;
+            for (size_t I = 0; I < Len; ++I) {
+                const uint8_t B = Data[I];
+                Dst[I * 2] = kHexDigits[B >> 4];
+                Dst[I * 2 + 1] = kHexDigits[B & 0x0F];
+            }
+        };
         if (IsOutputOp && HasOutData && OutLen > 0) {
             ULONG HeadLen = (BytesRet > 0 && BytesRet < OutLen) ? BytesRet : OutLen;
             if (HeadLen > 32) HeadLen = 32;
-            char HexBuf[3] = {};
-            for (ULONG Hi = 0; Hi < HeadLen; Hi++) { sprintf_s(HexBuf, "%02x", OutBuf[Hi]); Rec.OutputHeadHex += HexBuf; }
+            AppendHexBytes(Rec.OutputHeadHex, OutBuf.data(), HeadLen);
         }
         if (Op == "ioctl" && DumpFullOutput && OutLen > 0) {
             ULONG FullLen = (OutLen > 4096) ? 4096 : OutLen;
-            char HexBuf[3] = {};
-            for (ULONG Fi = 0; Fi < FullLen; Fi++) { sprintf_s(HexBuf, "%02x", OutBuf[Fi]); Rec.OutputFullHex += HexBuf; }
+            AppendHexBytes(Rec.OutputFullHex, OutBuf.data(), FullLen);
         }
         if (Op == "ioctl" && !DumpOutputFile.empty() && OutLen > 0) {
             ULONG WriteLen = (BytesRet > 0 && BytesRet <= OutLen) ? BytesRet : OutLen;

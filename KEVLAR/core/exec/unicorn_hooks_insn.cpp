@@ -27,7 +27,7 @@ void UnicornEmu::Hooks::OnRdtsc(uc_engine* Uc, void* UserData) {
     if (DiagnosticHooksEnabled)
         uc_reg_read(Uc, UC_X86_REG_RIP, &Rip);
 
-    uint64_t BaseTsc = GetVirtualTscBase();
+    uint64_t BaseTsc = GetVirtualTscBaseAt(CurrentQpc.QuadPart);
 
     uint64_t EmulatedTsc = BaseTsc;
     bool UseTimingModel = false;
@@ -36,7 +36,7 @@ void UnicornEmu::Hooks::OnRdtsc(uc_engine* Uc, void* UserData) {
     double TmRdtscMean = 35.0;
     double TmRdtscStd = 15.0;
     if (!KevlarGlobal::TimingModelJsonPath.empty()) {
-        const auto Tm = KevlarTelemetry::GetTimingModelSnapshot();
+        const auto& Tm = KevlarTelemetry::GetTimingModelRef();
         if (Tm.Loaded) {
             UseTimingModel = true;
             TmCpuidMean = (Tm.CpuidCyclesMean >= 10.0) ? Tm.CpuidCyclesMean : 100.0;
@@ -170,7 +170,7 @@ void UnicornEmu::Hooks::OnRdtsc(uc_engine* Uc, void* UserData) {
     const int64_t HookPauseDelta = GetTotalHostPauseQpcTicks() - CurPauseQpc;
     const int64_t NetHookTicks = (ExitQpc.QuadPart - CurrentQpc.QuadPart) - (HookPauseDelta > 0 ? HookPauseDelta : 0);
     if (Uc == UnicornEmu::PrimaryEngine && NetHookTicks > 0) {
-        InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, NetHookTicks);
+        UnicornEmu::HookTimeAccumulated.fetch_add(NetHookTicks, std::memory_order_acq_rel);
     }
 }
 
@@ -399,13 +399,6 @@ void UnicornEmu::Hooks::OnHypervisorSharedPageRead(uc_engine* Uc, uc_mem_type Ty
         Ev.Base.Rip = Rip;
         Ev.Base.AccessType = ACCESS_READ;
         DiagCenter::Instance().ResolveVaToModule(Rip, Ev.Base.ModuleBase, Ev.Base.ModuleRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-        {
-            uint64_t TmpBase = 0;
-            uint32_t TmpRva = 0;
-            DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-            Ev.Base.ModuleBase = TmpBase;
-            Ev.Base.ModuleRva = TmpRva;
-        }
         Ev.Address = Addr;
         Ev.Offset = (uint32_t)Offset;
         Ev.Size = (uint32_t)Size;

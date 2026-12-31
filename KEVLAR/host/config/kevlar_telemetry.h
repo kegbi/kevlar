@@ -3,14 +3,72 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace KevlarTelemetry {
 
-struct ApiRecord { uint64_t Count = 0, FirstCallerRva = 0; bool IsStub = false; std::map<uint64_t, uint64_t> CallerCounts; };
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view Sv) const noexcept { return std::hash<std::string_view>{}(Sv); }
+    size_t operator()(const std::string& S) const noexcept { return std::hash<std::string_view>{}(S); }
+    size_t operator()(const char* S) const noexcept { return std::hash<std::string_view>{}(S ? S : ""); }
+};
+
+struct KstructKey {
+    std::string StructName;
+    uint64_t Offset = 0;
+    uint32_t Size = 0;
+    bool IsWrite = false;
+};
+
+struct KstructKeyView {
+    std::string_view StructName;
+    uint64_t Offset = 0;
+    uint32_t Size = 0;
+    bool IsWrite = false;
+};
+
+struct KstructKeyHash {
+    using is_transparent = void;
+    static size_t Mix(std::string_view Name, uint64_t Offset, uint32_t Size, bool IsWrite) noexcept {
+        size_t H = std::hash<std::string_view>{}(Name);
+        auto Combine = [&](size_t V) {
+            H ^= V + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+        };
+        Combine(std::hash<uint64_t>{}(Offset));
+        Combine((size_t)Size ^ (IsWrite ? 0x100000000ULL : 0ULL));
+        return H;
+    }
+    size_t operator()(const KstructKey& K) const noexcept { return Mix(K.StructName, K.Offset, K.Size, K.IsWrite); }
+    size_t operator()(const KstructKeyView& K) const noexcept { return Mix(K.StructName, K.Offset, K.Size, K.IsWrite); }
+};
+
+struct KstructKeyEq {
+    using is_transparent = void;
+    bool operator()(const KstructKey& A, const KstructKey& B) const noexcept {
+        return A.Offset == B.Offset && A.Size == B.Size && A.IsWrite == B.IsWrite && A.StructName == B.StructName;
+    }
+    bool operator()(const KstructKey& A, const KstructKeyView& B) const noexcept {
+        return A.Offset == B.Offset && A.Size == B.Size && A.IsWrite == B.IsWrite && A.StructName == B.StructName;
+    }
+    bool operator()(const KstructKeyView& A, const KstructKey& B) const noexcept {
+        return A.Offset == B.Offset && A.Size == B.Size && A.IsWrite == B.IsWrite && A.StructName == B.StructName;
+    }
+};
+
+struct ApiRecord {
+    uint64_t Count = 0, FirstCallerRva = 0;
+    bool IsStub = false;
+    std::array<std::pair<uint64_t, uint64_t>, 16> CallerCounts{};
+    uint8_t CallerCount = 0;
+};
 struct CpuidRecord { uint32_t Leaf = 0, SubLeaf = 0; uint64_t CallerRva = 0; uint32_t Eax = 0, Ebx = 0, Ecx = 0, Edx = 0; };
 struct RdmsrRecord { uint32_t Msr = 0; uint64_t CallerRva = 0; };
 struct DeviceRecord { uint64_t UcAddr = 0; std::string Name; uint32_t DeviceType = 0; };
@@ -62,11 +120,18 @@ struct State {
     uint64_t DriverUnloadAddr = 0;
     double ElapsedSeconds = 0.0;
     uint32_t SehCount = 0;
+    std::atomic<uint32_t> AtomicSehCount{0};
     std::atomic<uint64_t> HostStepSimdCount{0};
+    std::atomic<uint32_t> CpuidProbeCount{0};
+    std::atomic<uint32_t> RdmsrProbeCount{0};
+    std::atomic<uint64_t> ProfileVersion{1};
+    std::atomic<uint64_t> TimingModelVersion{1};
+    std::shared_ptr<const ProfileConfig> ProfilePtr = std::make_shared<const ProfileConfig>();
+    std::shared_ptr<const TimingModelConfig> TimingModelPtr = std::make_shared<const TimingModelConfig>();
     ProfileConfig Profile;
     TimingModelConfig TimingModel;
-    std::map<std::string, ApiRecord> ResolvedApis;
-    std::map<std::string, uint64_t> UnimplementedStubs;
+    std::unordered_map<std::string, ApiRecord, TransparentStringHash, std::equal_to<>> ResolvedApis;
+    std::unordered_map<std::string, uint64_t, TransparentStringHash, std::equal_to<>> UnimplementedStubs;
     std::vector<CpuidRecord> CpuidProbes;
     std::vector<RdmsrRecord> RdmsrProbes;
     std::vector<DeviceRecord> Devices;
@@ -78,7 +143,7 @@ struct State {
     std::vector<BbRingEntry> BbRing;
     size_t BbRingWriteIdx = 0;
     std::array<uint64_t, 18> FinalRegs{};
-    std::map<std::string, KstructAccessRecord> KstructAccesses;
+    std::unordered_map<KstructKey, KstructAccessRecord, KstructKeyHash, KstructKeyEq> KstructAccesses;
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -89,6 +154,8 @@ std::string WideToUtf8(const std::wstring& W);
 OsVersionConfig GetEffectiveOsVersion();
 ProfileConfig GetProfileSnapshot();
 TimingModelConfig GetTimingModelSnapshot();
+const ProfileConfig& GetProfileRef();
+const TimingModelConfig& GetTimingModelRef();
 void SetDriverMeta(const std::string& DriverPath, uint64_t DriverBase, uint64_t DriverEntryRva);
 std::string GetDriverPathSnapshot();
 void SetDriverEntryResult(bool Completed, uint64_t Status);
@@ -113,6 +180,7 @@ void RecordSeh();
 void RecordHostStepSimd();
 void RecordIoctlReplay(const IoctlReplayRecord& Rec);
 void RecordBb(uint64_t Rip, uint64_t Rva, uint32_t Size, uint32_t Capacity);
+void RecordBbBatch(const BbRingEntry* Entries, size_t Count, uint32_t Capacity);
 void RecordFinalRegs(const std::array<uint64_t, 18>& Regs);
 void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size, bool IsWrite, uint64_t Value, uint64_t CallerRva);
 

@@ -86,26 +86,39 @@ static std::string JsonEscape(const std::string& S) {
 
 static double CalcEntropy(const uint8_t* Data, size_t Len) {
     if (!Data || Len == 0) return 0.0;
-    uint64_t Freq[256] = {};
-    for (size_t I = 0; I < Len; I++) Freq[Data[I]]++;
+    uint64_t Freq0[256] = {};
+    uint64_t Freq1[256] = {};
+    uint64_t Freq2[256] = {};
+    uint64_t Freq3[256] = {};
+    size_t I = 0;
+    for (; I + 4 <= Len; I += 4) {
+        Freq0[Data[I]]++;
+        Freq1[Data[I + 1]]++;
+        Freq2[Data[I + 2]]++;
+        Freq3[Data[I + 3]]++;
+    }
+    for (; I < Len; I++) Freq0[Data[I]]++;
     double Ent = 0.0;
-    double N = (double)Len;
-    for (int I = 0; I < 256; I++) {
-        if (Freq[I] == 0) continue;
-        double P = (double)Freq[I] / N;
+    double InvN = 1.0 / (double)Len;
+    for (int B = 0; B < 256; B++) {
+        uint64_t C = Freq0[B] + Freq1[B] + Freq2[B] + Freq3[B];
+        if (C == 0) continue;
+        double P = (double)C * InvN;
         Ent -= P * std::log2(P);
     }
     return Ent;
 }
 
-static bool IsIndirectBranch(const ZydisDecodedInstruction& Ins, const ZydisDecodedOperand* Ops) {
-    if (Ins.mnemonic != ZYDIS_MNEMONIC_JMP && Ins.mnemonic != ZYDIS_MNEMONIC_CALL)
-        return false;
+static bool IsIndirectBranch(const ZydisDecoder* Decoder, const ZydisDecoderContext* Ctx,
+                             const ZydisDecodedInstruction& Ins) {
     if (Ins.operand_count_visible < 1) return false;
+    ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!ZYAN_SUCCESS(ZydisDecoderDecodeOperands(Decoder, Ctx, &Ins, Ops, Ins.operand_count_visible)))
+        return false;
     return Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER || Ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY;
 }
 
-static std::string ClassifySlice(
+static const char* ClassifySlice(
     uint64_t RawSize,
     double Entropy,
     uint64_t Decoded,
@@ -243,39 +256,53 @@ static BinaryReport AnalyzeBinary(const std::string& Path) {
                         WinStart = Pos;
                     }
                     ZydisDecodedInstruction Ins;
-                    ZydisDecodedOperand Ops[ZYDIS_MAX_OPERAND_COUNT];
-                    ZyanStatus St = ZydisDecoderDecodeFull(&Decoder, SecBytes + Pos, ScanLimit - Pos, &Ins, Ops);
+                    ZydisDecoderContext Ctx;
+                    ZyanStatus St = ZydisDecoderDecodeInstruction(&Decoder, &Ctx, SecBytes + Pos, ScanLimit - Pos, &Ins);
                     if (ZYAN_SUCCESS(St)) {
                         Sr.DecodedInsns++;
                         CurWin.DecodedInsns++;
                         uint32_t Rva = H.VirtualAddress + (uint32_t)Pos;
 
-                        if (IsIndirectBranch(Ins, Ops)) {
-                            Sr.IndirectJumpsCalls++;
-                            CurWin.IndirectBranches++;
-                        }
-                        if (Ins.mnemonic == ZYDIS_MNEMONIC_PUSH || Ins.mnemonic == ZYDIS_MNEMONIC_POP) {
+                        switch (Ins.mnemonic) {
+                        case ZYDIS_MNEMONIC_JMP:
+                        case ZYDIS_MNEMONIC_CALL:
+                            if (IsIndirectBranch(&Decoder, &Ctx, Ins)) {
+                                Sr.IndirectJumpsCalls++;
+                                CurWin.IndirectBranches++;
+                            }
+                            break;
+                        case ZYDIS_MNEMONIC_PUSH:
+                        case ZYDIS_MNEMONIC_POP:
                             Sr.StackOps++;
                             CurWin.StackOps++;
-                        }
-                        if (Ins.mnemonic == ZYDIS_MNEMONIC_PUSHFQ || Ins.mnemonic == ZYDIS_MNEMONIC_POPFQ) {
+                            break;
+                        case ZYDIS_MNEMONIC_PUSHFQ:
+                        case ZYDIS_MNEMONIC_POPFQ:
                             Sr.FlagStackOps++;
                             CurWin.FlagStackOps++;
-                        }
-                        if (Ins.mnemonic == ZYDIS_MNEMONIC_XOR || Ins.mnemonic == ZYDIS_MNEMONIC_NOT ||
-                            Ins.mnemonic == ZYDIS_MNEMONIC_NEG || Ins.mnemonic == ZYDIS_MNEMONIC_AND ||
-                            Ins.mnemonic == ZYDIS_MNEMONIC_OR  || Ins.mnemonic == ZYDIS_MNEMONIC_ROL ||
-                            Ins.mnemonic == ZYDIS_MNEMONIC_ROR) {
+                            break;
+                        case ZYDIS_MNEMONIC_XOR:
+                        case ZYDIS_MNEMONIC_NOT:
+                        case ZYDIS_MNEMONIC_NEG:
+                        case ZYDIS_MNEMONIC_AND:
+                        case ZYDIS_MNEMONIC_OR:
+                        case ZYDIS_MNEMONIC_ROL:
+                        case ZYDIS_MNEMONIC_ROR:
                             Sr.BitwiseOps++;
                             CurWin.BitwiseOps++;
-                        }
-                        if (Ins.mnemonic == ZYDIS_MNEMONIC_CPUID || Ins.mnemonic == ZYDIS_MNEMONIC_RDTSC ||
-                            Ins.mnemonic == ZYDIS_MNEMONIC_RDTSCP || Ins.mnemonic == ZYDIS_MNEMONIC_RDMSR ||
-                            Ins.mnemonic == ZYDIS_MNEMONIC_VMCALL) {
+                            break;
+                        case ZYDIS_MNEMONIC_CPUID:
+                        case ZYDIS_MNEMONIC_RDTSC:
+                        case ZYDIS_MNEMONIC_RDTSCP:
+                        case ZYDIS_MNEMONIC_RDMSR:
+                        case ZYDIS_MNEMONIC_VMCALL:
                             if (Sr.SpecialSites.size() < 128) {
                                 const char* MnStr = ZydisMnemonicGetString(Ins.mnemonic);
                                 Sr.SpecialSites.push_back({ Rva, MnStr ? MnStr : "unknown" });
                             }
+                            break;
+                        default:
+                            break;
                         }
                         Pos += Ins.length ? Ins.length : 1;
                     } else {

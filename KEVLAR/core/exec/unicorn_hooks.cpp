@@ -15,6 +15,7 @@
 #include "host/config/kevlar_telemetry.h"
 #include <SymParser/symparser.hpp>
 #include <intrin.h>
+#include <unordered_set>
 
 std::atomic<int> DrvObjReadCount{0};
 
@@ -26,6 +27,43 @@ static bool UcReadU64(uc_engine* Uc, uint64_t UcAddr, uint64_t& Out) {
     }
     uc_err Err = uc_mem_read(Uc, UcAddr, &Out, 8);
     return Err == UC_ERR_OK;
+}
+
+static bool UcReadApiFrame(uc_engine* Uc, uint64_t Rsp, uint64_t& OutRetRip, uint64_t (&OutArgs)[12]) {
+    // [RSP] = RetRip, [RSP+0x28 .. RSP+0x88) = 12 stack args (136 bytes total)
+    static constexpr size_t kFrameSize = 0x28 + 12 * 8;
+    uint64_t Base = 0, AllocSize = 0;
+    void* Host = nullptr;
+    if (UnicornMem::FindAllocation(Rsp, Base, Host, AllocSize) && Host &&
+        (Rsp - Base) + kFrameSize <= AllocSize) {
+        const uint8_t* P = static_cast<const uint8_t*>(Host) + (Rsp - Base);
+        memcpy(&OutRetRip, P, 8);
+        memcpy(OutArgs, P + 0x28, 12 * 8);
+        return true;
+    }
+    uint8_t Buf[kFrameSize] = {};
+    if (uc_mem_read(Uc, Rsp, Buf, kFrameSize) == UC_ERR_OK) {
+        memcpy(&OutRetRip, Buf, 8);
+        memcpy(OutArgs, Buf + 0x28, 12 * 8);
+        return true;
+    }
+    OutRetRip = 0;
+    UcReadU64(Uc, Rsp, OutRetRip);
+    for (int I = 0; I < 12; ++I) {
+        OutArgs[I] = 0;
+        UcReadU64(Uc, Rsp + 0x28 + I * 8, OutArgs[I]);
+    }
+    return false;
+}
+
+namespace {
+std::mutex gSysModMissMu;
+std::unordered_set<uint64_t> gSysModMissCache;
+}
+
+void UnicornEmu::ClearSysModMissCache() {
+    std::lock_guard<std::mutex> Guard(gSysModMissMu);
+    gSysModMissCache.clear();
 }
 std::atomic<int> ModListReadCount{0};
 std::atomic<int> NtoskrnlReadCount{0};
@@ -170,7 +208,7 @@ struct HookCallResult {
     bool Crashed;
 };
 
-static HookCallResult CallHookSafe(void* Func, uint64_t Rcx, uint64_t Rdx, uint64_t R8, uint64_t R9, uint64_t* StackArgs) {
+static HookCallResult CallHookSafe(void* Func, uint64_t Rcx, uint64_t Rdx, uint64_t R8, uint64_t R9, uint64_t* StackArgs, uint8_t KnownWidth = 0xFF) {
     HookCallResult Result = { 0, 0, false };
     using FnCall = uint64_t(__fastcall*)(...);
     auto Fn = (FnCall)Func;
@@ -189,7 +227,7 @@ static HookCallResult CallHookSafe(void* Func, uint64_t Rcx, uint64_t Rdx, uint6
         // Enforce x86-64 zero-extension on narrow/void C++ hook return types so upper bits of
         // host RAX (e.g. from UcPtr/ResolveEnginePteOverrideHostPtr before `mov al, 1; ret`)
         // never leak host ASLR addresses or corrupt 32/64-bit guest return comparisons.
-        const uint8_t Width = Provider::GetHookReturnWidth(Func);
+        const uint8_t Width = (KnownWidth != 0xFF) ? KnownWidth : Provider::GetHookReturnWidth(Func);
         if (Width == 0) {
             Result.RetVal = 0;
         } else if (Width == 1) {
@@ -220,6 +258,12 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
     SysModFuncEntry* Entry = FoundInCache ? &LocalEntry : nullptr;
 
     if (!Entry) {
+        {
+            std::lock_guard<std::mutex> MissGuard(gSysModMissMu);
+            if (gSysModMissCache.contains(Addr)) {
+                return;
+            }
+        }
         std::string ResolvedExportName;
         for (auto& Mod : UnicornEmu::MappedSysMods) {
             if (Addr >= Mod.UcBase && Addr < Mod.UcBase + Mod.Size) {
@@ -645,6 +689,9 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
                         Rsp += 8;
                         uc_reg_write(Uc, UC_X86_REG_RSP, &Rsp);
                         uc_reg_write(Uc, UC_X86_REG_RIP, &RetAddr);
+                    } else {
+                        std::lock_guard<std::mutex> MissGuard(gSysModMissMu);
+                        if (gSysModMissCache.size() < 262144) gSysModMissCache.insert(Addr);
                     }
                     return;
                 }
@@ -705,15 +752,14 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
             Logger::Log("{YEL}SysMod: {WHT}%s!%s {GRY}(0x%llx)%s{RESET}\n", Entry->ModName.c_str(), Entry->FuncName.c_str(), Addr,
                 Entry->IsPassthrough ? " [PASSTHROUGH]" : " [custom]");
         uint64_t Rcx = 0, Rdx = 0, R8 = 0, R9 = 0, Rsp = 0;
-        uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-        uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-        uc_reg_read(Uc, UC_X86_REG_R8, &R8);
-        uc_reg_read(Uc, UC_X86_REG_R9, &R9);
-        uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
-        uint64_t StackArgs[12] = { 0 };
-        for (int I = 0; I < 12; I++) {
-            UcReadU64(Uc, Rsp + 0x28 + I * 8, StackArgs[I]);
+        {
+            static int RegIds[5] = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RSP };
+            void* RegVals[5] = { &Rcx, &Rdx, &R8, &R9, &Rsp };
+            uc_reg_read_batch(Uc, RegIds, RegVals, 5);
         }
+        uint64_t StackArgs[12] = { 0 };
+        uint64_t CallerRip = 0;
+        UcReadApiFrame(Uc, Rsp, CallerRip, StackArgs);
         LARGE_INTEGER HookEntryQpc;
         QueryPerformanceCounter(&HookEntryQpc);
         const int64_t EntryPauseTicks = GetTotalHostPauseQpcTicks();
@@ -727,7 +773,7 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
         const int64_t PauseDelta = GetTotalHostPauseQpcTicks() - EntryPauseTicks;
         const int64_t NetHookTicks = (HookExitQpc.QuadPart - HookEntryQpc.QuadPart) - (PauseDelta > 0 ? PauseDelta : 0);
         if (Uc == UnicornEmu::PrimaryEngine && NetHookTicks > 0) {
-            InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, NetHookTicks);
+            UnicornEmu::HookTimeAccumulated.fetch_add(NetHookTicks, std::memory_order_acq_rel);
         }
         if (UnicornEmu::GetPendingSehResume().Active || SehDispatch::IsPendingFilterDispatch()) {
             return;
@@ -739,8 +785,6 @@ void UnicornEmu::Hooks::OnSysModExec(uc_engine* Uc, uint64_t Addr, uint32_t Size
             RetVal = 0xC0000005ULL;
         }
         uc_reg_write(Uc, UC_X86_REG_RAX, &RetVal);
-        uint64_t CallerRip = 0;
-        UcReadU64(Uc, Rsp, CallerRip);
         {
             uint64_t DrvCallerRva = (CallerRip >= DRIVER_BASE_UC && CallerRip < DRIVER_BASE_UC + 0x10000000ULL)
                 ? (CallerRip - DRIVER_BASE_UC) : 0;
@@ -850,8 +894,9 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
     if (UnicornEmu::GetPendingSehResume().Active || KevlarGlobal::StopRequested)
         return;
     GuestPageTables::FlushPendingWriteThrough(Uc);
+    const StubEntry* EntryPtr = UnicornEmu::LookupSentinelSlot(Addr);
     StubEntry EntryCopy;
-    {
+    if (!EntryPtr) {
         std::shared_lock<std::shared_mutex> Guard(UnicornEmu::EngineLock);
         auto It = UnicornEmu::SentinelMap.find(Addr);
         if (It == UnicornEmu::SentinelMap.end()) {
@@ -862,38 +907,37 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
             }
         }
         EntryCopy = It->second;
+        EntryPtr = &EntryCopy;
     }
+    const StubEntry& Entry = *EntryPtr;
     LARGE_INTEGER HookEntryQpc;
     QueryPerformanceCounter(&HookEntryQpc);
     const int64_t EntryPauseTicks = GetTotalHostPauseQpcTicks();
-    uint64_t Rcx = 0, Rdx = 0, R8 = 0, R9 = 0, Rsp = 0;
-    uint64_t Rax = 0;
-    uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-    uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-    uc_reg_read(Uc, UC_X86_REG_R8, &R8);
-    uc_reg_read(Uc, UC_X86_REG_R9, &R9);
-    uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
-    uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
+    uint64_t Rcx = 0, Rdx = 0, R8 = 0, R9 = 0, Rsp = 0, Rax = 0;
+    {
+        static int RegIds[6] = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RSP, UC_X86_REG_RAX };
+        void* RegVals[6] = { &Rcx, &Rdx, &R8, &R9, &Rsp, &Rax };
+        uc_reg_read_batch(Uc, RegIds, RegVals, 6);
+    }
     uint64_t RetRip = 0;
-    UcReadU64(Uc, Rsp, RetRip);
+    uint64_t StackArgs[12] = { 0 };
+    UcReadApiFrame(Uc, Rsp, RetRip, StackArgs);
     static thread_local char HookRing[16][64] = {};
     static thread_local int HookRingIdx = 0;
     static thread_local const char* LastHookName = nullptr;
-    bool IsChkstk = (_stricmp(EntryCopy.Name.c_str(), "__chkstk") == 0 || _stricmp(EntryCopy.Name.c_str(), "_chkstk") == 0);
     if (DiagnosticHooksEnabled)
         Logger::Log("{YEL}>> {WHT}%s {GRY}(RCX=%llx RDX=%llx R8=%llx R9=%llx) caller=0x%llx{RESET}\n",
-            EntryCopy.Name.c_str(), Rcx, Rdx, R8, R9, RetRip);
+            Entry.Name.c_str(), Rcx, Rdx, R8, R9, RetRip);
 
-    strncpy_s(HookRing[HookRingIdx % 16], 64, EntryCopy.Name.c_str(), _TRUNCATE);
+    strncpy_s(HookRing[HookRingIdx % 16], 64, Entry.Name.c_str(), _TRUNCATE);
     HookRingIdx++;
-    LastHookName = EntryCopy.Name.c_str();
+    LastHookName = Entry.Name.c_str();
     {
         uint64_t CallerRva = (RetRip >= DRIVER_BASE_UC && RetRip < DRIVER_BASE_UC + 0x10000000ULL) ? (RetRip - DRIVER_BASE_UC) : 0;
-        bool IsUnimplStub = (EntryCopy.HostFunc == (PVOID)Provider::unimplemented_stub);
-        KevlarTelemetry::RecordApi(EntryCopy.Name.c_str(), CallerRva, IsUnimplStub);
+        KevlarTelemetry::RecordApi(Entry.Name.c_str(), CallerRva, Entry.IsUnimplStub);
     }
 
-    if (IsChkstk) {
+    if (Entry.IsChkstk) {
         uint64_t StackFloorUc = STACK_BASE_UC;
         uint64_t StackTopUc = STACK_BASE_UC + STACK_SIZE_UC;
         uint64_t GsBase = 0;
@@ -929,9 +973,8 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
         uc_reg_write(Uc, UC_X86_REG_RAX, &Rax);
         return;
     }
-    if (EntryCopy.Name.find("RtlDeleteRegistryValue") != std::string::npos ||
-        EntryCopy.Name.find("RtlWriteRegistryValue") != std::string::npos) {
-        Logger::Log("{RED}[CALLSTACK @ %s] Walking stack from RSP=0x%llx:{RESET}\n", EntryCopy.Name.c_str(), Rsp);
+    if (Entry.LogCallstack) {
+        Logger::Log("{RED}[CALLSTACK @ %s] Walking stack from RSP=0x%llx:{RESET}\n", Entry.Name.c_str(), Rsp);
         for (uint64_t Scan = Rsp; Scan < Rsp + 0x200 && Scan < STACK_BASE_UC + STACK_SIZE_UC; Scan += 8) {
             uint64_t Val = 0;
             UcReadU64(Uc, Scan, Val);
@@ -943,14 +986,10 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
             }
         }
     }
-    uint64_t StackArgs[12] = { 0 };
-    for (int I = 0; I < 12; I++) {
-        UcReadU64(Uc, Rsp + 0x28 + I * 8, StackArgs[I]);
-    }
     HookCallResult CallResult{};
     {
         GdbStub::ScopedHostCallback HostCb(Uc);
-        CallResult = CallHookSafe(EntryCopy.HostFunc, Rcx, Rdx, R8, R9, StackArgs);
+        CallResult = CallHookSafe(Entry.HostFunc, Rcx, Rdx, R8, R9, StackArgs, Entry.ReturnWidth);
     }
     if (UnicornEmu::GetPendingSehResume().Active || SehDispatch::IsPendingFilterDispatch()) {
         LARGE_INTEGER HookExitQpc;
@@ -958,14 +997,14 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
         const int64_t PauseDelta = GetTotalHostPauseQpcTicks() - EntryPauseTicks;
         const int64_t NetHookTicks = (HookExitQpc.QuadPart - HookEntryQpc.QuadPart) - (PauseDelta > 0 ? PauseDelta : 0);
         if (Uc == UnicornEmu::PrimaryEngine && NetHookTicks > 0) {
-            InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, NetHookTicks);
+            UnicornEmu::HookTimeAccumulated.fetch_add(NetHookTicks, std::memory_order_acq_rel);
         }
         return;
     }
     uint64_t RetVal = CallResult.RetVal;
     if ((RetVal & 0xFFFFFFFF) == 0xC0000034) {
         Logger::Log("{RED}[TRACE-0x34] %s returned STATUS_OBJECT_NAME_NOT_FOUND! caller=drv+0x%llx RCX=%llx RDX=%llx R8=%llx R9=%llx{RESET}\n",
-            EntryCopy.Name.c_str(), RetRip - DRIVER_BASE_UC, Rcx, Rdx, R8, R9);
+            Entry.Name.c_str(), RetRip - DRIVER_BASE_UC, Rcx, Rdx, R8, R9);
         for (uint64_t Scan = Rsp; Scan < Rsp + 0x100 && Scan < STACK_BASE_UC + STACK_SIZE_UC; Scan += 8) {
             uint64_t Val = 0;
             UcReadU64(Uc, Scan, Val);
@@ -979,24 +1018,24 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
     }
     if (CallResult.Crashed) {
         Logger::Log("{RED}HOOK CRASH in '%s'! Exception 0x%08x RCX=%llx RDX=%llx{RESET}\n",
-            EntryCopy.Name.c_str(), CallResult.ExceptionCode, Rcx, Rdx);
+            Entry.Name.c_str(), CallResult.ExceptionCode, Rcx, Rdx);
         Logger::Log("{RED}Last 16 hooks:{RESET}\n");
         for (int I = (HookRingIdx > 16 ? HookRingIdx - 16 : 0); I < HookRingIdx; I++)
             Logger::Log("{RED}  [%d] %s{RESET}\n", I, HookRing[I % 16]);
         RetVal = 0xC0000005ULL;
-        if (EntryCopy.Name.find("KeBugCheck") != std::string::npos) {
+        if (Entry.Name.find("KeBugCheck") != std::string::npos) {
             Logger::Log("{RED}KeBugCheck hook crashed — stopping emulation to prevent loop{RESET}\n");
             uc_emu_stop(Uc);
         }
     }
     uc_reg_write(Uc, UC_X86_REG_RAX, &RetVal);
     if (DiagnosticHooksEnabled)
-        Logger::Log("{GRY}<< %s -> 0x%llx{RESET}\n", EntryCopy.Name.c_str(), RetVal);
+        Logger::Log("{GRY}<< %s -> 0x%llx{RESET}\n", Entry.Name.c_str(), RetVal);
     LARGE_INTEGER HookExitQpc;
     QueryPerformanceCounter(&HookExitQpc);
     const int64_t PauseDelta = GetTotalHostPauseQpcTicks() - EntryPauseTicks;
     const int64_t NetHookTicks = (HookExitQpc.QuadPart - HookEntryQpc.QuadPart) - (PauseDelta > 0 ? PauseDelta : 0);
     if (Uc == UnicornEmu::PrimaryEngine && NetHookTicks > 0) {
-        InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, NetHookTicks);
+        UnicornEmu::HookTimeAccumulated.fetch_add(NetHookTicks, std::memory_order_acq_rel);
     }
 }

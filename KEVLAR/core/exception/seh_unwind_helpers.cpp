@@ -166,71 +166,95 @@ bool ScanStackForReturnAddress(uc_engine* Uc, uint64_t StartRsp, uint64_t* OutAd
     uint64_t Rip = 0;
     uc_reg_read(Uc, UC_X86_REG_RIP, &Rip);
 
-    for (uint64_t Offset = 0; Offset < 0x20000; Offset += 8) {
-        uint64_t Candidate = 0;
-        if (uc_mem_read(Uc, StartRsp + Offset, &Candidate, 8) != UC_ERR_OK)
-            break;
-
-        if (!IsValidCodeAddress(Candidate)) {
-            if (DIAG_IS_ENABLED() && Candidate != 0) {
-                DiagRejectReason Reason = ClassifyRejectReason(Candidate);
-                if (Reason != REJECT_SMALL_INT || (Candidate & ~0xFFFULL) != 0) {
-                    StackRejectEvent Ev = {};
-                    Ev.Sequence = DIAG_SEQ;
-                    Ev.Value = Candidate;
-                    Ev.StackSlot = StartRsp + Offset;
-                    Ev.Reason = Reason;
-                    Ev.Rip = Rip;
-                    uint64_t TmpBase = 0;
-                    uint32_t TmpRva = 0;
-                    DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-                    Ev.ModuleRva = TmpRva;
-                    DiagCenter::Instance().EmitRejectReason(Reason, Ev.ReasonStr, sizeof(Ev.ReasonStr));
-                    DIAG_STACK_REJECT(Ev);
+    constexpr uint64_t kScanSpan = 0x20000ULL;
+    constexpr uint64_t kChunkBytes = 0x1000ULL;
+    uint8_t ChunkBuf[kChunkBytes];
+    bool StopScan = false;
+    for (uint64_t ChunkOff = 0; ChunkOff < kScanSpan && !StopScan; ChunkOff += kChunkBytes) {
+        size_t ValidBytes = 0;
+        if (uc_mem_read(Uc, StartRsp + ChunkOff, ChunkBuf, kChunkBytes) == UC_ERR_OK) {
+            ValidBytes = (size_t)kChunkBytes;
+        } else {
+            for (uint64_t Sub = 0; Sub < kChunkBytes; Sub += 8) {
+                if (uc_mem_read(Uc, StartRsp + ChunkOff + Sub, ChunkBuf + Sub, 8) != UC_ERR_OK) {
+                    StopScan = true;
+                    break;
                 }
+                ValidBytes += 8;
             }
-            continue;
         }
+        for (size_t Sub = 0; Sub + 8 <= ValidBytes; Sub += 8) {
+            const uint64_t Offset = ChunkOff + Sub;
+            uint64_t Candidate = 0;
+            memcpy(&Candidate, ChunkBuf + Sub, 8);
 
-        uint64_t UcBase = 0, ModSize = 0;
-        uint8_t* HostBase = nullptr;
-        if (!FindModuleForAddress(Candidate, UcBase, ModSize, &HostBase))
-            continue;
+            uint64_t UcBase = 0, ModSize = 0;
+            uint8_t* HostBase = nullptr;
+            bool IsValidCode = false;
+            if (Candidate != 0 && Candidate != SENTINEL_RET_ADDR &&
+                !(Candidate >= SENTINEL_BASE_UC && Candidate < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE) &&
+                !(Candidate >= 0x0000800000000000ULL && Candidate < 0xFFFF800000000000ULL) &&
+                FindModuleForAddress(Candidate, UcBase, ModSize, &HostBase)) {
+                uint32_t Perms = UnicornMem::GetPageProtection(Candidate & ~0xFFFULL, UC_PROT_ALL);
+                IsValidCode = (Perms & UC_PROT_EXEC) != 0;
+            }
 
-        uint32_t CandidateRva = (uint32_t)(Candidate - UcBase);
-        RUNTIME_FUNCTION_ENTRY* RtFunc = SehDispatch::FindRuntimeFunction(HostBase, ModSize, CandidateRva);
-        if (!RtFunc)
-            continue;
+            if (!IsValidCode) {
+                if (DIAG_IS_ENABLED() && Candidate != 0) {
+                    DiagRejectReason Reason = ClassifyRejectReason(Candidate);
+                    if (Reason != REJECT_SMALL_INT || (Candidate & ~0xFFFULL) != 0) {
+                        StackRejectEvent Ev = {};
+                        Ev.Sequence = DIAG_SEQ;
+                        Ev.Value = Candidate;
+                        Ev.StackSlot = StartRsp + Offset;
+                        Ev.Reason = Reason;
+                        Ev.Rip = Rip;
+                        uint64_t TmpBase = 0;
+                        uint32_t TmpRva = 0;
+                        DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
+                        Ev.ModuleRva = TmpRva;
+                        DiagCenter::Instance().EmitRejectReason(Reason, Ev.ReasonStr, sizeof(Ev.ReasonStr));
+                        DIAG_STACK_REJECT(Ev);
+                    }
+                }
+                continue;
+            }
 
-        if (CandidateRva == RtFunc->BeginAddress)
-            continue;
+            uint32_t CandidateRva = (uint32_t)(Candidate - UcBase);
+            RUNTIME_FUNCTION_ENTRY* RtFunc = SehDispatch::FindRuntimeFunction(HostBase, ModSize, CandidateRva);
+            if (!RtFunc)
+                continue;
 
-        if (!FallbackAddr) {
-            FallbackAddr = Candidate;
-            FallbackRsp = StartRsp + Offset + 8;
+            if (CandidateRva == RtFunc->BeginAddress)
+                continue;
+
+            if (!FallbackAddr) {
+                FallbackAddr = Candidate;
+                FallbackRsp = StartRsp + Offset + 8;
+            }
+
+            if (!IsCallInstructionBefore(HostBase, ModSize, CandidateRva))
+                continue;
+
+            if (DIAG_IS_ENABLED()) {
+                StackAcceptEvent Ev = {};
+                Ev.Sequence = DIAG_SEQ;
+                Ev.Value = Candidate;
+                Ev.StackSlot = StartRsp + Offset;
+                Ev.Rip = Rip;
+                uint64_t TmpBase = 0;
+                uint32_t TmpRva = 0;
+                DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
+                Ev.ModuleRva = TmpRva;
+                DiagCenter::Instance().ResolveVaToPeSection(Candidate, Ev.Section, sizeof(Ev.Section));
+                Ev.Confidence = 100;
+                DIAG_STACK_ACCEPT(Ev);
+            }
+
+            *OutAddr = Candidate;
+            *OutNewRsp = StartRsp + Offset + 8;
+            return true;
         }
-
-        if (!IsCallInstructionBefore(HostBase, ModSize, CandidateRva))
-            continue;
-
-        if (DIAG_IS_ENABLED()) {
-            StackAcceptEvent Ev = {};
-            Ev.Sequence = DIAG_SEQ;
-            Ev.Value = Candidate;
-            Ev.StackSlot = StartRsp + Offset;
-            Ev.Rip = Rip;
-            uint64_t TmpBase = 0;
-            uint32_t TmpRva = 0;
-            DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-            Ev.ModuleRva = TmpRva;
-            DiagCenter::Instance().ResolveVaToPeSection(Candidate, Ev.Section, sizeof(Ev.Section));
-            Ev.Confidence = IsCallInstructionBefore(HostBase, ModSize, CandidateRva) ? 100 : 50;
-            DIAG_STACK_ACCEPT(Ev);
-        }
-
-        *OutAddr = Candidate;
-        *OutNewRsp = StartRsp + Offset + 8;
-        return true;
     }
 
     if (FallbackAddr) {
@@ -320,17 +344,19 @@ static const int kUcGprIds[16] = {
 };
 
 void ReadAllGprs(uc_engine* Uc, uint64_t Gprs[16]) {
-    for (int I = 0; I < 16; I++) {
-        uc_reg_read(Uc, kUcGprIds[I], &Gprs[I]);
-    }
+    void* Ptrs[16];
+    for (int I = 0; I < 16; I++) Ptrs[I] = &Gprs[I];
+    uc_reg_read_batch(Uc, kUcGprIds, Ptrs, 16);
 }
 
 void WriteNonVolGprs(uc_engine* Uc, const uint64_t Gprs[16]) {
-    static const int kNonVolIdx[] = { 3, 5, 6, 7, 12, 13, 14, 15 };
-    for (int Idx : kNonVolIdx) {
-        uint64_t Val = Gprs[Idx];
-        uc_reg_write(Uc, kUcGprIds[Idx], &Val);
-    }
+    static const int kNonVolIds[8] = {
+        UC_X86_REG_RBX, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
+    };
+    uint64_t Vals[8] = { Gprs[3], Gprs[5], Gprs[6], Gprs[7], Gprs[12], Gprs[13], Gprs[14], Gprs[15] };
+    void* Ptrs[8] = { &Vals[0], &Vals[1], &Vals[2], &Vals[3], &Vals[4], &Vals[5], &Vals[6], &Vals[7] };
+    uc_reg_write_batch(Uc, kNonVolIds, Ptrs, 8);
 }
 
 static int UnwindOpSlotCount(const UNWIND_CODE* Codes, int Idx, int TotalCodes) {

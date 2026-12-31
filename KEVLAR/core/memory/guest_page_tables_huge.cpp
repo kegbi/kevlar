@@ -58,11 +58,8 @@ void SplitAndUnmapSubSpanLocked(uc_engine* Uc, uint64_t LoInclusive, uint64_t Hi
 
 void EraseRangeOverridesLocked(uint64_t ScopeKey, uint64_t LoInclusive, uint64_t HiInclusive, uc_engine* InitiatingUc) {
     if (auto It = gCr3PteOverrides.find(ScopeKey); It != gCr3PteOverrides.end()) {
-        for (auto PIt = It->second.begin(); PIt != It->second.end(); ) {
-            if (PIt->first >= LoInclusive && PIt->first <= HiInclusive)
-                PIt = It->second.erase(PIt);
-            else
-                ++PIt;
+        for (auto PIt = It->second.lower_bound(LoInclusive); PIt != It->second.end() && PIt->first <= HiInclusive; ) {
+            PIt = It->second.erase(PIt);
         }
     }
     if (auto It = gCr3Blocked2MbChunks.find(ScopeKey); It != gCr3Blocked2MbChunks.end()) {
@@ -75,11 +72,8 @@ void EraseRangeOverridesLocked(uint64_t ScopeKey, uint64_t LoInclusive, uint64_t
     }
     if (InitiatingUc) {
         if (auto AIt = gEngineAppliedOverrides.find(InitiatingUc); AIt != gEngineAppliedOverrides.end()) {
-            for (auto PIt = AIt->second.begin(); PIt != AIt->second.end(); ) {
-                if (PIt->first >= LoInclusive && PIt->first <= HiInclusive)
-                    PIt = AIt->second.erase(PIt);
-                else
-                    ++PIt;
+            for (auto PIt = AIt->second.lower_bound(LoInclusive); PIt != AIt->second.end() && PIt->first <= HiInclusive; ) {
+                PIt = AIt->second.erase(PIt);
             }
         }
     }
@@ -639,6 +633,10 @@ uint64_t GetCr3OverrideEpoch() {
     return gCr3OverrideEpoch.load(std::memory_order_acquire);
 }
 
+bool HasAnyCr3Overrides() {
+    return gHasAnyCr3Overrides.load(std::memory_order_acquire);
+}
+
 void RequestGlobalTlbShootdown() {
     gCr3OverrideEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -677,7 +675,7 @@ bool SyncEngineCr3Overrides(uc_engine* Uc, uint64_t& InOutSeenEpoch) {
         std::lock_guard<std::mutex> SGuard(gSelfRefMapLock);
         auto& Applied = gEngineAppliedOverrides[Uc];
 
-        std::unordered_map<uint64_t, EnginePteOverride> Desired;
+        std::map<uint64_t, EnginePteOverride> Desired;
         auto CollectScope = [&](uint64_t Key) {
             auto It = gCr3PteOverrides.find(Key);
             if (It == gCr3PteOverrides.end()) return;

@@ -585,6 +585,12 @@ std::wstring VirtualReg::LocalRegPathToNtPath(const std::wstring& LocalRegPath) 
 std::wstring VirtualReg::ToLongFsPathW(const std::wstring& P) {
     if (P.size() < 200 || P.rfind(L"\\\\?\\", 0) == 0)
         return P;
+    if (P.size() >= 3 && iswalpha(P[0]) && P[1] == L':' && P[2] == L'\\' &&
+        P.find(L'/') == std::wstring::npos &&
+        P.find(L"\\..\\") == std::wstring::npos &&
+        P.find(L"\\.\\") == std::wstring::npos) {
+        return std::wstring(L"\\\\?\\") + P;
+    }
     wchar_t FullBuf[4096] = {};
     DWORD N = GetFullPathNameW(P.c_str(), 4088, FullBuf, nullptr);
     if (N > 0 && N < 4088)
@@ -634,11 +640,22 @@ bool VirtualReg::WriteValueToFile(const std::wstring& LocalPath, const wchar_t* 
     HANDLE H = CreateFileW(FilePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (H == INVALID_HANDLE_VALUE) return false;
 
-    DWORD Written;
-    WriteFile(H, &Type, sizeof(Type), &Written, nullptr);
-    WriteFile(H, &DataSize, sizeof(DataSize), &Written, nullptr);
-    if (Data && DataSize > 0)
-        WriteFile(H, Data, DataSize, &Written, nullptr);
+    const ULONG PayloadSz = (Data && DataSize > 0) ? DataSize : 0u;
+    const ULONG TotalSz = (ULONG)(sizeof(ULONG) * 2) + PayloadSz;
+    DWORD Written = 0;
+    if (TotalSz <= 512) {
+        uint8_t StackBuf[512];
+        memcpy(StackBuf, &Type, sizeof(Type));
+        memcpy(StackBuf + sizeof(Type), &DataSize, sizeof(DataSize));
+        if (PayloadSz > 0) memcpy(StackBuf + sizeof(ULONG) * 2, Data, PayloadSz);
+        WriteFile(H, StackBuf, TotalSz, &Written, nullptr);
+    } else {
+        std::vector<uint8_t> Buf(TotalSz);
+        memcpy(Buf.data(), &Type, sizeof(Type));
+        memcpy(Buf.data() + sizeof(Type), &DataSize, sizeof(DataSize));
+        if (PayloadSz > 0) memcpy(Buf.data() + sizeof(ULONG) * 2, Data, PayloadSz);
+        WriteFile(H, Buf.data(), TotalSz, &Written, nullptr);
+    }
     CloseHandle(H);
 
     Logger::Log("{GRN}\tVReg: wrote %ls\\%ls (type=%d size=%d){RESET}\n", LocalPath.c_str(), ValName.c_str(), Type, DataSize);
@@ -674,6 +691,46 @@ bool VirtualReg::DeleteKeyDir(const std::wstring& LocalPath) {
     return Existed;
 }
 
+static bool ReadVRegHeaderAndPayload(
+    HANDLE H, ULONG* OutType, ULONG* OutStoredSize, void* Data, ULONG DataSize) {
+    ULONG StoredType = 0, StoredSize = 0;
+    DWORD BytesRead = 0;
+    const ULONG WantPayload = (Data && DataSize > 0) ? DataSize : 0u;
+    if (WantPayload <= 504) {
+        uint8_t StackBuf[512];
+        const ULONG ToRead = (ULONG)(sizeof(ULONG) * 2) + WantPayload;
+        if (!ReadFile(H, StackBuf, ToRead, &BytesRead, nullptr) || BytesRead < sizeof(ULONG) * 2) {
+            return false;
+        }
+        memcpy(&StoredType, StackBuf, sizeof(ULONG));
+        memcpy(&StoredSize, StackBuf + sizeof(ULONG), sizeof(ULONG));
+        if (OutType) *OutType = StoredType;
+        if (OutStoredSize) *OutStoredSize = StoredSize;
+        if (Data && DataSize >= StoredSize && StoredSize > 0) {
+            const ULONG GotPayload = BytesRead - (ULONG)(sizeof(ULONG) * 2);
+            const ULONG CopyNow = (GotPayload < StoredSize) ? GotPayload : StoredSize;
+            if (CopyNow > 0) memcpy(Data, StackBuf + sizeof(ULONG) * 2, CopyNow);
+            if (CopyNow < StoredSize) {
+                DWORD Extra = 0;
+                ReadFile(H, static_cast<uint8_t*>(Data) + CopyNow, StoredSize - CopyNow, &Extra, nullptr);
+            }
+        }
+        return true;
+    }
+    ULONG Hdr[2] = {};
+    if (!ReadFile(H, Hdr, sizeof(Hdr), &BytesRead, nullptr) || BytesRead < sizeof(Hdr)) {
+        return false;
+    }
+    StoredType = Hdr[0];
+    StoredSize = Hdr[1];
+    if (OutType) *OutType = StoredType;
+    if (OutStoredSize) *OutStoredSize = StoredSize;
+    if (Data && DataSize >= StoredSize && StoredSize > 0) {
+        ReadFile(H, Data, StoredSize, &BytesRead, nullptr);
+    }
+    return true;
+}
+
 bool VirtualReg::ReadValueFromFile(const std::wstring& LocalPath, const wchar_t* ValueName,
     ULONG Type, void* Data, ULONG DataSize, ULONG* ResultSize) {
     if (LocalPath.empty() || IsValueDeleted(LocalPath, ValueName)) return false;
@@ -684,18 +741,8 @@ bool VirtualReg::ReadValueFromFile(const std::wstring& LocalPath, const wchar_t*
     HANDLE H = CreateFileW(FilePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (H == INVALID_HANDLE_VALUE) return false;
 
-    DWORD BytesRead;
-    ULONG StoredType = 0, StoredSize = 0;
-    ReadFile(H, &StoredType, sizeof(StoredType), &BytesRead, nullptr);
-    ReadFile(H, &StoredSize, sizeof(StoredSize), &BytesRead, nullptr);
     (void)Type;
-
-    if (ResultSize) *ResultSize = StoredSize;
-
-    if (Data && DataSize >= StoredSize && StoredSize > 0) {
-        ReadFile(H, Data, StoredSize, &BytesRead, nullptr);
-    }
-
+    ReadVRegHeaderAndPayload(H, nullptr, ResultSize, Data, DataSize);
     CloseHandle(H);
     return true;
 }
@@ -710,18 +757,7 @@ bool VirtualReg::ReadValueRaw(const std::wstring& LocalPath, const wchar_t* Valu
     HANDLE H = CreateFileW(FilePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (H == INVALID_HANDLE_VALUE) return false;
 
-    DWORD BytesRead;
-    ULONG StoredType = 0, StoredSize = 0;
-    ReadFile(H, &StoredType, sizeof(StoredType), &BytesRead, nullptr);
-    ReadFile(H, &StoredSize, sizeof(StoredSize), &BytesRead, nullptr);
-
-    if (OutType) *OutType = StoredType;
-    if (OutDataSize) *OutDataSize = StoredSize;
-
-    if (Data && DataSize >= StoredSize && StoredSize > 0) {
-        ReadFile(H, Data, StoredSize, &BytesRead, nullptr);
-    }
-
+    ReadVRegHeaderAndPayload(H, OutType, OutDataSize, Data, DataSize);
     CloseHandle(H);
     return true;
 }

@@ -10,6 +10,11 @@ namespace detail {
 
 std::unordered_map<uint64_t, PfnPageInfo> gPhysPfnInfo;
 std::unordered_map<uint64_t, void*> gPfnDbPages;
+std::unordered_map<uint64_t, uint64_t> gPfnDbPageGen;
+uint64_t gPfnDbGeneration = 1;
+uint64_t gPfnDbLastEnsuredPhysLowEnd = 0;
+uint64_t gPfnDbLastEnsuredPhysHighEnd = 0;
+uint64_t gPfnDbLastEnsuredInfoSize = 0;
 
 namespace {
 
@@ -78,7 +83,12 @@ bool FillPfnDbHostPageLocked(uint64_t PageOff, uint8_t* PageHost) {
 void* GetOrCreateAndFillPfnDbPageLocked(uint64_t PageOff) {
     auto It = gPfnDbPages.find(PageOff);
     if (It != gPfnDbPages.end() && It->second) {
+        auto GenIt = gPfnDbPageGen.find(PageOff);
+        if (GenIt != gPfnDbPageGen.end() && GenIt->second == gPfnDbGeneration) {
+            return It->second;
+        }
         FillPfnDbHostPageLocked(PageOff, (uint8_t*)It->second);
+        gPfnDbPageGen[PageOff] = gPfnDbGeneration;
         return It->second;
     }
     uint8_t Scratch[0x1000];
@@ -89,6 +99,7 @@ void* GetOrCreateAndFillPfnDbPageLocked(uint64_t PageOff) {
         return nullptr;
     memcpy(Buf, Scratch, 0x1000);
     gPfnDbPages[PageOff] = Buf;
+    gPfnDbPageGen[PageOff] = gPfnDbGeneration;
     return Buf;
 }
 
@@ -128,11 +139,23 @@ void RecordPhysPfnInfoLocked(
             return;
         if (UsedPtes == 0 && !OverwriteIfLeaf)
             return;
+        if (It->second.PteAddress == PteAddress &&
+            It->second.PteFrame == PteFrame &&
+            It->second.UsedPtes == UsedPtes) {
+            return;
+        }
     }
     gPhysPfnInfo[PhysPagePa] = PfnPageInfo{ PteAddress, PteFrame, UsedPtes };
+    ++gPfnDbGeneration;
 }
 
 void EnsurePfnDatabaseChunksLocked(ProcessHierarchy& H, uint64_t LowPhysEnd, uint64_t HighPhysEnd) {
+    if (gPfnDbLastEnsuredPhysLowEnd == LowPhysEnd &&
+        gPfnDbLastEnsuredPhysHighEnd == HighPhysEnd &&
+        gPfnDbLastEnsuredInfoSize == gPhysPfnInfo.size() &&
+        gPfnDbLastEnsuredInfoSize != 0) {
+        return;
+    }
     std::set<uint64_t> Chunks;
     // Always include chunk 0 covering CR3 (0x1AD000) and page-table PFNs (0x04000000..).
     Chunks.insert(kPfnDatabaseBaseVa);
@@ -150,6 +173,9 @@ void EnsurePfnDatabaseChunksLocked(ProcessHierarchy& H, uint64_t LowPhysEnd, uin
     for (uint64_t ChunkVa : Chunks) {
         EnsurePtFor2MbChunkLocked(H, ChunkVa);
     }
+    gPfnDbLastEnsuredPhysLowEnd = LowPhysEnd;
+    gPfnDbLastEnsuredPhysHighEnd = HighPhysEnd;
+    gPfnDbLastEnsuredInfoSize = gPhysPfnInfo.size();
 }
 
 void PopulatePfnDatabasePtFrameLocked(PtFrameMeta& Frame, uint64_t Lo, uint64_t Hi) {
@@ -177,7 +203,12 @@ void ResetPfnDatabaseLocked() {
             _aligned_free(Ptr);
     }
     gPfnDbPages.clear();
+    gPfnDbPageGen.clear();
     gPhysPfnInfo.clear();
+    gPfnDbGeneration = 1;
+    gPfnDbLastEnsuredPhysLowEnd = 0;
+    gPfnDbLastEnsuredPhysHighEnd = 0;
+    gPfnDbLastEnsuredInfoSize = 0;
 }
 
 } // namespace detail

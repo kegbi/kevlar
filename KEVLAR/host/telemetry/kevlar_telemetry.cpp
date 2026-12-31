@@ -112,21 +112,41 @@ std::string WideToUtf8(const std::wstring& W) {
 }
 
 OsVersionConfig GetEffectiveOsVersion() {
+    return GetProfileRef().Os;
+}
+
+const ProfileConfig& GetProfileRef() {
+    static thread_local std::shared_ptr<const ProfileConfig> TlsPtr;
+    static thread_local uint64_t TlsVer = 0;
     auto& S = Get();
-    std::lock_guard<std::mutex> G(S.Lock);
-    return S.Profile.Os;
+    uint64_t Ver = S.ProfileVersion.load(std::memory_order_acquire);
+    if (!TlsPtr || TlsVer != Ver) {
+        std::lock_guard<std::mutex> G(S.Lock);
+        TlsPtr = S.ProfilePtr;
+        TlsVer = S.ProfileVersion.load(std::memory_order_relaxed);
+    }
+    return *TlsPtr;
+}
+
+const TimingModelConfig& GetTimingModelRef() {
+    static thread_local std::shared_ptr<const TimingModelConfig> TlsPtr;
+    static thread_local uint64_t TlsVer = 0;
+    auto& S = Get();
+    uint64_t Ver = S.TimingModelVersion.load(std::memory_order_acquire);
+    if (!TlsPtr || TlsVer != Ver) {
+        std::lock_guard<std::mutex> G(S.Lock);
+        TlsPtr = S.TimingModelPtr;
+        TlsVer = S.TimingModelVersion.load(std::memory_order_relaxed);
+    }
+    return *TlsPtr;
 }
 
 ProfileConfig GetProfileSnapshot() {
-    auto& S = Get();
-    std::lock_guard<std::mutex> G(S.Lock);
-    return S.Profile;
+    return GetProfileRef();
 }
 
 TimingModelConfig GetTimingModelSnapshot() {
-    auto& S = Get();
-    std::lock_guard<std::mutex> G(S.Lock);
-    return S.TimingModel;
+    return GetTimingModelRef();
 }
 
 void SetDriverMeta(const std::string& DriverPath, uint64_t DriverBase, uint64_t DriverEntryRva) {
@@ -198,34 +218,57 @@ double GetElapsedSeconds() {
 void RecordApi(const char* Name, uint64_t CallerRva, bool IsStub) {
     if (!Name || !Name[0]) return;
     auto& S = Get();
+    std::string_view NameSv(Name);
     std::lock_guard<std::mutex> G(S.Lock);
-    auto& Rec = S.ResolvedApis[Name];
+    auto It = S.ResolvedApis.find(NameSv);
+    if (It == S.ResolvedApis.end()) {
+        It = S.ResolvedApis.emplace(std::string(NameSv), ApiRecord{}).first;
+    }
+    auto& Rec = It->second;
     if (Rec.Count == 0) Rec.FirstCallerRva = CallerRva;
     Rec.Count++;
     if (CallerRva != 0) {
-        auto It = Rec.CallerCounts.find(CallerRva);
-        if (It != Rec.CallerCounts.end()) {
-            It->second++;
-        } else if (Rec.CallerCounts.size() < 16) {
-            Rec.CallerCounts[CallerRva] = 1;
+        bool FoundCaller = false;
+        for (uint8_t I = 0; I < Rec.CallerCount; ++I) {
+            if (Rec.CallerCounts[I].first == CallerRva) {
+                Rec.CallerCounts[I].second++;
+                FoundCaller = true;
+                break;
+            }
+        }
+        if (!FoundCaller && Rec.CallerCount < Rec.CallerCounts.size()) {
+            Rec.CallerCounts[Rec.CallerCount++] = { CallerRva, 1 };
         }
     }
     if (IsStub) {
         Rec.IsStub = true;
-        S.UnimplementedStubs[Name]++;
+        auto StubIt = S.UnimplementedStubs.find(NameSv);
+        if (StubIt == S.UnimplementedStubs.end()) {
+            S.UnimplementedStubs.emplace(std::string(NameSv), 1);
+        } else {
+            StubIt->second++;
+        }
     }
 }
 
 void RecordCpuid(uint32_t Leaf, uint32_t SubLeaf, uint64_t CallerRva, uint32_t Eax, uint32_t Ebx, uint32_t Ecx, uint32_t Edx) {
     auto& S = Get();
+    if (S.CpuidProbeCount.load(std::memory_order_relaxed) >= 256) return;
     std::lock_guard<std::mutex> G(S.Lock);
-    if (S.CpuidProbes.size() < 256) S.CpuidProbes.push_back({ Leaf, SubLeaf, CallerRva, Eax, Ebx, Ecx, Edx });
+    if (S.CpuidProbes.size() < 256) {
+        S.CpuidProbes.push_back({ Leaf, SubLeaf, CallerRva, Eax, Ebx, Ecx, Edx });
+        S.CpuidProbeCount.store((uint32_t)S.CpuidProbes.size(), std::memory_order_relaxed);
+    }
 }
 
 void RecordRdmsr(uint32_t Msr, uint64_t CallerRva) {
     auto& S = Get();
+    if (S.RdmsrProbeCount.load(std::memory_order_relaxed) >= 256) return;
     std::lock_guard<std::mutex> G(S.Lock);
-    if (S.RdmsrProbes.size() < 256) S.RdmsrProbes.push_back({ Msr, CallerRva });
+    if (S.RdmsrProbes.size() < 256) {
+        S.RdmsrProbes.push_back({ Msr, CallerRva });
+        S.RdmsrProbeCount.store((uint32_t)S.RdmsrProbes.size(), std::memory_order_relaxed);
+    }
 }
 
 void RecordDevice(uint64_t UcAddr, const std::wstring& Name, uint32_t DeviceType) {
@@ -268,9 +311,7 @@ void RecordVregPath(const std::wstring& Path) {
 }
 
 void RecordSeh() {
-    auto& S = Get();
-    std::lock_guard<std::mutex> G(S.Lock);
-    S.SehCount++;
+    Get().AtomicSehCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 void RecordHostStepSimd() {
@@ -285,11 +326,20 @@ void RecordIoctlReplay(const IoctlReplayRecord& Rec) {
 
 void RecordBb(uint64_t Rip, uint64_t Rva, uint32_t Size, uint32_t Capacity) {
     if (Capacity == 0) return;
+    BbRingEntry Entry{ Rip, Rva, Size };
+    RecordBbBatch(&Entry, 1, Capacity);
+}
+
+void RecordBbBatch(const BbRingEntry* Entries, size_t Count, uint32_t Capacity) {
+    if (Capacity == 0 || !Entries || Count == 0) return;
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
-    if (S.BbRing.size() < Capacity) S.BbRing.push_back({ Rip, Rva, Size });
-    else S.BbRing[S.BbRingWriteIdx % Capacity] = { Rip, Rva, Size };
-    S.BbRingWriteIdx++;
+    size_t StartIdx = (Count > Capacity) ? (Count - Capacity) : 0;
+    for (size_t I = StartIdx; I < Count; ++I) {
+        if (S.BbRing.size() < Capacity) S.BbRing.push_back(Entries[I]);
+        else S.BbRing[S.BbRingWriteIdx % Capacity] = Entries[I];
+        S.BbRingWriteIdx++;
+    }
 }
 
 void RecordFinalRegs(const std::array<uint64_t, 18>& Regs) {
@@ -302,21 +352,21 @@ void RecordFinalRegs(const std::array<uint64_t, 18>& Regs) {
 void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size, bool IsWrite, uint64_t Value, uint64_t CallerRva) {
     if (!StructName) return;
     auto& S = Get();
+    KstructKeyView KeyView{ StructName, Offset, Size, IsWrite };
     std::lock_guard<std::mutex> G(S.Lock);
-    char KeyBuf[256] = {};
-    snprintf(KeyBuf, sizeof(KeyBuf), "%s:0x%llx:%u:%d", StructName, (unsigned long long)Offset, Size, IsWrite ? 1 : 0);
-    auto It = S.KstructAccesses.find(KeyBuf);
+    auto It = S.KstructAccesses.find(KeyView);
     if (It == S.KstructAccesses.end()) {
         if (S.KstructAccesses.size() >= 4096) return;
+        KstructKey OwnedKey{ StructName, Offset, Size, IsWrite };
         KstructAccessRecord Rec;
-        Rec.StructName = StructName;
+        Rec.StructName = OwnedKey.StructName;
         Rec.Offset = Offset;
         Rec.Size = Size;
         Rec.IsWrite = IsWrite;
         Rec.Count = 1;
         Rec.LastValue = Value;
         Rec.FirstCallerRva = CallerRva;
-        S.KstructAccesses[KeyBuf] = std::move(Rec);
+        S.KstructAccesses.emplace(std::move(OwnedKey), std::move(Rec));
     } else {
         It->second.Count++;
         It->second.LastValue = Value;
@@ -447,7 +497,9 @@ bool LoadProfileJson(const std::string& Path) {
 
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
+    S.ProfilePtr = std::make_shared<const ProfileConfig>(Prof);
     S.Profile = std::move(Prof);
+    S.ProfileVersion.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -523,7 +575,9 @@ bool LoadTimingModelJson(const std::string& Path) {
 
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
+    S.TimingModelPtr = std::make_shared<const TimingModelConfig>(Tm);
     S.TimingModel = std::move(Tm);
+    S.TimingModelVersion.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -548,7 +602,7 @@ bool WriteSummaryJson(const std::string& Path) {
     Out << "  \"elapsed_seconds\": " << S.ElapsedSeconds << ",\n";
     Out << "  \"total_blocks\": " << TotalBlocksVal << ",\n";
     Out << "  \"total_insns\": " << TotalInsnsVal << ",\n";
-    Out << "  \"seh_count\": " << S.SehCount << ",\n";
+    Out << "  \"seh_count\": " << S.AtomicSehCount.load(std::memory_order_relaxed) << ",\n";
     Out << "  \"host_step_simd_count\": " << S.HostStepSimdCount.load(std::memory_order_relaxed) << ",\n";
 
     Out << "  \"profile\": {\n";
@@ -582,25 +636,35 @@ bool WriteSummaryJson(const std::string& Path) {
         std::vector<std::string> Apis;
     };
     std::map<uint64_t, HotspotAgg> HotspotMap;
-    for (size_t Idx = 0; const auto& [Name, Rec] : S.ResolvedApis) {
-        std::vector<std::pair<uint64_t, uint64_t>> Callers(Rec.CallerCounts.begin(), Rec.CallerCounts.end());
+    std::vector<std::pair<std::string_view, const ApiRecord*>> SortedApis;
+    SortedApis.reserve(S.ResolvedApis.size());
+    for (const auto& [Name, Rec] : S.ResolvedApis) {
+        SortedApis.push_back({ Name, &Rec });
+    }
+    std::sort(SortedApis.begin(), SortedApis.end(), [](const auto& A, const auto& B) { return A.first < B.first; });
+    for (size_t Idx = 0; Idx < SortedApis.size(); ++Idx) {
+        const std::string_view Name = SortedApis[Idx].first;
+        const ApiRecord& Rec = *SortedApis[Idx].second;
+        std::vector<std::pair<uint64_t, uint64_t>> Callers(Rec.CallerCounts.begin(), Rec.CallerCounts.begin() + Rec.CallerCount);
         std::sort(Callers.begin(), Callers.end(), [](const auto& A, const auto& B) {
             return (A.second != B.second) ? (A.second > B.second) : (A.first < B.first);
         });
-        for (const auto& [CRva, Cnt] : Rec.CallerCounts) {
+        for (uint8_t J = 0; J < Rec.CallerCount; ++J) {
+            const uint64_t CRva = Rec.CallerCounts[J].first;
+            const uint64_t Cnt = Rec.CallerCounts[J].second;
             auto& H = HotspotMap[CRva];
             H.Calls += Cnt;
-            if (H.Apis.size() < 8) H.Apis.push_back(Name);
+            if (H.Apis.size() < 8) H.Apis.emplace_back(Name);
         }
-        Out << "    {\"name\": \"" << detail::JsonEscape(Name) << "\", \"count\": " << Rec.Count
+        Out << "    {\"name\": \"" << detail::JsonEscape(std::string(Name)) << "\", \"count\": " << Rec.Count
             << ", \"first_caller_rva\": \"" << HexStr(Rec.FirstCallerRva) << "\", \"is_stub\": " << (Rec.IsStub ? "true" : "false")
-            << ", \"unique_callers\": " << Rec.CallerCounts.size() << ", \"top_callers\": [";
+            << ", \"unique_callers\": " << (size_t)Rec.CallerCount << ", \"top_callers\": [";
         const size_t TopN = (Callers.size() < 5) ? Callers.size() : 5;
         for (size_t J = 0; J < TopN; J++) {
             Out << (J ? ", " : "") << "{\"rva\": \"" << HexStr(Callers[J].first) << "\", \"count\": " << Callers[J].second << "}";
         }
         Out << "]}";
-        if (++Idx < S.ResolvedApis.size()) Out << ",";
+        if (Idx + 1 < SortedApis.size()) Out << ",";
         Out << "\n";
     }
     Out << "  ],\n";
@@ -621,9 +685,15 @@ bool WriteSummaryJson(const std::string& Path) {
     Out << "  ],\n";
 
     Out << "  \"unimplemented_stubs\": [\n";
-    for (size_t Idx = 0; const auto& [Name, Count] : S.UnimplementedStubs) {
-        Out << "    {\"name\": \"" << detail::JsonEscape(Name) << "\", \"count\": " << Count << "}";
-        if (++Idx < S.UnimplementedStubs.size()) Out << ",";
+    std::vector<std::pair<std::string_view, uint64_t>> SortedStubs;
+    SortedStubs.reserve(S.UnimplementedStubs.size());
+    for (const auto& [Name, Count] : S.UnimplementedStubs) {
+        SortedStubs.push_back({ Name, Count });
+    }
+    std::sort(SortedStubs.begin(), SortedStubs.end(), [](const auto& A, const auto& B) { return A.first < B.first; });
+    for (size_t Idx = 0; Idx < SortedStubs.size(); ++Idx) {
+        Out << "    {\"name\": \"" << detail::JsonEscape(std::string(SortedStubs[Idx].first)) << "\", \"count\": " << SortedStubs[Idx].second << "}";
+        if (Idx + 1 < SortedStubs.size()) Out << ",";
         Out << "\n";
     }
     Out << "  ],\n";
@@ -777,13 +847,21 @@ bool WriteKstructProfileJson(const std::string& Path) {
     if (!Out.is_open()) return false;
     Out << "{\n  \"driver_path\": \"" << detail::JsonEscape(S.DriverPath) << "\",\n";
     Out << "  \"access_count\": " << S.KstructAccesses.size() << ",\n  \"accesses\": [\n";
-    for (size_t Idx = 0; const auto& [K, R] : S.KstructAccesses) {
-        (void)K;
+    std::vector<std::pair<std::string, const KstructAccessRecord*>> SortedKstruct;
+    SortedKstruct.reserve(S.KstructAccesses.size());
+    for (const auto& [K, R] : S.KstructAccesses) {
+        char KeyBuf[256] = {};
+        snprintf(KeyBuf, sizeof(KeyBuf), "%s:0x%llx:%u:%d", K.StructName.c_str(), (unsigned long long)K.Offset, K.Size, K.IsWrite ? 1 : 0);
+        SortedKstruct.push_back({ KeyBuf, &R });
+    }
+    std::sort(SortedKstruct.begin(), SortedKstruct.end(), [](const auto& A, const auto& B) { return A.first < B.first; });
+    for (size_t Idx = 0; Idx < SortedKstruct.size(); ++Idx) {
+        const KstructAccessRecord& R = *SortedKstruct[Idx].second;
         Out << "    {\"struct\": \"" << detail::JsonEscape(R.StructName) << "\", \"offset\": \"" << HexStr(R.Offset)
             << "\", \"offset_int\": " << R.Offset << ", \"size\": " << R.Size
             << ", \"op\": \"" << (R.IsWrite ? "write" : "read") << "\", \"count\": " << R.Count
             << ", \"last_value\": \"" << HexStr(R.LastValue) << "\", \"first_caller_rva\": \"" << HexStr(R.FirstCallerRva) << "\"}";
-        if (++Idx < S.KstructAccesses.size()) Out << ",";
+        if (Idx + 1 < SortedKstruct.size()) Out << ",";
         Out << "\n";
     }
     Out << "  ]\n}\n";

@@ -28,6 +28,7 @@ namespace UnicornThread {
     std::unordered_map<DWORD, ThreadContext*> ThreadMap;
     std::unordered_map<uint64_t, ThreadContext*> ThreadByIdMap;
     std::mutex ThreadLock;
+    std::atomic<uint32_t> ActiveRunningWorkerCount{ 0 };
     uint64_t NextThreadId = 0x100;
     uint64_t NextEthreadAddr = 0xFFFFF80600000000ULL;
     uint64_t NextStackAddr = 0xFFFFF71000000000ULL;
@@ -46,6 +47,7 @@ static DWORD ThreadEntryCore(ThreadStartInfo* Info) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     TlsContext = Ctx;
+    UnicornThread::ScopedActiveWorker WorkerGuard;
 
     {
         std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
@@ -631,16 +633,15 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
 }
 
 ThreadContext* UnicornThread::GetCurrent() {
-    if (TlsContext)
-        return TlsContext;
+    // Every writer to ThreadMap (ThreadEntryCore and KeIpiGenericCall peer threads)
+    // sets TlsContext for its own OS thread, so the primary thread returns nullptr lock-free.
+    return TlsContext;
+}
 
-    std::lock_guard<std::mutex> Lock(ThreadLock);
-    auto OsThreadId = GetCurrentThreadId();
-    auto It = ThreadMap.find(OsThreadId);
-    if (It != ThreadMap.end())
-        return It->second;
-
-    return nullptr;
+ThreadContext* UnicornThread::SetCurrentTlsContext(ThreadContext* NewCtx) {
+    ThreadContext* Prev = TlsContext;
+    TlsContext = NewCtx;
+    return Prev;
 }
 
 bool UnicornThread::IsCurrentForceAborted() {

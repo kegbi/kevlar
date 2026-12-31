@@ -64,6 +64,7 @@ private:
 
     bool isExecutable = false;
     bool isManualMapped = true;
+    bool importsParsed = false;
 
     bool MapFromFile(const std::string& path);
     void ParseHeader();

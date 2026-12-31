@@ -70,9 +70,25 @@ bool IsSafeSnapshotLeafFilename(const fs::path& Root, const std::string& Name) {
     if (Leaf.is_absolute() || Leaf.has_parent_path() || Leaf.has_root_name() || Leaf.has_root_directory())
         return false;
     std::error_code Ec1, Ec2;
-    fs::path CanonRoot = fs::weakly_canonical(Root, Ec1);
+    static std::mutex sRootCanonMu;
+    static fs::path sLastRawRoot;
+    static fs::path sLastCanonRoot;
+    fs::path CanonRoot;
+    {
+        std::lock_guard<std::mutex> G(sRootCanonMu);
+        if (sLastRawRoot == Root && !sLastCanonRoot.empty()) {
+            CanonRoot = sLastCanonRoot;
+        } else {
+            CanonRoot = fs::weakly_canonical(Root, Ec1);
+            if (!Ec1) {
+                sLastRawRoot = Root;
+                sLastCanonRoot = CanonRoot;
+            }
+        }
+    }
+    if (Ec1) return false;
     fs::path CanonTarget = fs::weakly_canonical(Root / Leaf, Ec2);
-    if (Ec1 || Ec2) return false;
+    if (Ec2) return false;
     if (CanonTarget.parent_path() != CanonRoot) return false;
     return true;
 }
@@ -193,23 +209,28 @@ bool RestoreSnapshotRegionsCoalesced(
         uint64_t RawSize = 0;
         uint64_t AlignedSize = 0;
         uint32_t EffPerms = UC_PROT_ALL;
-        std::vector<uint8_t> Buf;
+        std::string FileName;
     };
     std::vector<PendingRegion> Pending;
+    std::vector<uint8_t> ReuseBuf;
     for (const auto& RE : RegionEntries) {
-        std::ifstream MemIn(Root / RE.FileName, std::ios::binary);
-        if (!MemIn.is_open()) return false;
-        std::vector<uint8_t> Buf(RE.Size);
-        MemIn.read((char*)Buf.data(), (std::streamsize)RE.Size);
-        if (!MemIn) return false;
-
         uint32_t EffPerms = (RE.Perms <= UC_PROT_ALL) ? RE.Perms : UC_PROT_ALL;
-        if (uc_mem_write(Uc, RE.Begin, Buf.data(), (size_t)RE.Size) == UC_ERR_OK) {
-            UnicornMem::SetPageProtection(Uc, RE.Begin, RE.Size, EffPerms);
-            OutRestored++;
-        } else {
-            Pending.push_back({ RE.Begin, RE.Size, PAGE_ALIGN_UP(RE.Size), EffPerms, std::move(Buf) });
+        uint8_t Probe = 0;
+        if (uc_mem_read(Uc, RE.Begin, &Probe, 1) == UC_ERR_OK) {
+            std::ifstream MemIn(Root / RE.FileName, std::ios::binary);
+            if (!MemIn.is_open()) return false;
+            ReuseBuf.resize((size_t)RE.Size);
+            MemIn.read((char*)ReuseBuf.data(), (std::streamsize)RE.Size);
+            if (!MemIn) return false;
+            if (uc_mem_write(Uc, RE.Begin, ReuseBuf.data(), (size_t)RE.Size) == UC_ERR_OK) {
+                if (EffPerms != UnicornMem::GetPageProtection(RE.Begin, UC_PROT_ALL)) {
+                    UnicornMem::SetPageProtection(Uc, RE.Begin, RE.Size, EffPerms);
+                }
+                OutRestored++;
+                continue;
+            }
         }
+        Pending.push_back({ RE.Begin, RE.Size, PAGE_ALIGN_UP(RE.Size), EffPerms, RE.FileName });
     }
     if (Pending.empty()) {
         return true;
@@ -243,13 +264,27 @@ bool RestoreSnapshotRegionsCoalesced(
         void* SlabHost = _aligned_malloc((size_t)RunSize, 0x1000);
         bool SlabOk = false;
         if (SlabHost) {
-            memset(SlabHost, 0, (size_t)RunSize);
+            bool ReadOk = true;
             std::vector<std::pair<uint64_t, uint64_t>> SubAllocs;
             SubAllocs.reserve(J - I);
+            uint64_t CoveredEnd = RunBegin;
             for (size_t K = I; K < J; ++K) {
-                memcpy(static_cast<uint8_t*>(SlabHost) + (Pending[K].Begin - RunBegin),
-                    Pending[K].Buf.data(), (size_t)Pending[K].RawSize);
+                const uint64_t Off = Pending[K].Begin - RunBegin;
+                std::ifstream MemIn(Root / Pending[K].FileName, std::ios::binary);
+                if (!MemIn.is_open()) { ReadOk = false; break; }
+                MemIn.read(reinterpret_cast<char*>(static_cast<uint8_t*>(SlabHost) + Off), (std::streamsize)Pending[K].RawSize);
+                if (!MemIn) { ReadOk = false; break; }
+                if (Pending[K].AlignedSize > Pending[K].RawSize) {
+                    memset(static_cast<uint8_t*>(SlabHost) + Off + Pending[K].RawSize, 0,
+                        (size_t)(Pending[K].AlignedSize - Pending[K].RawSize));
+                }
+                CoveredEnd = Pending[K].Begin + Pending[K].AlignedSize;
                 SubAllocs.emplace_back(Pending[K].Begin, Pending[K].AlignedSize);
+            }
+            (void)CoveredEnd;
+            if (!ReadOk) {
+                _aligned_free(SlabHost);
+                return false;
             }
             uc_err MapErr = UC_ERR_OK;
             {
@@ -273,8 +308,13 @@ bool RestoreSnapshotRegionsCoalesced(
                 const auto& P = Pending[K];
                 void* HostAlloc = _aligned_malloc((size_t)P.AlignedSize, 0x1000);
                 if (!HostAlloc) continue;
-                memset(HostAlloc, 0, (size_t)P.AlignedSize);
-                memcpy(HostAlloc, P.Buf.data(), (size_t)P.RawSize);
+                std::ifstream MemIn(Root / P.FileName, std::ios::binary);
+                if (!MemIn.is_open()) { _aligned_free(HostAlloc); return false; }
+                MemIn.read(reinterpret_cast<char*>(HostAlloc), (std::streamsize)P.RawSize);
+                if (!MemIn) { _aligned_free(HostAlloc); return false; }
+                if (P.AlignedSize > P.RawSize) {
+                    memset(static_cast<uint8_t*>(HostAlloc) + P.RawSize, 0, (size_t)(P.AlignedSize - P.RawSize));
+                }
                 uc_err MapErr = UC_ERR_OK;
                 {
                     std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);

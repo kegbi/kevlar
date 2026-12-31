@@ -43,8 +43,9 @@ PEFile* PEFile::FindModule(std::string name) {
     for (auto& c : name)
         c = (char)tolower((unsigned char)c);
 
-    if (moduleList_namekey.contains(name)) {
-        return moduleList_namekey[name];
+    auto it = moduleList_namekey.find(name);
+    if (it != moduleList_namekey.end()) {
+        return it->second;
     }
     return 0;
 }
@@ -321,6 +322,8 @@ void PEFile::ParseExport() {
 
     PDWORD fAddr = (PDWORD)((LPBYTE)mapped_buffer + pImageExportDescriptor->AddressOfFunctions);
     std::vector<bool> HasNamedOrdinal(NumFuncs, false);
+    exports_namekey.reserve(static_cast<size_t>(NumFuncs) + static_cast<size_t>(pImageExportDescriptor->NumberOfNames));
+    exports_rvakey.reserve(static_cast<size_t>(NumFuncs));
 
     auto ReadForwarderBounded = [&](uint32_t FuncRva) -> std::string {
         if (FuncRva < ExportDirRva || (uint64_t)FuncRva >= ExportDirEnd)
@@ -387,6 +390,8 @@ void PEFile::ParseExport() {
         uint32_t FuncRva = fAddr[OrdIdx];
         if (FuncRva == 0 || FuncRva >= virtual_size)
             continue;
+        if (HasNamedOrdinal[OrdIdx])
+            continue;
         std::string OrdName = "#" + std::to_string(pImageExportDescriptor->Base + OrdIdx);
         if (FuncRva >= ExportDirRva && (uint64_t)FuncRva < ExportDirEnd) {
             std::string Fwd = ReadForwarderBounded(FuncRva);
@@ -396,9 +401,7 @@ void PEFile::ParseExport() {
             continue;
         }
         exports_namekey.try_emplace(OrdName, FuncRva);
-        if (!HasNamedOrdinal[OrdIdx]) {
-            exports_rvakey.try_emplace(FuncRva, std::move(OrdName));
-        }
+        exports_rvakey.try_emplace(FuncRva, std::move(OrdName));
     }
 }
 
@@ -411,7 +414,6 @@ PEFile::PEFile(std::string filename, std::string name, uintmax_t size) {
 
             ParseHeader();
             ParseSection();
-            ParseImport();
             ParseExport();
         }
     }
@@ -511,17 +513,25 @@ uint64_t PEFile::GetMappedImageBase() { return (uint64_t)mapped_buffer; }
 uint64_t PEFile::GetVirtualSize() { return virtual_size; }
 
 ImportData* PEFile::GetImport(std::string name) {
-
-    if (imports_namekey.contains(name)) {
-        return &imports_namekey[name];
+    if (!importsParsed) {
+        importsParsed = true;
+        ParseImport();
+    }
+    auto it = imports_namekey.find(name);
+    if (it != imports_namekey.end()) {
+        return &it->second;
     }
     return 0;
 }
 
 ImportData* PEFile::GetImport(uint64_t rva) {
-
-    if (imports_rvakey.contains(rva)) {
-        return &imports_rvakey[rva];
+    if (!importsParsed) {
+        importsParsed = true;
+        ParseImport();
+    }
+    auto it = imports_rvakey.find(rva);
+    if (it != imports_rvakey.end()) {
+        return &it->second;
     }
     return 0;
 }
@@ -529,16 +539,17 @@ ImportData* PEFile::GetImport(uint64_t rva) {
 uint64_t PEFile::GetExport(std::string name) {
     if (name.empty())
         return 0;
-    if (exports_namekey.contains(name)) {
-        return exports_namekey[name];
+    auto it = exports_namekey.find(name);
+    if (it != exports_namekey.end()) {
+        return it->second;
     }
     return 0;
 }
 
 const char* PEFile::GetExport(uint64_t rva) {
-
-    if (exports_rvakey.contains(rva)) {
-        return exports_rvakey[rva].c_str();
+    auto it = exports_rvakey.find(rva);
+    if (it != exports_rvakey.end()) {
+        return it->second.c_str();
     }
     return 0;
 }

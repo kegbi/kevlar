@@ -347,7 +347,7 @@ void UnicornEmu::ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t Image
         if (!NeedInstall) return;
         uc_hook Hk = 0;
         if (uc_hook_add(Uc, &Hk, UC_HOOK_CODE, (void*)Cr8CodePtr, nullptr, SiteVa, SiteVa) == UC_ERR_OK) {
-            uc_ctl_remove_cache(Uc, SiteVa, SiteVa + Instr.length);
+            // Startup scan runs before execution; no TBs exist yet.
             TotalHooked++;
             if (Category == 1) RdmsrCnt++;
             else if (Category == 2) WrmsrCnt++;
@@ -784,6 +784,27 @@ void UnicornEmu::InstallWatchpoints(uc_engine* Uc) {
     }
 }
 
+namespace {
+thread_local uint64_t tBatchPendingBlocks = 0;
+thread_local uint64_t tBatchPendingInsns = 0;
+thread_local std::vector<KevlarTelemetry::BbRingEntry> tBatchPendingBbRing;
+}
+
+void UnicornEmu::FlushBatchTelemetry() {
+    if (tBatchPendingBlocks > 0) {
+        KevlarTelemetry::Get().TotalBlocks.fetch_add(tBatchPendingBlocks, std::memory_order_relaxed);
+        tBatchPendingBlocks = 0;
+    }
+    if (tBatchPendingInsns > 0) {
+        KevlarTelemetry::Get().TotalInsns.fetch_add(tBatchPendingInsns, std::memory_order_relaxed);
+        tBatchPendingInsns = 0;
+    }
+    if (!tBatchPendingBbRing.empty()) {
+        KevlarTelemetry::RecordBbBatch(tBatchPendingBbRing.data(), tBatchPendingBbRing.size(), KevlarGlobal::BbRingCapacity);
+        tBatchPendingBbRing.clear();
+    }
+}
+
 void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
     if (!Uc)
         return;
@@ -849,18 +870,12 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             static thread_local std::vector<L1BbEntry> sL1BbCache;
             static thread_local uint32_t sNewTbsSinceFlush = 0;
             static thread_local uint64_t sNewTbBytesSinceFlush = 0;
-            static thread_local uint64_t sPendingBlocks = 0;
-            static thread_local uint64_t sPendingInsns = 0;
             static thread_local uint32_t sRipSampleCtr = 0;
-            auto FlushPendingTelemetry = [&]() {
-                if (sPendingBlocks > 0) {
-                    KevlarTelemetry::Get().TotalBlocks.fetch_add(sPendingBlocks, std::memory_order_relaxed);
-                    sPendingBlocks = 0;
-                }
-                if (sPendingInsns > 0) {
-                    KevlarTelemetry::Get().TotalInsns.fetch_add(sPendingInsns, std::memory_order_relaxed);
-                    sPendingInsns = 0;
-                }
+            uint64_t& sPendingBlocks = tBatchPendingBlocks;
+            uint64_t& sPendingInsns = tBatchPendingInsns;
+            auto& sPendingBbRing = tBatchPendingBbRing;
+            auto FlushPendingTelemetry = []() {
+                UnicornEmu::FlushBatchTelemetry();
             };
             if (GuestPageTables::FlushPendingWriteThrough(Uc)) {
                 FlushPendingTelemetry();
@@ -935,12 +950,13 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             const uint32_t ClampedSize = (Size > 0 && Size <= 4096) ? Size : 16;
             const uint64_t ScanKey = Addr ^ ((uint64_t)ClampedSize << 48);
             const size_t L1Idx = static_cast<size_t>(((Addr >> 2) ^ (Addr >> 14)) & kL1BbMask);
+            const bool L1Hit = (sL1BbCache[L1Idx].Key == ScanKey && (sL1BbCache[L1Idx].Flags & 1u) != 0u);
             const bool FastMode =
                 !UnicornEmu::DiagnosticHooksEnabled &&
                 !ExecTrace::IsTraceOrCheckEnabled() &&
                 !EdgeCoverage::IsEnabled() &&
                 KevlarGlobal::BbRingCapacity == 0;
-            if (FastMode && sL1BbCache[L1Idx].Key == ScanKey && (sL1BbCache[L1Idx].Flags & 1u) != 0u) {
+            if (FastMode && L1Hit) {
                 sPendingBlocks++;
                 if (KevlarGlobal::MaxInsns == 0) {
                     sPendingInsns += sL1BbCache[L1Idx].Insns;
@@ -950,6 +966,50 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                 }
                 if (sPendingBlocks >= 4096u) {
                     FlushPendingTelemetry();
+                }
+                return;
+            }
+
+            if (L1Hit) {
+                sPendingBlocks++;
+                if (KevlarGlobal::MaxInsns == 0) {
+                    sPendingInsns += sL1BbCache[L1Idx].Insns;
+                }
+                const bool InDriverRangeFast = (Addr >= DRIVER_BASE_UC && Addr < DRIVER_BASE_UC + 0x10000000ULL);
+                if ((++sRipSampleCtr & 255u) == 0u) {
+                    UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
+                }
+                if (UnicornEmu::DiagnosticHooksEnabled && InDriverRangeFast) {
+                    int CurRingIdx = RipRingIdx.fetch_add(1, std::memory_order_relaxed);
+                    auto& RingEnt = RipRingBuf[CurRingIdx % RIP_RING_SIZE];
+                    RingEnt.Rip = Addr;
+                    RingEnt.Rax = 0;
+                    RipRingTotal.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (ExecTrace::IsTraceOrCheckEnabled()) {
+                    ExecTrace::OnBlock(Uc, Addr, Size);
+                    if (KevlarGlobal::StopRequested) {
+                        FlushPendingTelemetry();
+                        return;
+                    }
+                }
+                if (EdgeCoverage::IsEnabled()) {
+                    EdgeCoverage::RecordBlock(Addr);
+                }
+                if (KevlarGlobal::BbRingCapacity > 0) {
+                    uint64_t Rva = (Addr >= DRIVER_BASE_UC) ? (Addr - DRIVER_BASE_UC) : 0;
+                    sPendingBbRing.push_back({ Addr, Rva, Size });
+                    if (sPendingBbRing.size() >= 4096u) {
+                        KevlarTelemetry::RecordBbBatch(sPendingBbRing.data(), sPendingBbRing.size(), KevlarGlobal::BbRingCapacity);
+                        sPendingBbRing.clear();
+                    }
+                }
+                if (sPendingBlocks >= 4096u) {
+                    FlushPendingTelemetry();
+                }
+                if (KevlarGlobal::StopRequested) {
+                    FlushPendingTelemetry();
+                    uc_emu_stop(Uc);
                 }
                 return;
             }
@@ -1064,7 +1124,6 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                             if (NeedInstall) {
                                 uc_hook Cr8Hk = 0;
                                 if (uc_hook_add(Uc, &Cr8Hk, UC_HOOK_CODE, (void*)Cr8CodePtr, nullptr, Cr8Va, Cr8Va) == UC_ERR_OK) {
-                                    uc_ctl_remove_cache(Uc, Cr8Va, Cr8Va + Instr.length);
                                     AddedNewCr8Hook = true;
                                 }
                             }
@@ -1096,7 +1155,6 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
                                 if (NeedInstall) {
                                     uc_hook SseHk = 0;
                                     if (uc_hook_add(Uc, &SseHk, UC_HOOK_CODE, (void*)UnicornEmu::Hooks::OnSseAlignCheck, nullptr, InsnVa, InsnVa) == UC_ERR_OK) {
-                                        uc_ctl_remove_cache(Uc, InsnVa, InsnVa + Instr.length);
                                         AddedNewCr8Hook = true;
                                     }
                                 }
@@ -1165,7 +1223,11 @@ void UnicornEmu::InstallBatchExecutionHooks(uc_engine* Uc) {
             }
             if (KevlarGlobal::BbRingCapacity > 0) {
                 uint64_t Rva = (Addr >= DRIVER_BASE_UC) ? (Addr - DRIVER_BASE_UC) : 0;
-                KevlarTelemetry::RecordBb(Addr, Rva, Size, KevlarGlobal::BbRingCapacity);
+                sPendingBbRing.push_back({ Addr, Rva, Size });
+                if (sPendingBbRing.size() >= 4096u) {
+                    KevlarTelemetry::RecordBbBatch(sPendingBbRing.data(), sPendingBbRing.size(), KevlarGlobal::BbRingCapacity);
+                    sPendingBbRing.clear();
+                }
             }
             if (KevlarGlobal::StopRequested) {
                 FlushPendingTelemetry();

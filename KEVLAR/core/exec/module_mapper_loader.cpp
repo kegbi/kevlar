@@ -1,6 +1,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/loader/environment.h"
+#include "core/memory/guest_page_tables.h"
 #include "core/memory/unicorn_memory.h"
 #include "host/providers/provider.h"
 #include <Logger/Logger.h>
@@ -28,11 +29,26 @@ struct ImgDelayDescrRaw {
     uint32_t dwTimeStamp;
 };
 
+std::unordered_map<std::string, std::pair<PEFile*, uint64_t>> gLowerModCache;
+size_t gLowerModCacheCount = 0;
+
 std::string ToLowerCopy(std::string S) {
     for (char& C : S) {
         C = (char)tolower((unsigned char)C);
     }
     return S;
+}
+
+void EnsureLowerModCache() {
+    if (gLowerModCacheCount == UnicornEmu::MappedSysMods.size() && !UnicornEmu::MappedSysMods.empty()) {
+        return;
+    }
+    gLowerModCache.clear();
+    gLowerModCache.reserve(UnicornEmu::MappedSysMods.size());
+    for (const auto& Mod : UnicornEmu::MappedSysMods) {
+        gLowerModCache.try_emplace(ToLowerCopy(Mod.Name), Mod.Pe, Mod.UcBase);
+    }
+    gLowerModCacheCount = UnicornEmu::MappedSysMods.size();
 }
 
 uint64_t DeriveNonDefaultCookie(uint64_t UcBase) {
@@ -73,12 +89,10 @@ bool ResolveExportRecursive(
 
     PEFile* Pe = nullptr;
     uint64_t TargetUcBase = 0;
-    for (const auto& Mod : UnicornEmu::MappedSysMods) {
-        if (ToLowerCopy(Mod.Name) == LowerDll) {
-            Pe = Mod.Pe;
-            TargetUcBase = Mod.UcBase;
-            break;
-        }
+    EnsureLowerModCache();
+    if (auto MIt = gLowerModCache.find(LowerDll); MIt != gLowerModCache.end()) {
+        Pe = MIt->second.first;
+        TargetUcBase = MIt->second.second;
     }
     if (!Pe) {
         Pe = PEFile::FindModule(LowerDll);
@@ -527,10 +541,11 @@ void UnicornEmu::ResolveNtoskrnlIat(uc_engine* Uc) {
         uint32_t OrigRva = Desc.OriginalFirstThunk ? Desc.OriginalFirstThunk : Desc.FirstThunk;
         uint32_t ThunkRva = Desc.FirstThunk;
 
+        const bool UseDirectHost = !Uc || !GuestPageTables::HasAnyCr3Overrides();
         while ((uint64_t)ThunkRva + sizeof(uint64_t) <= NtosMod->Size &&
                (uint64_t)OrigRva + sizeof(uint64_t) <= NtosMod->Size) {
             uint64_t CurVal = 0;
-            if (Uc) {
+            if (!UseDirectHost) {
                 if (uc_mem_read(Uc, NtosMod->UcBase + ThunkRva, &CurVal, sizeof(CurVal)) != UC_ERR_OK) {
                     CurVal = *(uint64_t*)(HostBase + ThunkRva);
                 }
@@ -582,7 +597,7 @@ void UnicornEmu::ResolveNtoskrnlIat(uc_engine* Uc) {
 
                 if (ResolvedAddr) {
                     *(uint64_t*)(HostBase + ThunkRva) = ResolvedAddr;
-                    if (Uc) {
+                    if (!UseDirectHost) {
                         uc_mem_write(Uc, NtosMod->UcBase + ThunkRva, &ResolvedAddr, sizeof(ResolvedAddr));
                     }
                     if (DllLower == "ci.dll" && ResolvedFuncName == "CiInitialize") {
@@ -608,8 +623,11 @@ void UnicornEmu::CleanupLoadedModules() {
     {
         std::lock_guard<std::mutex> Guard(SysModFuncCacheLock);
         SysModFuncCache.clear();
+    ClearSysModMissCache();
     }
     MappedSysMods.clear();
+    gLowerModCache.clear();
+    gLowerModCacheCount = 0;
     NextSysModAddr = SYSMOD_BASE_UC;
     PEFile::ClearLoadedModules();
 }

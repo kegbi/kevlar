@@ -57,7 +57,8 @@ bool FindAllocation(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t
 void SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_t Size, uint32_t Perms);
 void SetLogicalPageProtection(uint64_t UcAddr, uint64_t Size, uint32_t Perms);
 uint32_t GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms = UC_PROT_ALL);
-void ClearPageProtection(uint64_t UcAddr, uint64_t Size);
+void ClearPageProtection(uint64_t UcAddr, uint64_t Size, bool NotifyPt = true);
+bool HasProtectionOverrides();
 void ResetAllPageProtections();
 uint64_t GetProtectionEpoch();
 bool SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, uint64_t CurrentPc = 0);

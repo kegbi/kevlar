@@ -4,6 +4,7 @@
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include "core/loader/os_layout.h"
+#include "core/memory/guest_page_tables.h"
 
 #include "api/ps/ps_process.h"
 #include "api/ps/ps_silo_prefix.h"
@@ -77,18 +78,21 @@ std::unordered_map<uint64_t, uint64_t> gAcpiCachedTables;
 } // namespace
 
 static bool IsEffectiveGuestCpuAmd() {
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
     if (Prof.Loaded && !Prof.CpuVendor.empty()) {
         return Prof.CpuVendor == "AuthenticAMD";
     }
     if (UnicornEmu::IntelCpuSpoofEnabled) {
         return false;
     }
-    int CpuInfo[4] = {};
-    __cpuid(CpuInfo, 0);
-    return (uint32_t)CpuInfo[1] == 0x68747541u && // "Auth"
-           (uint32_t)CpuInfo[3] == 0x69746E65u && // "enti"
-           (uint32_t)CpuInfo[2] == 0x444D4163u;   // "cAMD"
+    static const bool sHostIsAmd = []() {
+        int CpuInfo[4] = {};
+        __cpuid(CpuInfo, 0);
+        return (uint32_t)CpuInfo[1] == 0x68747541u && // "Auth"
+               (uint32_t)CpuInfo[3] == 0x69746E65u && // "enti"
+               (uint32_t)CpuInfo[2] == 0x444D4163u;   // "cAMD"
+    }();
+    return sHostIsAmd;
 }
 
 static uint64_t h_HalGetBusDataByOffset(uint64_t BusDataType, uint64_t BusNumber, uint64_t SlotNumber, PVOID Buffer, uint64_t Offset, uint64_t Length) {
@@ -405,42 +409,34 @@ static void h_RtlGetDefaultCodePage(PUSHORT AnsiCodePage, PUSHORT OemCodePage) {
 }
 
 static BOOLEAN h_HalQueryRealTimeClock(PTIME_FIELDS TimeFields) {
-    if (!TimeFields || !UcPtr(TimeFields))
+    auto* HostTf = TimeFields ? UcPtr(TimeFields) : nullptr;
+    if (!HostTf)
         return FALSE;
     LARGE_INTEGER NowSys{};
     NowSys.QuadPart = GetVirtualSystemTime100Ns();
-    uint64_t ScratchUc = 0;
-    auto* Uc = UnicornThread::GetCurrentEngine();
-    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
-    if (Uc) ScratchUc = UnicornMem::AllocatePoolWithTag(Uc, sizeof(LARGE_INTEGER), 'cTRH');
-    if (ScratchUc) {
-        if (auto* HostLi = (LARGE_INTEGER*)UnicornMem::UcToHost(ScratchUc)) {
-            *HostLi = NowSys;
-            h_RtlTimeToTimeFields((PLARGE_INTEGER)ScratchUc, TimeFields);
-        }
-        UnicornMem::FreePool(Uc, ScratchUc);
-        return TRUE;
-    }
-    return FALSE;
+    using FnRtlTimeToTimeFields = void(NTAPI*)(PLARGE_INTEGER, PTIME_FIELDS);
+    static auto Fn = (FnRtlTimeToTimeFields)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlTimeToTimeFields");
+    if (!Fn)
+        return FALSE;
+    TIME_FIELDS LocalTf{};
+    Fn(&NowSys, &LocalTf);
+    *HostTf = LocalTf;
+    return TRUE;
 }
 
 static BOOLEAN h_HalSetRealTimeClock(PTIME_FIELDS TimeFields) {
-    if (!TimeFields || !UcPtr(TimeFields))
+    auto* HostTf = TimeFields ? UcPtr(TimeFields) : nullptr;
+    if (!HostTf)
         return FALSE;
-    auto* Uc = UnicornThread::GetCurrentEngine();
-    if (!Uc) Uc = UnicornEmu::PrimaryEngine;
-    if (!Uc)
+    using FnRtlTimeFieldsToTime = BOOLEAN(NTAPI*)(PTIME_FIELDS, PLARGE_INTEGER);
+    static auto Fn = (FnRtlTimeFieldsToTime)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlTimeFieldsToTime");
+    if (!Fn)
         return FALSE;
-    uint64_t ScratchUc = UnicornMem::AllocatePoolWithTag(Uc, sizeof(LARGE_INTEGER), 'cTRH');
-    auto* HostLi = ScratchUc ? (LARGE_INTEGER*)UnicornMem::UcToHost(ScratchUc) : nullptr;
-    if (!ScratchUc || !HostLi)
+    TIME_FIELDS LocalTf = *HostTf;
+    LARGE_INTEGER Li{};
+    if (!Fn(&LocalTf, &Li) || Li.QuadPart <= 0)
         return FALSE;
-    HostLi->QuadPart = 0;
-    BOOLEAN Ok = h_RtlTimeFieldsToTime(TimeFields, (PLARGE_INTEGER)ScratchUc);
-    int64_t NewSys = HostLi->QuadPart;
-    UnicornMem::FreePool(Uc, ScratchUc);
-    if (!Ok || NewSys <= 0)
-        return FALSE;
+    int64_t NewSys = Li.QuadPart;
     SetVirtualSystemTime100Ns(NewSys, nullptr);
     Logger::Log("{GRN}\tHalSetRealTimeClock: updated hermetic virtual SystemTime -> %lld{RESET}\n", (long long)NewSys);
     return TRUE;
@@ -542,14 +538,36 @@ static void* h_memset(void* Dst, int Val, size_t Count) {
     if (!CurUc) CurUc = UnicornEmu::PrimaryEngine;
     uint64_t CurVa = (uint64_t)Dst;
     size_t Rem = Count;
+    const bool HasCr3Ov = GuestPageTables::HasAnyCr3Overrides();
+    uint8_t FillBuf[4096];
+    bool FillInit = false;
     while (Rem > 0) {
+        if (!HasCr3Ov && !GuestPageTables::IsSelfRefVa(CurVa) && !GuestPageTables::IsPfnDatabaseVa(CurVa)) {
+            uint64_t Base = 0, AllocSize = 0;
+            void* Host = nullptr;
+            if (UnicornMem::FindAllocation(CurVa, Base, Host, AllocSize) && Host) {
+                size_t Contig = (size_t)((Base + AllocSize) - CurVa);
+                size_t Chunk = (Rem < Contig) ? Rem : Contig;
+                if (CurVa < GuestPageTables::kSelfRefWindowStart && CurVa + Chunk > GuestPageTables::kSelfRefWindowStart)
+                    Chunk = (size_t)(GuestPageTables::kSelfRefWindowStart - CurVa);
+                if (CurVa < GuestPageTables::kPfnDatabaseBaseVa && CurVa + Chunk > GuestPageTables::kPfnDatabaseBaseVa)
+                    Chunk = (size_t)(GuestPageTables::kPfnDatabaseBaseVa - CurVa);
+                memset(static_cast<uint8_t*>(Host) + (CurVa - Base), Val, Chunk);
+                CurVa += Chunk;
+                Rem -= Chunk;
+                continue;
+            }
+        }
         size_t PageRem = (size_t)(0x1000ULL - (CurVa & 0xFFFULL));
         size_t Chunk = (Rem < PageRem) ? Rem : PageRem;
         if (void* HostChunk = UnicornMem::ResolveGuestToHost(CurVa)) {
             memset(HostChunk, Val, Chunk);
         } else if (CurUc) {
-            std::vector<uint8_t> Buf(Chunk, (uint8_t)Val);
-            uc_mem_write(CurUc, CurVa, Buf.data(), Chunk);
+            if (!FillInit) {
+                memset(FillBuf, Val, sizeof(FillBuf));
+                FillInit = true;
+            }
+            uc_mem_write(CurUc, CurVa, FillBuf, Chunk);
         }
         CurVa += Chunk;
         Rem -= Chunk;

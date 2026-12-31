@@ -4,6 +4,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include <Logger/Logger.h>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <sstream>
@@ -36,7 +37,15 @@ std::shared_ptr<CtxMemTraceState> SnapshotActiveTrace() {
     return g_ActiveReplayTrace;
 }
 
+std::atomic<uint32_t> gDataCountFast{ 0 };
+std::atomic<uint32_t> gUsrCountFast{ 0 };
+std::atomic<uint32_t> gTextBbCountFast{ 0 };
+std::atomic<uint32_t> gCtxCountFast{ 0 };
+std::atomic<uint32_t> gCtxMaxFast{ 2000 };
+std::atomic<uint32_t> gDrvWatchCountFast{ 0 };
+
 void DataMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, int64_t Value, void*) {
+    if (gDataCountFast.load(std::memory_order_relaxed) >= 2000) return;
     auto St = SnapshotActiveTrace();
     const auto& Spans = KevlarGlobal::LayoutSpans;
     uint64_t DataLo = DRIVER_BASE_UC + Spans.DataStartRva;
@@ -50,6 +59,7 @@ void DataMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size,
         std::lock_guard<std::mutex> Guard(St->Mutex);
         if (St->DataCount >= 2000 || !St->SeenDataKeys.insert(Key).second) return;
         St->DataCount++;
+        gDataCountFast.store((uint32_t)St->DataCount, std::memory_order_relaxed);
     }
     uint64_t Val = (uint64_t)Value;
     if (!IsWrite && Size > 0 && Size <= 8) { Val = 0; uc_mem_read(Uc, Address, &Val, (size_t)Size); }
@@ -57,6 +67,7 @@ void DataMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size,
 }
 
 void UsrMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, int64_t Value, void*) {
+    if (gUsrCountFast.load(std::memory_order_relaxed) >= 2000) return;
     auto St = SnapshotActiveTrace();
     if (!St) return;
     uint64_t RipRva = ReadDriverRvaForTrace(Uc);
@@ -67,6 +78,7 @@ void UsrMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, 
         std::lock_guard<std::mutex> Guard(St->Mutex);
         if (St->UsrCount >= 2000 || !St->SeenUsrKeys.insert(Key).second) return;
         St->UsrCount++;
+        gUsrCountFast.store((uint32_t)St->UsrCount, std::memory_order_relaxed);
     }
     uint64_t Val = (uint64_t)Value;
     if (!IsWrite && Size > 0 && Size <= 8) { Val = 0; uc_mem_read(Uc, Address, &Val, (size_t)Size); }
@@ -75,6 +87,7 @@ void UsrMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, 
 }
 
 void TextBbTraceCb(uc_engine*, uint64_t Address, uint32_t Size, void*) {
+    if (gTextBbCountFast.load(std::memory_order_relaxed) >= 1000) return;
     auto St = SnapshotActiveTrace();
     const auto& Spans = KevlarGlobal::LayoutSpans;
     uint64_t TextLo = DRIVER_BASE_UC + (Spans.TextStartRva ? Spans.TextStartRva : 0x1000ULL);
@@ -85,12 +98,14 @@ void TextBbTraceCb(uc_engine*, uint64_t Address, uint32_t Size, void*) {
         std::lock_guard<std::mutex> Guard(St->Mutex);
         if (St->TextBbCount >= 1000 || !St->SeenTextBbs.insert(Rva).second) return;
         St->TextBbCount++;
+        gTextBbCountFast.store((uint32_t)St->TextBbCount, std::memory_order_relaxed);
     }
     Logger::Log("[TEXT_BB] drv+0x%llx sz=%u\n", Rva, Size);
 }
 
 void DrvWriteWatchCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, int64_t Value, void*) {
     if (Type != UC_MEM_WRITE || !g_DrvWriteWatch.Enabled || Address < DRIVER_BASE_UC) return;
+    if (gDrvWatchCountFast.load(std::memory_order_relaxed) >= 512) return;
     uint64_t Rva = Address - DRIVER_BASE_UC;
     bool InMain = (Rva >= g_DrvWriteWatch.LoRva && Rva < g_DrvWriteWatch.HiRva);
     bool InList = (g_DrvWriteWatch.WatchList && Rva >= g_DrvWriteWatch.ListRva && Rva < g_DrvWriteWatch.ListRva + 0x10ULL);
@@ -101,6 +116,7 @@ void DrvWriteWatchCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size
         std::lock_guard<std::mutex> Guard(g_DrvWriteWatch.Mutex);
         if (g_DrvWriteWatch.Count >= 512 || !g_DrvWriteWatch.Seen.insert(Key).second) return;
         g_DrvWriteWatch.Count++;
+        gDrvWatchCountFast.store((uint32_t)g_DrvWriteWatch.Count, std::memory_order_relaxed);
     }
     Logger::Log("[DRV_W] drv+0x%llx sz=%d rip_rva=0x%llx val=0x%llx\n", Rva, Size, RipRva, (uint64_t)Value);
 }
@@ -108,6 +124,19 @@ void DrvWriteWatchCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size
 } // namespace
 
 void SetActiveReplayTrace(std::shared_ptr<CtxMemTraceState> Trace) {
+    if (Trace) {
+        std::lock_guard<std::mutex> Guard(Trace->Mutex);
+        gDataCountFast.store((uint32_t)Trace->DataCount, std::memory_order_relaxed);
+        gUsrCountFast.store((uint32_t)Trace->UsrCount, std::memory_order_relaxed);
+        gTextBbCountFast.store((uint32_t)Trace->TextBbCount, std::memory_order_relaxed);
+        gCtxCountFast.store((uint32_t)Trace->Count, std::memory_order_relaxed);
+        gCtxMaxFast.store((uint32_t)Trace->MaxLogs, std::memory_order_relaxed);
+    } else {
+        gDataCountFast.store(0, std::memory_order_relaxed);
+        gUsrCountFast.store(0, std::memory_order_relaxed);
+        gTextBbCountFast.store(0, std::memory_order_relaxed);
+        gCtxCountFast.store(0, std::memory_order_relaxed);
+    }
     std::lock_guard<std::mutex> Lk(g_ReplayTraceMu);
     g_ActiveReplayTrace = std::move(Trace);
 }
@@ -155,6 +184,7 @@ void RemoveReplayTraceHooks(void* UcEnginePtr) {
 
 void CtxMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, int64_t Value, void* UserData) {
     (void)UserData;
+    if (gCtxCountFast.load(std::memory_order_relaxed) >= gCtxMaxFast.load(std::memory_order_relaxed)) return;
     auto St = SnapshotActiveTrace();
     if (!St || Address < St->BaseUc) return;
     uint64_t Off = Address - St->BaseUc;
@@ -166,6 +196,7 @@ void CtxMemTraceCb(uc_engine* Uc, uc_mem_type Type, uint64_t Address, int Size, 
         std::lock_guard<std::mutex> Guard(St->Mutex);
         if (St->Count >= St->MaxLogs || !St->SeenKeys.insert(Key).second) return;
         St->Count++;
+        gCtxCountFast.store((uint32_t)St->Count, std::memory_order_relaxed);
     }
     uint64_t Val = (uint64_t)Value;
     if (!IsWrite && Size > 0 && Size <= 8) { Val = 0; uc_mem_read(Uc, Address, &Val, (size_t)Size); }
@@ -188,6 +219,7 @@ void EnableDrvWriteWatch(uint64_t LoRva, uint64_t HiRva, uint64_t ListRva) {
         detail::g_DrvWriteWatch.ListRva = ListRva;
         detail::g_DrvWriteWatch.Count = 0;
         detail::g_DrvWriteWatch.Seen.clear();
+        detail::gDrvWatchCountFast.store(0, std::memory_order_relaxed);
     }
     if (UnicornEmu::PrimaryEngine != nullptr) {
         detail::InstallReplayTraceHooks(UnicornEmu::PrimaryEngine);

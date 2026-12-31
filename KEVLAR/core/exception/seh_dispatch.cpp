@@ -94,6 +94,7 @@ bool SehDispatch::Initialize() {
         std::lock_guard<std::mutex> G(RegisteredModulesLock);
         RegisteredModules.clear();
     }
+    SehDetail::ClearHandlerClassifyCache();
     gSehStack.clear();
     return true;
 }
@@ -273,11 +274,11 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
         Logger::Log("{YEL}SEH DISABLED: code=0x%08x at RIP=0x%llx — falling through{RESET}\n", ExceptionCode, Rip);
         return false;
     }
+    uint64_t UnwoundGprs[16] = {};
+    SehDetail::ReadAllGprs(Uc, UnwoundGprs);
     uint64_t OriginalRip = 0;
+    uint64_t OriginalRsp = UnwoundGprs[4];
     uc_reg_read(Uc, UC_X86_REG_RIP, &OriginalRip);
-
-    uint64_t OriginalRsp = 0;
-    uc_reg_read(Uc, UC_X86_REG_RSP, &OriginalRsp);
 
     Logger::Log("{MAG}SEH Dispatch: code=0x%08x at RIP=0x%llx fault=0x%llx access=%llu{RESET}\n",
         ExceptionCode, OriginalRip, FaultAddress, (unsigned long long)AccessType);
@@ -290,29 +291,22 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
         Ev.FaultAddress = FaultAddress;
         Ev.FirstChance = 1;
         DiagCenter::Instance().ResolveVaToModule(OriginalRip, Ev.Base.ModuleBase, Ev.Base.ModuleRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-        {
-            uint64_t TmpBase = 0;
-            uint32_t TmpRva = 0;
-            DiagCenter::Instance().ResolveVaToModule(OriginalRip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-            Ev.Base.ModuleBase = TmpBase;
-            Ev.Base.ModuleRva = TmpRva;
-        }
-        uc_reg_read(Uc, UC_X86_REG_RAX, &Ev.GprAX);
-        uc_reg_read(Uc, UC_X86_REG_RBX, &Ev.GprBX);
-        uc_reg_read(Uc, UC_X86_REG_RCX, &Ev.GprCX);
-        uc_reg_read(Uc, UC_X86_REG_RDX, &Ev.GprDX);
-        uc_reg_read(Uc, UC_X86_REG_RSI, &Ev.GprSI);
-        uc_reg_read(Uc, UC_X86_REG_RDI, &Ev.GprDI);
-        uc_reg_read(Uc, UC_X86_REG_RSP, &Ev.GprSP);
-        uc_reg_read(Uc, UC_X86_REG_RBP, &Ev.GprBP);
-        uc_reg_read(Uc, UC_X86_REG_R8, &Ev.GprR8);
-        uc_reg_read(Uc, UC_X86_REG_R9, &Ev.GprR9);
-        uc_reg_read(Uc, UC_X86_REG_R10, &Ev.GprR10);
-        uc_reg_read(Uc, UC_X86_REG_R11, &Ev.GprR11);
-        uc_reg_read(Uc, UC_X86_REG_R12, &Ev.GprR12);
-        uc_reg_read(Uc, UC_X86_REG_R13, &Ev.GprR13);
-        uc_reg_read(Uc, UC_X86_REG_R14, &Ev.GprR14);
-        uc_reg_read(Uc, UC_X86_REG_R15, &Ev.GprR15);
+        Ev.GprAX  = UnwoundGprs[0];
+        Ev.GprCX  = UnwoundGprs[1];
+        Ev.GprDX  = UnwoundGprs[2];
+        Ev.GprBX  = UnwoundGprs[3];
+        Ev.GprSP  = UnwoundGprs[4];
+        Ev.GprBP  = UnwoundGprs[5];
+        Ev.GprSI  = UnwoundGprs[6];
+        Ev.GprDI  = UnwoundGprs[7];
+        Ev.GprR8  = UnwoundGprs[8];
+        Ev.GprR9  = UnwoundGprs[9];
+        Ev.GprR10 = UnwoundGprs[10];
+        Ev.GprR11 = UnwoundGprs[11];
+        Ev.GprR12 = UnwoundGprs[12];
+        Ev.GprR13 = UnwoundGprs[13];
+        Ev.GprR14 = UnwoundGprs[14];
+        Ev.GprR15 = UnwoundGprs[15];
         uint64_t Eflags = 0;
         uc_reg_read(Uc, UC_X86_REG_RFLAGS, &Eflags);
         Ev.Eflags = (uint32_t)Eflags;
@@ -323,8 +317,6 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
 
     uint64_t WalkRip = OriginalRip;
     uint64_t WalkRsp = OriginalRsp;
-    uint64_t UnwoundGprs[16] = {};
-    SehDetail::ReadAllGprs(Uc, UnwoundGprs);
     bool PoppedUnmappedCallTarget = false;
     std::vector<WalkedFrameScopeInfo> WalkedScopes;
 

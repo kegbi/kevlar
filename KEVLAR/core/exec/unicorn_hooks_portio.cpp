@@ -326,7 +326,7 @@ bool PopulateSyntheticPciHeader(uint32_t Bus, uint32_t Dev, uint32_t Func, uint8
     memset(Cfg, 0xFF, sizeof(Cfg));
     if (Bus > 1) return false;
 
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
     bool IsAmd = false;
     if (Prof.Loaded && Prof.CpuVendor == "AuthenticAMD") {
         IsAmd = true;

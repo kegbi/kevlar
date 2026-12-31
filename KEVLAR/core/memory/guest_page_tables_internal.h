@@ -7,6 +7,7 @@
 #include "api/nt/nt_memory.h"
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +27,9 @@ struct ProcessHierarchy {
     uint64_t Cr3Phys = 0;
     uint64_t OwnerProcUc = 0;
     uint64_t* Pml4Host = nullptr;
+    uint64_t LastEnsuredTopologyEpoch = 0;
+    uint64_t LastEnsuredPhysLowEnd = 0;
+    uint64_t LastEnsuredPhysHighEnd = 0;
     std::unordered_map<uint64_t, uint64_t> ChunkToPtPa; // (ChunkVaBase >> 21) -> PtPa
 };
 
@@ -74,6 +78,12 @@ struct PfnPageInfo {
 
 extern std::unordered_map<uint64_t, PfnPageInfo> gPhysPfnInfo;
 extern std::unordered_map<uint64_t, void*> gPfnDbPages; // PageOff -> 4 KB aligned host buffer
+extern std::unordered_map<uint64_t, uint64_t> gPfnDbPageGen;
+extern uint64_t gPfnDbGeneration;
+extern uint64_t gPfnDbLastEnsuredPhysLowEnd;
+extern uint64_t gPfnDbLastEnsuredPhysHighEnd;
+extern uint64_t gPfnDbLastEnsuredInfoSize;
+extern std::atomic<uint64_t> gMappingTopologyEpoch;
 
 extern std::mutex gSelfRefMapLock;
 extern std::unordered_map<uc_engine*, std::unordered_set<uint64_t>> gEngineSelfRefPages;
@@ -82,12 +92,12 @@ extern std::atomic<uint64_t> gCr3OverrideEpoch;
 extern uint64_t gHugeDirOverrideEpoch;
 
 // ScopeKey: 0ULL for shared kernel space (>= 0xFFFF800000000000), else Cr3Phys for user space.
-extern std::unordered_map<uint64_t, std::unordered_map<uint64_t, EnginePteOverride>> gCr3PteOverrides;
+extern std::unordered_map<uint64_t, std::map<uint64_t, EnginePteOverride>> gCr3PteOverrides;
 extern std::unordered_map<uint64_t, std::unordered_set<uint64_t>> gCr3Blocked2MbChunks;
 extern std::unordered_map<uint64_t, std::unordered_map<uint64_t, Huge1GbOverride>> gCr3Huge1GbOverrides;
 extern std::unordered_map<uint64_t, std::unordered_set<uint64_t>> gCr3Blocked512GbSlots;
 
-extern std::unordered_map<uc_engine*, std::unordered_map<uint64_t, EnginePteOverride>> gEngineAppliedOverrides;
+extern std::unordered_map<uc_engine*, std::map<uint64_t, EnginePteOverride>> gEngineAppliedOverrides;
 extern std::unordered_map<uc_engine*, uint64_t> gEngineAppliedHugeDirEpoch;
 
 extern std::atomic<bool> gHasPendingWriteThrough;

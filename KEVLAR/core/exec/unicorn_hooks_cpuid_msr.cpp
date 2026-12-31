@@ -26,20 +26,33 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
     __cpuidex(CpuInfo, (int)Rax, UsesSubleaf ? (int)Rcx : 0);
     uint64_t DriverRva = Rip - DRIVER_BASE_UC;
 
-    int HostLeaf0[4] = { 0 };
-    __cpuid(HostLeaf0, 0);
-    char HostVendorBuf[13] = {};
-    memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
-    memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
-    memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
-    std::string HostVendor(HostVendorBuf, 12);
+    static const std::string sHostVendor = []() {
+        int HostLeaf0[4] = { 0 };
+        __cpuid(HostLeaf0, 0);
+        char HostVendorBuf[13] = {};
+        memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
+        memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
+        memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
+        return std::string(HostVendorBuf, 12);
+    }();
+    static const uint32_t sHostMaxBasicLeaf = []() {
+        int HostLeaf0[4] = { 0 };
+        __cpuid(HostLeaf0, 0);
+        return (uint32_t)HostLeaf0[0];
+    }();
+    static const uint32_t sHostMaxExtLeaf = []() {
+        int HostExt0[4] = { 0 };
+        __cpuid(HostExt0, (int)0x80000000u);
+        return (uint32_t)HostExt0[0];
+    }();
+    const std::string& HostVendor = sHostVendor;
     const bool HostIsIntel = (HostVendor == "GenuineIntel");
     const bool HostIsAmd = (HostVendor == "AuthenticAMD");
 
-    const auto Prof = KevlarTelemetry::GetProfileSnapshot();
-    std::string EffVendor = HostVendor;
+    const auto& Prof = KevlarTelemetry::GetProfileRef();
+    std::string_view EffVendor = HostVendor;
     if (Prof.Loaded && Prof.CpuVendor.size() >= 12) {
-        EffVendor = Prof.CpuVendor.substr(0, 12);
+        EffVendor = std::string_view(Prof.CpuVendor).substr(0, 12);
     } else if (IntelCpuSpoofEnabled) {
         EffVendor = "GenuineIntel";
     }
@@ -59,10 +72,8 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         }
     }
 
-    int HostExt0[4] = { 0 };
-    __cpuid(HostExt0, (int)0x80000000u);
-    uint32_t MaxBasicLeaf = (uint32_t)HostLeaf0[0];
-    uint32_t MaxExtLeaf = (uint32_t)HostExt0[0];
+    uint32_t MaxBasicLeaf = sHostMaxBasicLeaf;
+    uint32_t MaxExtLeaf = sHostMaxExtLeaf;
     if (IntelCpuSpoofEnabled && (!Prof.Loaded || EffIsIntel)) {
         MaxBasicLeaf = 0x20u;
         MaxExtLeaf = 0x80000008u;
@@ -217,7 +228,7 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         memcpy(&CpuInfo[3], EffVendor.data() + 4, 4);
         memcpy(&CpuInfo[2], EffVendor.data() + 8, 4);
         if (DiagnosticHooksEnabled) {
-            Logger::Log("{RED}  [CPUID 0] VendorID: %s  MaxLeaf: %d{RESET}\n", EffVendor.c_str(), CpuInfo[0]);
+            Logger::Log("{RED}  [CPUID 0] VendorID: %.*s  MaxLeaf: %d{RESET}\n", (int)EffVendor.size(), EffVendor.data(), CpuInfo[0]);
         }
     }
 
@@ -408,13 +419,6 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         Ev.Base.Sequence = DIAG_SEQ;
         Ev.Base.Rip = Rip;
         DiagCenter::Instance().ResolveVaToModule(Rip, Ev.Base.ModuleBase, Ev.Base.ModuleRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-        {
-            uint64_t TmpBase = 0;
-            uint32_t TmpRva = 0;
-            DiagCenter::Instance().ResolveVaToModule(Rip, TmpBase, TmpRva, Ev.ModuleName, sizeof(Ev.ModuleName));
-            Ev.Base.ModuleBase = TmpBase;
-            Ev.Base.ModuleRva = TmpRva;
-        }
         Ev.Leaf = (uint32_t)Rax;
         Ev.SubLeaf = (uint32_t)Rcx;
         int OrigCpuInfo[4] = {};

@@ -4,9 +4,11 @@
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
+#include <tmmintrin.h>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -338,41 +340,56 @@ inline __m128i ExecSrli128(__m128i V, uint8_t Imm) {
 }
 
 inline __m128i ExecPshufd(__m128i S, uint8_t Imm) {
-    uint32_t In[4], Out[4];
-    std::memcpy(In, &S, 16);
-    Out[0] = In[Imm & 3u];
-    Out[1] = In[(Imm >> 2) & 3u];
-    Out[2] = In[(Imm >> 4) & 3u];
-    Out[3] = In[(Imm >> 6) & 3u];
-    __m128i R;
-    std::memcpy(&R, Out, 16);
-    return R;
+    static const std::array<__m128i, 256> kMasks = []() {
+        std::array<__m128i, 256> T{};
+        for (int I = 0; I < 256; ++I) {
+            uint8_t M[16];
+            for (int D = 0; D < 4; ++D) {
+                uint8_t Sel = static_cast<uint8_t>((I >> (D * 2)) & 3u);
+                M[D * 4 + 0] = Sel * 4 + 0;
+                M[D * 4 + 1] = Sel * 4 + 1;
+                M[D * 4 + 2] = Sel * 4 + 2;
+                M[D * 4 + 3] = Sel * 4 + 3;
+            }
+            std::memcpy(&T[I], M, 16);
+        }
+        return T;
+    }();
+    return _mm_shuffle_epi8(S, kMasks[Imm]);
 }
 
 inline __m128i ExecPshufhw(__m128i S, uint8_t Imm) {
-    uint16_t In[8], Out[8];
-    std::memcpy(In, &S, 16);
-    Out[0] = In[0]; Out[1] = In[1]; Out[2] = In[2]; Out[3] = In[3];
-    Out[4] = In[4 + (Imm & 3u)];
-    Out[5] = In[4 + ((Imm >> 2) & 3u)];
-    Out[6] = In[4 + ((Imm >> 4) & 3u)];
-    Out[7] = In[4 + ((Imm >> 6) & 3u)];
-    __m128i R;
-    std::memcpy(&R, Out, 16);
-    return R;
+    static const std::array<__m128i, 256> kMasks = []() {
+        std::array<__m128i, 256> T{};
+        for (int I = 0; I < 256; ++I) {
+            uint8_t M[16] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            for (int W = 0; W < 4; ++W) {
+                uint8_t Sel = static_cast<uint8_t>(4 + ((I >> (W * 2)) & 3u));
+                M[8 + W * 2 + 0] = Sel * 2 + 0;
+                M[8 + W * 2 + 1] = Sel * 2 + 1;
+            }
+            std::memcpy(&T[I], M, 16);
+        }
+        return T;
+    }();
+    return _mm_shuffle_epi8(S, kMasks[Imm]);
 }
 
 inline __m128i ExecPshuflw(__m128i S, uint8_t Imm) {
-    uint16_t In[8], Out[8];
-    std::memcpy(In, &S, 16);
-    Out[0] = In[Imm & 3u];
-    Out[1] = In[(Imm >> 2) & 3u];
-    Out[2] = In[(Imm >> 4) & 3u];
-    Out[3] = In[(Imm >> 6) & 3u];
-    Out[4] = In[4]; Out[5] = In[5]; Out[6] = In[6]; Out[7] = In[7];
-    __m128i R;
-    std::memcpy(&R, Out, 16);
-    return R;
+    static const std::array<__m128i, 256> kMasks = []() {
+        std::array<__m128i, 256> T{};
+        for (int I = 0; I < 256; ++I) {
+            uint8_t M[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 10, 11, 12, 13, 14, 15 };
+            for (int W = 0; W < 4; ++W) {
+                uint8_t Sel = static_cast<uint8_t>((I >> (W * 2)) & 3u);
+                M[W * 2 + 0] = Sel * 2 + 0;
+                M[W * 2 + 1] = Sel * 2 + 1;
+            }
+            std::memcpy(&T[I], M, 16);
+        }
+        return T;
+    }();
+    return _mm_shuffle_epi8(S, kMasks[Imm]);
 }
 
 inline __m128i ExecShufps(__m128i D, __m128i S, uint8_t Imm) {
@@ -409,10 +426,17 @@ bool ExecuteRegion(
     }
 
     if (Reg.MaxXmmUsed < 0 || Reg.MaxXmmUsed >= 16) return false;
+    static int kXmmRegIds[16] = {
+        UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2, UC_X86_REG_XMM3,
+        UC_X86_REG_XMM4, UC_X86_REG_XMM5, UC_X86_REG_XMM6, UC_X86_REG_XMM7,
+        UC_X86_REG_XMM8, UC_X86_REG_XMM9, UC_X86_REG_XMM10, UC_X86_REG_XMM11,
+        UC_X86_REG_XMM12, UC_X86_REG_XMM13, UC_X86_REG_XMM14, UC_X86_REG_XMM15
+    };
     alignas(16) __m128i Xmm[16];
-    for (int I = 0; I <= Reg.MaxXmmUsed; ++I) {
-        if (uc_reg_read(Uc, UC_X86_REG_XMM0 + I, &Xmm[I]) != UC_ERR_OK) return false;
-    }
+    void* XmmPtrs[16];
+    const int XmmCount = Reg.MaxXmmUsed + 1;
+    for (int I = 0; I < XmmCount; ++I) XmmPtrs[I] = &Xmm[I];
+    if (uc_reg_read_batch(Uc, kXmmRegIds, XmmPtrs, XmmCount) != UC_ERR_OK) return false;
 
     const size_t Count = Reg.Ops.size();
     const Sse2Op* Data = Reg.Ops.data();
@@ -478,9 +502,7 @@ bool ExecuteRegion(
         Xmm[Op.DstReg] = D;
     }
 
-    for (int I = 0; I <= Reg.MaxXmmUsed; ++I) {
-        uc_reg_write(Uc, UC_X86_REG_XMM0 + I, &Xmm[I]);
-    }
+    uc_reg_write_batch(Uc, kXmmRegIds, XmmPtrs, XmmCount);
     OutNextRip = Reg.EndVa;
     OutInsns = static_cast<uint32_t>(Count - StartIdx);
     return true;

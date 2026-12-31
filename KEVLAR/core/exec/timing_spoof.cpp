@@ -101,7 +101,7 @@ void WriteKSystemTime(volatile uint8_t* Slot, int64_t Val) {
 }
 
 uint64_t GetVirtualTscHz() {
-    const auto Tm = KevlarTelemetry::GetTimingModelSnapshot();
+    const auto& Tm = KevlarTelemetry::GetTimingModelRef();
     if (Tm.Loaded) {
         if (Tm.TscHz >= 1000000.0) {
             return (uint64_t)Tm.TscHz;
@@ -117,7 +117,7 @@ uint64_t GetVirtualTscHz() {
 }
 
 int64_t GetVirtualQpcHz() {
-    const auto Tm = KevlarTelemetry::GetTimingModelSnapshot();
+    const auto& Tm = KevlarTelemetry::GetTimingModelRef();
     if (Tm.Loaded && Tm.QpcHz >= 100000.0) {
         return (int64_t)Tm.QpcHz;
     }
@@ -143,7 +143,7 @@ int64_t GetVirtualTimeZoneBias100Ns() {
 void AddHostPauseQpcTicks(int64_t DeltaQpc) {
     if (DeltaQpc > 0) {
         gTotalHostPauseQpc.fetch_add(DeltaQpc, std::memory_order_acq_rel);
-        InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, DeltaQpc);
+        UnicornEmu::HookTimeAccumulated.fetch_add(DeltaQpc, std::memory_order_acq_rel);
     }
 }
 
@@ -168,7 +168,7 @@ void EndHostPauseScope() {
         gHostPauseStartQpc = 0;
         if (Delta > 0) {
             gTotalHostPauseQpc.fetch_add(Delta, std::memory_order_acq_rel);
-            InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, Delta);
+            UnicornEmu::HookTimeAccumulated.fetch_add(Delta, std::memory_order_acq_rel);
         }
         gHostPauseSeq.fetch_add(1ULL, std::memory_order_release); // transitions odd -> even AFTER HookTimeAccumulated update
     }
@@ -235,6 +235,18 @@ int64_t GetVirtualQpcElapsed() {
         return (int64_t)(((double)TotalHostQpc * (double)VirtFreq) / (double)HostFreq);
     }
     return TotalHostQpc;
+}
+
+int64_t ComputeVirtualElapsed100NsAt(int64_t NowQpc) {
+    int64_t Sleep100Ns = gVirtualSleepBias100Ns.load(std::memory_order_relaxed);
+    if (UnicornEmu::QpcFrequency <= 0) return Sleep100Ns;
+    const double Ratio = GetEffectiveEmulationSpeedRatio();
+    int64_t CpuQpc = (int64_t)((double)GetEmulatedQpcElapsedAt(NowQpc) / Ratio);
+    int64_t Freq = UnicornEmu::QpcFrequency;
+    int64_t WholeSec = CpuQpc / Freq;
+    int64_t RemQpc = CpuQpc % Freq;
+    int64_t Cpu100Ns = WholeSec * 10000000LL + (RemQpc * 10000000LL) / Freq;
+    return Cpu100Ns + Sleep100Ns;
 }
 
 int64_t ComputeVirtualElapsed100Ns() {
@@ -306,6 +318,10 @@ uint64_t GetVirtualTscBase() {
     return Scale100NsToHz(GetVirtualInterruptTime100Ns(), GetVirtualTscHz());
 }
 
+uint64_t GetVirtualTscBaseAt(int64_t NowQpc) {
+    return Scale100NsToHz(kKevlarBootUptime100Ns + ComputeVirtualElapsed100NsAt(NowQpc), GetVirtualTscHz());
+}
+
 DWORD WINAPI KusdUpdaterThread(LPVOID Param) {
     (void)Param;
     while (KusdThreadRunning) {
@@ -340,7 +356,7 @@ void UnicornEmu::InitTimingSpoofing() {
         gHostPauseStartQpc = 0;
         gHostPauseSeq.store(0ULL, std::memory_order_release);
     }
-    InterlockedExchange64(&HookTimeAccumulated, 0);
+    UnicornEmu::HookTimeAccumulated.store(0, std::memory_order_release);
 
     uint64_t TscFreq = GetVirtualTscHz();
     int64_t VirtQpcFreq = GetVirtualQpcHz();
@@ -352,6 +368,44 @@ void UnicornEmu::InitTimingSpoofing() {
         QpcFrequency, VirtQpcFreq, (unsigned long long)TscFreq, (unsigned long long)VirtualTsc);
 }
 
+int64_t GetEmulatedQpcElapsedAt(int64_t NowQpc) {
+    for (;;) {
+        const uint64_t Seq1 = gHostPauseSeq.load(std::memory_order_acquire);
+        if ((Seq1 & 1ULL) != 0ULL) {
+            std::lock_guard<std::mutex> Guard(gHostPauseMutex);
+            if (gHostPauseDepth > 0) {
+                const int64_t RealAtPauseStart = gHostPauseStartQpc - UnicornEmu::EmulationStartQpc;
+                int64_t Hooked = UnicornEmu::HookTimeAccumulated.load(std::memory_order_acquire);
+                if (Hooked < 0) Hooked = 0;
+                int64_t FrozenElapsed = RealAtPauseStart - Hooked;
+                if (FrozenElapsed < 0) FrozenElapsed = 0;
+                const int64_t PrevMax = gMaxEmulatedQpcElapsed.load(std::memory_order_relaxed);
+                return (FrozenElapsed >= PrevMax) ? FrozenElapsed : PrevMax;
+            }
+            continue;
+        }
+
+        int64_t Hooked = UnicornEmu::HookTimeAccumulated.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t Seq2 = gHostPauseSeq.load(std::memory_order_acquire);
+        if (Seq1 != Seq2) {
+            continue;
+        }
+
+        if (Hooked < 0) Hooked = 0;
+        int64_t RealElapsed = NowQpc - UnicornEmu::EmulationStartQpc;
+        int64_t EmulatedElapsed = RealElapsed - Hooked;
+        if (EmulatedElapsed < 0) EmulatedElapsed = 0;
+        int64_t PrevMax = gMaxEmulatedQpcElapsed.load(std::memory_order_relaxed);
+        if (!GdbStub::IsPaused()) {
+            while (EmulatedElapsed > PrevMax &&
+                   !gMaxEmulatedQpcElapsed.compare_exchange_weak(PrevMax, EmulatedElapsed, std::memory_order_relaxed)) {
+            }
+        }
+        return (EmulatedElapsed >= PrevMax) ? EmulatedElapsed : PrevMax;
+    }
+}
+
 int64_t GetEmulatedQpcElapsed() {
     for (;;) {
         const uint64_t Seq1 = gHostPauseSeq.load(std::memory_order_acquire);
@@ -359,7 +413,7 @@ int64_t GetEmulatedQpcElapsed() {
             std::lock_guard<std::mutex> Guard(gHostPauseMutex);
             if (gHostPauseDepth > 0) {
                 const int64_t RealAtPauseStart = gHostPauseStartQpc - UnicornEmu::EmulationStartQpc;
-                int64_t Hooked = InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, 0);
+                int64_t Hooked = UnicornEmu::HookTimeAccumulated.load(std::memory_order_acquire);
                 if (Hooked < 0) Hooked = 0;
                 int64_t FrozenElapsed = RealAtPauseStart - Hooked;
                 if (FrozenElapsed < 0) FrozenElapsed = 0;
@@ -371,7 +425,7 @@ int64_t GetEmulatedQpcElapsed() {
 
         LARGE_INTEGER CurrentQpc{};
         QueryPerformanceCounter(&CurrentQpc);
-        int64_t Hooked = InterlockedAdd64(&UnicornEmu::HookTimeAccumulated, 0);
+        int64_t Hooked = UnicornEmu::HookTimeAccumulated.load(std::memory_order_acquire);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t Seq2 = gHostPauseSeq.load(std::memory_order_acquire);
         if (Seq1 != Seq2) {
@@ -414,12 +468,14 @@ uint64_t ReadMonotonicVirtualTsc() {
 
 void UnicornEmu::UpdateKusdTimeValues() {
     if (QpcFrequency == 0) return;
-    auto KusdHost = (volatile uint8_t*)UnicornMem::UcToHost(KUSD_BASE_UC);
+    auto KusdHost = static_cast<volatile uint8_t*>(KusdBlock);
     if (!KusdHost) return;
 
     std::lock_guard<std::mutex> WriterGuard(gKusdWriteLock);
-    int64_t VirtualInterruptTime = GetVirtualInterruptTime100Ns();
-    int64_t VirtualSystemTime = GetVirtualSystemTime100Ns();
+    const int64_t Elapsed100Ns = ComputeVirtualElapsed100Ns();
+    int64_t VirtualInterruptTime = kKevlarBootUptime100Ns + Elapsed100Ns;
+    int64_t VirtualSystemTime = EmulationStartSystemTime + Elapsed100Ns +
+        gVirtualSystemTimeOffset100Ns.load(std::memory_order_acquire);
     int64_t VirtualTickCount = VirtualInterruptTime / 156250LL;
     int64_t VirtualTzBias = GetVirtualTimeZoneBias100Ns();
 

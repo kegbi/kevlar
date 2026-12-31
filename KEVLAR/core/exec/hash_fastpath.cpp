@@ -307,10 +307,15 @@ void OnHashEntry(uc_engine* Uc, uint64_t Addr, uint32_t Size, void* UserData) {
     auto* E = static_cast<HashEntry*>(UserData);
     if (!E || E->State == EntryState::Disabled || E->State == EntryState::Verifying) return;
     uint64_t Rcx = 0, Rdx = 0, R8 = 0, Rsp = 0;
-    uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-    uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-    if (E->Kind != HashKind::Sha256U64) uc_reg_read(Uc, UC_X86_REG_R8, &R8);
-    uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
+    if (E->Kind != HashKind::Sha256U64) {
+        static int RegIds[4] = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_RSP };
+        void* RegVals[4] = { &Rcx, &Rdx, &R8, &Rsp };
+        uc_reg_read_batch(Uc, RegIds, RegVals, 4);
+    } else {
+        static int RegIds[3] = { UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RSP };
+        void* RegVals[3] = { &Rcx, &Rdx, &Rsp };
+        uc_reg_read_batch(Uc, RegIds, RegVals, 3);
+    }
     uint64_t RetAddr = 0;
     if (!ReadGuestBytesFast(Uc, Rsp, reinterpret_cast<uint8_t*>(&RetAddr), 8) || !RetAddr) return;
 
@@ -476,19 +481,48 @@ void ScanAndInstall(uc_engine* Uc, uint64_t ImageBase, uint64_t ImageSize) {
     std::lock_guard<std::mutex> Lock(gHashMu);
     gInstalledUc = Uc;
     const uint64_t EndVa = ImageBase + ImageSize;
-    uint64_t Cur = ImageBase;
-    while (Cur < EndVa) {
-        uint64_t Base = 0, Sz = 0;
-        void* Host = nullptr;
-        if (UnicornMem::FindAllocation(Cur, Base, Host, Sz) && Host && Sz > 0) {
-            uint64_t SpanEnd = (std::min)(EndVa, Base + Sz);
-            if (SpanEnd > Cur) {
-                ScanSpan(Uc, ImageBase, Cur, static_cast<const uint8_t*>(Host) + (Cur - Base), (size_t)(SpanEnd - Cur));
-                Cur = SpanEnd;
-                continue;
+    std::vector<std::pair<uint64_t, uint64_t>> ExecRanges;
+    uint8_t Hdr[0x1000] = {};
+    if (ReadGuestBytesFast(Uc, ImageBase, Hdr, sizeof(Hdr)) &&
+        Hdr[0] == 'M' && Hdr[1] == 'Z') {
+        uint32_t PeOff = 0;
+        memcpy(&PeOff, Hdr + 0x3C, 4);
+        if (PeOff + 0x18 + 0x70 <= sizeof(Hdr) && memcmp(Hdr + PeOff, "PE\0\0", 4) == 0) {
+            uint16_t NumSecs = 0, OptSz = 0;
+            memcpy(&NumSecs, Hdr + PeOff + 6, 2);
+            memcpy(&OptSz, Hdr + PeOff + 20, 2);
+            const size_t SecTbl = (size_t)PeOff + 0x18u + OptSz;
+            for (uint16_t S = 0; S < NumSecs && SecTbl + (size_t)(S + 1) * 40u <= sizeof(Hdr); ++S) {
+                const uint8_t* Sh = Hdr + SecTbl + (size_t)S * 40u;
+                uint32_t VirtSz = 0, VirtAddr = 0, RawSz = 0, Chars = 0;
+                memcpy(&VirtSz, Sh + 8, 4);
+                memcpy(&VirtAddr, Sh + 12, 4);
+                memcpy(&RawSz, Sh + 16, 4);
+                memcpy(&Chars, Sh + 36, 4);
+                if ((Chars & 0x20000000u) == 0u) continue;
+                const uint64_t Span = (VirtSz > RawSz) ? VirtSz : RawSz;
+                if (Span > 0) ExecRanges.emplace_back(ImageBase + VirtAddr, (std::min)(EndVa, ImageBase + VirtAddr + Span));
             }
         }
-        Cur += 0x1000ULL;
+    }
+    if (ExecRanges.empty()) {
+        ExecRanges.emplace_back(ImageBase, EndVa);
+    }
+    for (const auto& Range : ExecRanges) {
+        uint64_t Cur = Range.first;
+        while (Cur < Range.second) {
+            uint64_t Base = 0, Sz = 0;
+            void* Host = nullptr;
+            if (UnicornMem::FindAllocation(Cur, Base, Host, Sz) && Host && Sz > 0) {
+                uint64_t SpanEnd = (std::min)(Range.second, Base + Sz);
+                if (SpanEnd > Cur) {
+                    ScanSpan(Uc, ImageBase, Cur, static_cast<const uint8_t*>(Host) + (Cur - Base), (size_t)(SpanEnd - Cur));
+                    Cur = SpanEnd;
+                    continue;
+                }
+            }
+            Cur += 0x1000ULL;
+        }
     }
 }
 

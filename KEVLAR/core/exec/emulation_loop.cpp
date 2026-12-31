@@ -257,9 +257,11 @@ static void RecordFinalUcRegs(uc_engine* Uc) {
         UC_X86_REG_RIP, UC_X86_REG_RFLAGS
     };
     std::array<uint64_t, 18> Regs{};
+    void* Vals[18];
     for (int I = 0; I < 18; I++) {
-        uc_reg_read(Uc, RegIds[I], &Regs[I]);
+        Vals[I] = &Regs[I];
     }
+    uc_reg_read_batch(Uc, const_cast<int*>(RegIds), Vals, 18);
     KevlarTelemetry::RecordFinalRegs(Regs);
 }
 
@@ -268,7 +270,7 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
 
     UnicornEmu::LastObservedRip.store(EntryPoint, std::memory_order_relaxed);
     uc_hook HeartbeatBlockHook = 0;
-    if (!KevlarGlobal::BatchMode) {
+    if (!KevlarGlobal::BatchMode && KevlarGlobal::FastTcgMode) {
         static auto OnHeartbeatBlock = [](uc_engine*, uint64_t Addr, uint32_t, void*) {
             UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
         };
@@ -339,6 +341,7 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
     }
 
     auto LoopResult = RunEmulationLoop(Uc, EntryPoint);
+    UnicornEmu::FlushBatchTelemetry();
     HeartbeatRunning.store(false, std::memory_order_release);
     WaitForSingleObject(HeartbeatThread, 1000);
     CloseHandle(HeartbeatThread);
@@ -368,7 +371,6 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
     uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
 
     KevlarTelemetry::SetDriverEntryResult(true, (uint32_t)Rax);
-    RecordFinalUcRegs(Uc);
     return true;
 }
 

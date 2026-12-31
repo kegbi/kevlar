@@ -52,6 +52,7 @@ namespace UnicornThread {
 extern std::unordered_map<DWORD, ThreadContext*> ThreadMap;
 extern std::unordered_map<uint64_t, ThreadContext*> ThreadByIdMap;
 extern std::mutex ThreadLock;
+extern std::atomic<uint32_t> ActiveRunningWorkerCount;
 extern uint64_t NextThreadId;
 extern uint64_t NextEthreadAddr;
 extern uint64_t NextStackAddr;
@@ -61,6 +62,7 @@ ThreadContext* CreateEx(uint64_t StartRoutine, uint64_t Arg1, uint64_t Arg2, uin
 void Resume(ThreadContext* Ctx);
 void Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus);
 ThreadContext* GetCurrent();
+ThreadContext* SetCurrentTlsContext(ThreadContext* NewCtx);
 bool IsCurrentForceAborted();
 ThreadContext* FindByThreadId(uint64_t ThreadId);
 _ETHREAD* GetCurrentEthread();
@@ -75,6 +77,17 @@ struct ScopedEngineOverride {
     uc_engine* Prev = nullptr;
     explicit ScopedEngineOverride(uc_engine* NewEngine) { Prev = SetTempEngineOverride(NewEngine); }
     ~ScopedEngineOverride() { SetTempEngineOverride(Prev); }
+};
+
+struct ScopedTlsContext {
+    ThreadContext* Prev = nullptr;
+    explicit ScopedTlsContext(ThreadContext* NewCtx) { Prev = SetCurrentTlsContext(NewCtx); }
+    ~ScopedTlsContext() { SetCurrentTlsContext(Prev); }
+};
+
+struct ScopedActiveWorker {
+    ScopedActiveWorker() { ActiveRunningWorkerCount.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedActiveWorker() { ActiveRunningWorkerCount.fetch_sub(1, std::memory_order_release); }
 };
 
 }

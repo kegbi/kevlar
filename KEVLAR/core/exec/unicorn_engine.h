@@ -48,6 +48,10 @@ struct StubEntry {
     PVOID HostFunc;
     uint64_t SentinelAddr;
     bool IsPassthrough;
+    uint8_t ReturnWidth = 8;
+    bool IsChkstk = false;
+    bool LogCallstack = false;
+    bool IsUnimplStub = false;
 };
 
 struct SentinelReuseKey {
@@ -118,7 +122,7 @@ extern uint64_t VirtualTsc;
 extern uint64_t TscIncrement;
 extern ZydisDecoder Decoder;
 
-extern volatile int64_t HookTimeAccumulated;
+extern std::atomic<int64_t> HookTimeAccumulated;
 extern int64_t EmulationStartQpc;
 extern int64_t EmulationStartSystemTime;
 extern int64_t QpcFrequency;

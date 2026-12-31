@@ -7,7 +7,28 @@
 #include "core/memory/unicorn_memory.h"
 #include "host/config/config.h"
 #include "include/common.h"
+#include <array>
 #include <malloc.h>
+
+namespace {
+constexpr size_t kSentinelSlotCount = SENTINEL_RANGE_SIZE / 0x10ULL;
+std::array<std::atomic<const StubEntry*>, kSentinelSlotCount> gSentinelSlots{};
+}
+
+void UnicornEmu::ClearSentinelSlots() {
+    for (auto& Slot : gSentinelSlots) {
+        Slot.store(nullptr, std::memory_order_relaxed);
+    }
+}
+
+const StubEntry* UnicornEmu::LookupSentinelSlot(uint64_t Addr) {
+    if (Addr < SENTINEL_BASE_UC || Addr >= SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE) {
+        return nullptr;
+    }
+    const size_t Idx = static_cast<size_t>((Addr - SENTINEL_BASE_UC) >> 4);
+    if (Idx >= kSentinelSlotCount) return nullptr;
+    return gSentinelSlots[Idx].load(std::memory_order_acquire);
+}
 
 uint64_t UnicornEmu::AllocateSentinelLocked(const char* FuncName, PVOID HostFunc, bool IsPassthrough) {
     if (!FuncName) {
@@ -28,9 +49,19 @@ uint64_t UnicornEmu::AllocateSentinelLocked(const char* FuncName, PVOID HostFunc
     Entry.HostFunc = HostFunc;
     Entry.SentinelAddr = Addr;
     Entry.IsPassthrough = IsPassthrough;
+    Entry.ReturnWidth = Provider::GetHookReturnWidth(HostFunc);
+    Entry.IsChkstk = (_stricmp(FuncName, "__chkstk") == 0 || _stricmp(FuncName, "_chkstk") == 0);
+    Entry.LogCallstack = (Entry.Name.find("RtlDeleteRegistryValue") != std::string::npos ||
+                          Entry.Name.find("RtlWriteRegistryValue") != std::string::npos);
+    Entry.IsUnimplStub = (HostFunc == (PVOID)Provider::unimplemented_stub);
 
-    SentinelMap[Addr] = Entry;
-    SentinelByKey.try_emplace(SentinelReuseKey{ Entry.Name, HostFunc, IsPassthrough }, Addr);
+    auto [InsIt, Inserted] = SentinelMap.insert_or_assign(Addr, std::move(Entry));
+    (void)Inserted;
+    const size_t Idx = static_cast<size_t>((Addr - SENTINEL_BASE_UC) >> 4);
+    if (Idx < kSentinelSlotCount) {
+        gSentinelSlots[Idx].store(&InsIt->second, std::memory_order_release);
+    }
+    SentinelByKey.try_emplace(SentinelReuseKey{ InsIt->second.Name, HostFunc, IsPassthrough }, Addr);
     NextSentinelAddr += 0x10;
 
     return Addr;
@@ -289,8 +320,10 @@ uint64_t UnicornEmu::MapDriverImage(PEFile* Driver, uint64_t DesiredBase) {
         Logger::Log("{RED}MapDriverImage alloc failed{RESET}\n");
         return 0;
     }
-    memset(DriverHostCopy, 0, (size_t)AlignedSize);
     memcpy(DriverHostCopy, (void*)Driver->GetMappedImageBase(), (size_t)VirtSize);
+    if (AlignedSize > VirtSize) {
+        memset((uint8_t*)DriverHostCopy + VirtSize, 0, (size_t)(AlignedSize - VirtSize));
+    }
 
     uint64_t HostLoadBase = Driver->GetImageBase();
     if (!HostLoadBase && VirtSize >= sizeof(IMAGE_DOS_HEADER)) {
@@ -326,8 +359,10 @@ uint64_t UnicornEmu::MapSystemModule(PEFile* Module, const char* Name) {
         return 0;
     }
 
-    memset(ModHostCopy, 0, (size_t)AlignedSize);
     memcpy(ModHostCopy, (void*)Module->GetMappedImageBase(), (size_t)VirtSize);
+    if (AlignedSize > VirtSize) {
+        memset((uint8_t*)ModHostCopy + VirtSize, 0, (size_t)(AlignedSize - VirtSize));
+    }
 
     uint64_t HostLoadBase = Module->GetImageBase();
     if (!HostLoadBase && VirtSize >= sizeof(IMAGE_DOS_HEADER)) {
@@ -481,14 +516,18 @@ uint64_t UnicornEmu::MapSystemModule(PEFile* Module, const char* Name) {
                 uint64_t SecStart = Sec[S].VirtualAddress;
                 uint64_t SecEnd = SecStart + Sec[S].Misc.VirtualSize;
                 if (SecEnd > AlignedSize) SecEnd = AlignedSize;
-                for (uint64_t Off = SecStart; Off + 12 <= SecEnd; Off++) {
-                    if (NtosBytes[Off + 0] == 0x0F && NtosBytes[Off + 1] == 0x01 && NtosBytes[Off + 2] == 0xF8 &&
-                        NtosBytes[Off + 3] == 0x65 && NtosBytes[Off + 4] == 0x48 && NtosBytes[Off + 5] == 0x89 &&
-                        NtosBytes[Off + 6] == 0x24 && NtosBytes[Off + 7] == 0x25 && NtosBytes[Off + 8] == 0x10 &&
-                        NtosBytes[Off + 9] == 0x00 && NtosBytes[Off + 10] == 0x00 && NtosBytes[Off + 11] == 0x00) {
+                for (uint64_t Off = SecStart; Off + 12 <= SecEnd; ) {
+                    const uint8_t* Hit = (const uint8_t*)memchr(NtosBytes + Off, 0x0F, (size_t)(SecEnd - Off - 11));
+                    if (!Hit) break;
+                    Off = (uint64_t)(Hit - NtosBytes);
+                    if (Hit[1] == 0x01 && Hit[2] == 0xF8 &&
+                        Hit[3] == 0x65 && Hit[4] == 0x48 && Hit[5] == 0x89 &&
+                        Hit[6] == 0x24 && Hit[7] == 0x25 && Hit[8] == 0x10 &&
+                        Hit[9] == 0x00 && Hit[10] == 0x00 && Hit[11] == 0x00) {
                         ResolvedLstarRva = Off;
                         break;
                     }
+                    ++Off;
                 }
             }
         }

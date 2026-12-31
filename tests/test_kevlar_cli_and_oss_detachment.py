@@ -508,8 +508,9 @@ class TestKevlarStaticOssDetachment(unittest.TestCase):
             self.assertIn(hdr, filters_txt)
 
         dbg_block = vcxproj_txt.split("Debug|x64", 1)[1]
-        self.assertIn("<ExceptionHandling>Async</ExceptionHandling>", vcxproj_txt.split("Release|x64", 1)[1])
-        self.assertEqual(vcxproj_txt.count("<ExceptionHandling>Async</ExceptionHandling>"), 2)
+        self.assertIn("<ExceptionHandling>Sync</ExceptionHandling>", vcxproj_txt.split("Release|x64", 1)[1])
+        self.assertEqual(vcxproj_txt.count("<ExceptionHandling>Sync</ExceptionHandling>"), 2)
+        self.assertEqual(vcxproj_txt.count("<ExceptionHandling>Async</ExceptionHandling>"), 15)
         self.assertIsNotNone(dbg_block)
 
         for lib in ("unicorn.lib", "Zydis.lib", "Zycore.lib"):

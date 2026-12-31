@@ -34,6 +34,59 @@ namespace UnicornMem {
     static constexpr uint64_t kPoolArenaMaxAlloc = 256ULL * 1024ULL;
 
     namespace {
+        std::atomic<uint64_t> gAllocEpoch{ 1 };
+        std::atomic<uint64_t> gQuarantineCount{ 0 };
+
+        inline void BumpAllocEpoch() {
+            gAllocEpoch.fetch_add(1, std::memory_order_release);
+        }
+
+        struct TlsAllocCacheEntry {
+            uint64_t Base = 0;
+            uint64_t End = 0;
+            void* Host = nullptr;
+        };
+        static constexpr size_t kTlsAllocCacheSize = 8;
+        thread_local uint64_t tAllocCacheEpoch = 0;
+        thread_local size_t tAllocCacheNext = 0;
+        thread_local TlsAllocCacheEntry tAllocCache[kTlsAllocCacheSize] = {};
+
+        inline bool TlsAllocCacheLookup(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t& OutSize) {
+            const uint64_t CurEpoch = gAllocEpoch.load(std::memory_order_acquire);
+            if (tAllocCacheEpoch != CurEpoch) {
+                tAllocCacheEpoch = CurEpoch;
+                for (auto& E : tAllocCache) E = {};
+                return false;
+            }
+            for (const auto& E : tAllocCache) {
+                if (E.Host && UcAddr >= E.Base && UcAddr < E.End) {
+                    OutBase = E.Base;
+                    OutHost = E.Host;
+                    OutSize = E.End - E.Base;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        inline void TlsAllocCacheInsert(uint64_t Base, void* Host, uint64_t Size) {
+            if (!Host || Size == 0) return;
+            const uint64_t CurEpoch = gAllocEpoch.load(std::memory_order_acquire);
+            if (tAllocCacheEpoch != CurEpoch) {
+                tAllocCacheEpoch = CurEpoch;
+                for (auto& E : tAllocCache) E = {};
+            }
+            for (auto& E : tAllocCache) {
+                if (E.Base == Base) {
+                    E.End = Base + Size;
+                    E.Host = Host;
+                    return;
+                }
+            }
+            tAllocCache[tAllocCacheNext] = { Base, Base + Size, Host };
+            tAllocCacheNext = (tAllocCacheNext + 1) & (kTlsAllocCacheSize - 1);
+        }
+
         void RecordHostToUcLocked(void* HostPtr, uint64_t UcAddr) {
             if (!HostPtr) return;
             auto MapIt = HostToUcMap.find(HostPtr);
@@ -70,6 +123,11 @@ namespace UnicornMem {
                 CallerUc != UnicornEmu::PrimaryEngine &&
                 !UnicornEmu::IsPrimaryEngineSafeOnCurrentThread()) {
                 return true;
+            }
+            if (CallerUc == UnicornEmu::PrimaryEngine &&
+                UnicornEmu::IsPrimaryEngineSafeOnCurrentThread() &&
+                UnicornThread::ActiveRunningWorkerCount.load(std::memory_order_acquire) == 0) {
+                return false;
             }
             DWORD SelfOsTid = GetCurrentThreadId();
             std::lock_guard<std::mutex> TLock(UnicornThread::ThreadLock);
@@ -267,15 +325,17 @@ void UnicornMem::FreePool(uc_engine* Uc, uint64_t UcAddr) {
     }
 
     if (SharedSlab) {
-        ClearPageProtection(UcAddr, Size);
+        ClearPageProtection(UcAddr, Size, true);
         if (HostBuf) {
             ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
         }
+        BumpAllocEpoch();
         return;
     }
 
+    BumpAllocEpoch();
     RemoveFromMappedRegions(UcAddr);
-    ClearPageProtection(UcAddr, Size);
+    ClearPageProtection(UcAddr, Size, false);
     if (HostBuf) {
         ProcessVmManager::UnregisterPhysicalPagesForHostRange(HostBuf, Size);
     }
@@ -293,12 +353,15 @@ void UnicornMem::FreePool(uc_engine* Uc, uint64_t UcAddr) {
         if (HasPeerRunningEngines(Uc)) {
             std::lock_guard<std::mutex> QGuard(QuarantineLock);
             QuarantinedBuffers.push_back({ HostBuf, Size });
+            gQuarantineCount.store(QuarantinedBuffers.size(), std::memory_order_relaxed);
         } else {
             if (Size > 0) {
                 memset(HostBuf, 0xDD, (size_t)Size);
             }
             _aligned_free(HostBuf);
-            DrainQuarantine();
+            if (gQuarantineCount.load(std::memory_order_relaxed) > 0) {
+                DrainQuarantine();
+            }
         }
     }
 
@@ -313,9 +376,16 @@ uint64_t UnicornMem::AllocateVariable(uc_engine* Uc, uint64_t Size, const char* 
 }
 
 void* UnicornMem::UcToHost(uint64_t UcAddr) {
+    uint64_t Base = 0, Size = 0;
+    void* Host = nullptr;
+    if (TlsAllocCacheLookup(UcAddr, Base, Host, Size)) {
+        return static_cast<uint8_t*>(Host) + (UcAddr - Base);
+    }
     std::shared_lock<std::shared_mutex> Guard(PoolLock);
     auto It = FindContainingLocked(UcAddr);
     if (It == Allocations.end()) return nullptr;
+    uint64_t Sz = It->second.Size ? It->second.Size : 0x1000;
+    TlsAllocCacheInsert(It->first, It->second.HostPtr, Sz);
     return static_cast<uint8_t*>(It->second.HostPtr) + (UcAddr - It->first);
 }
 
@@ -343,7 +413,26 @@ bool UnicornMem::ReadGuestBytes(uc_engine* Uc, uint64_t Va, void* OutBuf, size_t
     uint8_t* Dst = static_cast<uint8_t*>(OutBuf);
     uint64_t Cur = Va;
     size_t Rem = Size;
+    const bool HasCr3Ov = GuestPageTables::HasAnyCr3Overrides();
     while (Rem > 0) {
+        if (!HasCr3Ov && !GuestPageTables::IsSelfRefVa(Cur) && !GuestPageTables::IsPfnDatabaseVa(Cur)) {
+            uint64_t Base = 0, AllocSize = 0;
+            void* Host = nullptr;
+            if (FindAllocation(Cur, Base, Host, AllocSize) && Host) {
+                size_t Contig = (size_t)((Base + AllocSize) - Cur);
+                size_t Chunk = (std::min)(Rem, Contig);
+                uint64_t End = Cur + Chunk;
+                if (Cur < GuestPageTables::kSelfRefWindowStart && End > GuestPageTables::kSelfRefWindowStart)
+                    Chunk = (size_t)(GuestPageTables::kSelfRefWindowStart - Cur);
+                if (Cur < GuestPageTables::kPfnDatabaseBaseVa && Cur + Chunk > GuestPageTables::kPfnDatabaseBaseVa)
+                    Chunk = (size_t)(GuestPageTables::kPfnDatabaseBaseVa - Cur);
+                memcpy(Dst, static_cast<const uint8_t*>(Host) + (Cur - Base), Chunk);
+                Dst += Chunk;
+                Cur += Chunk;
+                Rem -= Chunk;
+                continue;
+            }
+        }
         size_t PageOff = (size_t)(Cur & 0xFFFULL);
         size_t Chunk = (std::min)(Rem, (size_t)0x1000u - PageOff);
         if (const void* HostPtr = ResolveGuestToHost(Cur)) {
@@ -371,7 +460,26 @@ bool UnicornMem::WriteGuestBytes(uc_engine* Uc, uint64_t Va, const void* InBuf, 
     const uint8_t* Src = static_cast<const uint8_t*>(InBuf);
     uint64_t Cur = Va;
     size_t Rem = Size;
+    const bool HasCr3Ov = GuestPageTables::HasAnyCr3Overrides();
     while (Rem > 0) {
+        if (!HasCr3Ov && !GuestPageTables::IsSelfRefVa(Cur) && !GuestPageTables::IsPfnDatabaseVa(Cur)) {
+            uint64_t Base = 0, AllocSize = 0;
+            void* Host = nullptr;
+            if (FindAllocation(Cur, Base, Host, AllocSize) && Host) {
+                size_t Contig = (size_t)((Base + AllocSize) - Cur);
+                size_t Chunk = (std::min)(Rem, Contig);
+                uint64_t End = Cur + Chunk;
+                if (Cur < GuestPageTables::kSelfRefWindowStart && End > GuestPageTables::kSelfRefWindowStart)
+                    Chunk = (size_t)(GuestPageTables::kSelfRefWindowStart - Cur);
+                if (Cur < GuestPageTables::kPfnDatabaseBaseVa && Cur + Chunk > GuestPageTables::kPfnDatabaseBaseVa)
+                    Chunk = (size_t)(GuestPageTables::kPfnDatabaseBaseVa - Cur);
+                memcpy(static_cast<uint8_t*>(Host) + (Cur - Base), Src, Chunk);
+                Src += Chunk;
+                Cur += Chunk;
+                Rem -= Chunk;
+                continue;
+            }
+        }
         size_t PageOff = (size_t)(Cur & 0xFFFULL);
         size_t Chunk = (std::min)(Rem, (size_t)0x1000u - PageOff);
         if (void* HostPtr = ResolveGuestToHost(Cur)) {
@@ -428,6 +536,7 @@ void UnicornMem::TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, co
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
     Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), false };
     RecordHostToUcLocked(HostPtr, UcAddr);
+    BumpAllocEpoch();
     Logger::Log("{BLU}Track existing '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
@@ -437,6 +546,7 @@ void UnicornMem::TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Siz
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
     Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true };
     RecordHostToUcLocked(HostPtr, UcAddr);
+    BumpAllocEpoch();
     Logger::Log("{BLU}Track existing owned '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
@@ -466,6 +576,7 @@ void UnicornMem::TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t S
                 RecordHostToUcLocked(SubHost, SubBase);
             }
         }
+        BumpAllocEpoch();
     }
     AddToMappedRegions(SlabBase, AlignedSlabSize, SlabHost, "SnapshotRegion", EffPerms);
 }
@@ -488,6 +599,7 @@ void UnicornMem::Untrack(uint64_t UcAddr) {
                 }
             }
             Allocations.erase(It);
+            BumpAllocEpoch();
         }
     }
     if (!SharedSlab) {
@@ -521,6 +633,7 @@ void UnicornMem::ReleaseAllOwnedBuffers() {
         HostToUcMap.clear();
         NextPoolAddr = POOL_BASE_UC;
         NextUsermodeAddr = USERMODE_MAPPING_BASE;
+        BumpAllocEpoch();
     }
     for (void* Ptr : ToFree) {
         _aligned_free(Ptr);
@@ -545,6 +658,7 @@ void UnicornMem::ResetPoolArena() {
     if (gPoolArena.End > NextPoolAddr) NextPoolAddr = gPoolArena.End;
     gLivePoolArenas.clear();
     gPoolArena = {};
+    BumpAllocEpoch();
 }
 
 void UnicornMem::QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64_t Size) {
@@ -552,16 +666,22 @@ void UnicornMem::QuarantineHostBuffer(uc_engine* CallerUc, void* HostPtr, uint64
     if (HasPeerRunningEngines(CallerUc)) {
         std::lock_guard<std::mutex> QGuard(QuarantineLock);
         QuarantinedBuffers.push_back({ HostPtr, Size });
+        gQuarantineCount.store(QuarantinedBuffers.size(), std::memory_order_relaxed);
     } else {
         if (Size > 0) {
             memset(HostPtr, 0xDD, (size_t)Size);
         }
         _aligned_free(HostPtr);
-        DrainQuarantine();
+        if (gQuarantineCount.load(std::memory_order_relaxed) > 0) {
+            DrainQuarantine();
+        }
     }
 }
 
 void UnicornMem::DrainQuarantine() {
+    if (gQuarantineCount.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
     if (HasPeerRunningEngines(nullptr)) {
         return;
     }
@@ -569,6 +689,7 @@ void UnicornMem::DrainQuarantine() {
     {
         std::lock_guard<std::mutex> QGuard(QuarantineLock);
         ToFree.swap(QuarantinedBuffers);
+        gQuarantineCount.store(0, std::memory_order_relaxed);
     }
     for (const auto& Q : ToFree) {
         if (Q.HostPtr) {
@@ -581,12 +702,16 @@ void UnicornMem::DrainQuarantine() {
 }
 
 bool UnicornMem::FindAllocation(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t& OutSize) {
+    if (TlsAllocCacheLookup(UcAddr, OutBase, OutHost, OutSize)) {
+        return true;
+    }
     std::shared_lock<std::shared_mutex> Guard(PoolLock);
     auto It = FindContainingLocked(UcAddr);
     if (It == Allocations.end()) return false;
     OutBase = It->first;
     OutHost = It->second.HostPtr;
     OutSize = It->second.Size ? It->second.Size : 0x1000;
+    TlsAllocCacheInsert(OutBase, OutHost, OutSize);
     return true;
 }
 
@@ -661,10 +786,11 @@ void UnicornMem::FreeUsermode(uc_engine* Uc, uint64_t UcAddr) {
             HostToUcMap.erase(MapIt);
         }
         Allocations.erase(It);
+        BumpAllocEpoch();
     }
 
     RemoveFromMappedRegions(Base);
-    ClearPageProtection(Base, AllocSize);
+    ClearPageProtection(Base, AllocSize, false);
 
     if (AllocSize > 0) {
         GuestPageTables::NotifyVaRangeChanged(Base, Base + AllocSize);
@@ -723,24 +849,49 @@ void UnicornMem::ExportPoolMetadata(std::ostream& Out, uint32_t& OutCount) {
 bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
     std::string Line;
     uint32_t Loaded = 0;
+    std::string DecName;
+    std::unique_lock<std::shared_mutex> Lock(PoolLock);
+    bool Mutated = false;
     while (std::getline(In, Line)) {
         if (!Line.empty() && Line.back() == '\r') Line.pop_back();
         if (Line.empty() || Line[0] == '#') continue;
-        std::string SBase, SSize, SOwns, SEnc;
         size_t T1 = Line.find('\t');
         size_t T2 = (T1 == std::string::npos) ? std::string::npos : Line.find('\t', T1 + 1);
         size_t T3 = (T2 == std::string::npos) ? std::string::npos : Line.find('\t', T2 + 1);
-        if (T1 == std::string::npos || T2 == std::string::npos || T3 == std::string::npos) return false;
-        SBase = Line.substr(0, T1);
-        SSize = Line.substr(T1 + 1, T2 - T1 - 1);
-        SOwns = Line.substr(T2 + 1, T3 - T2 - 1);
-        SEnc = Line.substr(T3 + 1);
-        std::string DecName;
-        if (!HexDecodeAscii(SEnc, DecName)) return false;
-        uint64_t Base = _strtoui64(SBase.c_str(), nullptr, 16);
-        uint64_t Size = _strtoui64(SSize.c_str(), nullptr, 16);
-        if (!Base || !Size || Size > (512ULL * 1024ULL * 1024ULL)) return false;
-        std::unique_lock<std::shared_mutex> Lock(PoolLock);
+        if (T1 == std::string::npos || T2 == std::string::npos || T3 == std::string::npos) {
+            if (Mutated) BumpAllocEpoch();
+            return false;
+        }
+        Line[T1] = '\0';
+        Line[T2] = '\0';
+        Line[T3] = '\0';
+        const char* SBase = Line.c_str();
+        const char* SSize = Line.c_str() + T1 + 1;
+        const char* SEnc = Line.c_str() + T3 + 1;
+        size_t EncLen = Line.size() - (T3 + 1);
+        DecName.clear();
+        if (!(EncLen == 1 && SEnc[0] == '-')) {
+            if ((EncLen & 1u) != 0) {
+                if (Mutated) BumpAllocEpoch();
+                return false;
+            }
+            DecName.reserve(EncLen / 2);
+            auto Nib = [](char C) -> int { return (C >= '0' && C <= '9') ? C - '0' : (C >= 'a' && C <= 'f') ? 10 + C - 'a' : (C >= 'A' && C <= 'F') ? 10 + C - 'A' : -1; };
+            for (size_t I = 0; I < EncLen; I += 2) {
+                int Hi = Nib(SEnc[I]), Lo = Nib(SEnc[I + 1]);
+                if (Hi < 0 || Lo < 0) {
+                    if (Mutated) BumpAllocEpoch();
+                    return false;
+                }
+                DecName.push_back((char)((Hi << 4) | Lo));
+            }
+        }
+        uint64_t Base = _strtoui64(SBase, nullptr, 16);
+        uint64_t Size = _strtoui64(SSize, nullptr, 16);
+        if (!Base || !Size || Size > (512ULL * 1024ULL * 1024ULL)) {
+            if (Mutated) BumpAllocEpoch();
+            return false;
+        }
         auto It = Allocations.find(Base);
         if (It != Allocations.end() && It->second.Size == Size) {
             if (!DecName.empty()) It->second.Name = DecName;
@@ -781,10 +932,12 @@ bool UnicornMem::ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount) {
                         Allocations[Base + Size] = AllocInfo{ TailHost, RunEnd - (Base + Size), OldName, false, true };
                         RecordHostToUcLocked(TailHost, Base + Size);
                     }
+                    Mutated = true;
                 }
             }
         }
         Loaded++;
     }
+    if (Mutated) BumpAllocEpoch();
     return Loaded == ExpectedCount;
 }

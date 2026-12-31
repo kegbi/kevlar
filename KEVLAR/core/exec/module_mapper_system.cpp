@@ -411,7 +411,7 @@ void UnicornEmu::PatchSystemModuleExports() {
         int PatchedInPlace = 0;
         int RedirectedToUc = 0;
 
-        auto AllExports = Mod.Pe->GetAllExports();
+        const auto& AllExports = Mod.Pe->GetAllExports();
 
         for (auto& [ExportRva, ExportName] : AllExports) {
             bool HasData = false;
@@ -551,15 +551,22 @@ void UnicornEmu::PatchSystemModuleExports() {
             // PDB-guided symbol lookups and MiGetPteAddress / .data RIP-relative scans read live bases.
             {
                 const std::string NtosPath = GetHostSystem32FilePath("ntoskrnl.exe");
+                struct SecInterval { uint64_t Start; uint64_t End; };
+                std::vector<SecInterval> NonExecSecs;
+                NonExecSecs.reserve(Nt->FileHeader.NumberOfSections);
+                for (WORD S = 0; S < Nt->FileHeader.NumberOfSections; ++S) {
+                    if ((Section[S].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+                        uint64_t SStart = Section[S].VirtualAddress;
+                        uint64_t SEnd = SStart + max(Section[S].Misc.VirtualSize, Section[S].SizeOfRawData);
+                        NonExecSecs.push_back({ SStart, SEnd });
+                    }
+                }
                 auto IsNonExecRva = [&](uint64_t Rva) -> bool {
                     if (Rva == 0 || (Rva & 7ULL) != 0 || Rva + 8ULL > Mod.Size)
                         return false;
-                    for (WORD S = 0; S < Nt->FileHeader.NumberOfSections; ++S) {
-                        uint64_t SStart = Section[S].VirtualAddress;
-                        uint64_t SEnd = SStart + max(Section[S].Misc.VirtualSize, Section[S].SizeOfRawData);
-                        if (Rva >= SStart && Rva + 8ULL <= SEnd) {
-                            return (Section[S].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0;
-                        }
+                    for (const auto& I : NonExecSecs) {
+                        if (Rva >= I.Start && Rva + 8ULL <= I.End)
+                            return true;
                     }
                     return false;
                 };
@@ -607,7 +614,10 @@ void UnicornEmu::PatchSystemModuleExports() {
                     if (SecEnd > Mod.Size) SecEnd = Mod.Size;
                     for (uint64_t Off = SecStart; Off + 24 <= SecEnd; ++Off) {
                         const uint8_t* P = HostBase + Off;
-                        if (!PteBaseRva && memcmp(P, kMiGetPtePrefix, sizeof(kMiGetPtePrefix)) == 0) {
+                        const uint8_t B0 = P[0];
+                        if (B0 != 0x48 && B0 != 0x4C)
+                            continue;
+                        if (!PteBaseRva && B0 == 0x48 && memcmp(P, kMiGetPtePrefix, sizeof(kMiGetPtePrefix)) == 0) {
                             const uint8_t* R = P + sizeof(kMiGetPtePrefix);
                             if ((R[0] == 0x48 || R[0] == 0x4C) && (R[1] == 0x8B || R[1] == 0x03) && ((R[2] & 0xC7) == 0x05)) {
                                 int64_t Cand = (int64_t)(Off + sizeof(kMiGetPtePrefix) + 7) + (int64_t)(*(const int32_t*)(R + 3));
@@ -615,7 +625,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                                     PteBaseRva = (uint64_t)Cand;
                             }
                         }
-                        if (!PdeBaseRva && memcmp(P, kMiGetPdePrefix, sizeof(kMiGetPdePrefix)) == 0) {
+                        if (!PdeBaseRva && B0 == 0x48 && memcmp(P, kMiGetPdePrefix, sizeof(kMiGetPdePrefix)) == 0) {
                             const uint8_t* R = P + sizeof(kMiGetPdePrefix);
                             if ((R[0] == 0x48 || R[0] == 0x4C) && (R[1] == 0x8B || R[1] == 0x03) && ((R[2] & 0xC7) == 0x05)) {
                                 int64_t Cand = (int64_t)(Off + sizeof(kMiGetPdePrefix) + 7) + (int64_t)(*(const int32_t*)(R + 3));
@@ -624,7 +634,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                             }
                         }
                         if ((!PteBaseRva || !PdeBaseRva) &&
-                            (P[0] == 0x48 || P[0] == 0x4C) && (P[1] == 0x8B || P[1] == 0x03) && ((P[2] & 0xC7) == 0x05)) {
+                            (P[1] == 0x8B || P[1] == 0x03) && ((P[2] & 0xC7) == 0x05)) {
                             int64_t Cand = (int64_t)(Off + 7) + (int64_t)(*(const int32_t*)(P + 3));
                             if (Cand > 0 && IsNonExecRva((uint64_t)Cand)) {
                                 uint64_t SlotVal = *(const uint64_t*)(HostBase + (uint64_t)Cand);
@@ -710,16 +720,23 @@ void UnicornEmu::PatchSystemModuleExports() {
                     if (SecVa >= Mod.Size || SecSize < 0x40 || SecVa + SecSize > Mod.Size)
                         continue;
                     const uint8_t* Code = HostBase + SecVa;
-                    for (uint64_t Off = 16; Off + 48 <= SecSize; ++Off) {
+                    for (uint64_t Off = 16; Off + 48 <= SecSize; ) {
                         // mov r8d, 'MmDT' (0x54446D4D)
-                        if (Code[Off] != 0x41 || Code[Off + 1] != 0xB8 ||
-                            Code[Off + 2] != 0x4D || Code[Off + 3] != 0x6D ||
-                            Code[Off + 4] != 0x44 || Code[Off + 5] != 0x54)
+                        const uint8_t* Hit = (const uint8_t*)memchr(Code + Off, 0x41, (size_t)(SecSize - Off - 47));
+                        if (!Hit) break;
+                        Off = (uint64_t)(Hit - Code);
+                        if (Hit[1] != 0xB8 ||
+                            Hit[2] != 0x4D || Hit[3] != 0x6D ||
+                            Hit[4] != 0x44 || Hit[5] != 0x54) {
+                            ++Off;
                             continue;
+                        }
+                        ++Off;
+                        const uint64_t MatchOff = Off - 1;
                         // Preceded within 16 bytes by mov edx, 0x7D0
                         bool HasSize = false;
-                        for (uint64_t Back = 5; Back <= 16 && Back <= Off; ++Back) {
-                            const uint8_t* P = Code + (Off - Back);
+                        for (uint64_t Back = 5; Back <= 16 && Back <= MatchOff; ++Back) {
+                            const uint8_t* P = Code + (MatchOff - Back);
                             if (P[0] == 0xBA && P[1] == 0xD0 && P[2] == 0x07 && P[3] == 0x00 && P[4] == 0x00) {
                                 HasSize = true;
                                 break;
@@ -728,12 +745,12 @@ void UnicornEmu::PatchSystemModuleExports() {
                         if (!HasSize)
                             continue;
                         // Followed within 24 bytes by mov [rip+disp32], rax (48 89 05 <disp>)
-                        for (uint64_t Fwd = 6; Fwd <= 24 && Off + Fwd + 7 <= SecSize; ++Fwd) {
-                            const uint8_t* M = Code + (Off + Fwd);
+                        for (uint64_t Fwd = 6; Fwd <= 24 && MatchOff + Fwd + 7 <= SecSize; ++Fwd) {
+                            const uint8_t* M = Code + (MatchOff + Fwd);
                             if (M[0] != 0x48 || M[1] != 0x89 || M[2] != 0x05)
                                 continue;
                             const int32_t Disp = *(const int32_t*)(M + 3);
-                            const int64_t PtrRvaSigned = (int64_t)(SecVa + Off + Fwd + 7) + (int64_t)Disp;
+                            const int64_t PtrRvaSigned = (int64_t)(SecVa + MatchOff + Fwd + 7) + (int64_t)Disp;
                             if (PtrRvaSigned <= 0 || (PtrRvaSigned & 7) != 0 || (uint64_t)PtrRvaSigned + 8 > Mod.Size)
                                 continue;
                             const uint64_t PtrRva = (uint64_t)PtrRvaSigned;
@@ -745,7 +762,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                                 memset(UnloadedHost, 0, 0x7D0);
                                 *(uint64_t*)(HostBase + PtrRva) = UnloadedUc;
                                 uint64_t LastRva = 0;
-                                const uint64_t MovEnd = Off + Fwd + 7;
+                                const uint64_t MovEnd = MatchOff + Fwd + 7;
                                 for (uint64_t K = 0; K + 9 <= 48 && MovEnd + K + 9 <= SecSize; ++K) {
                                     const uint8_t* C = Code + (MovEnd + K);
                                     if (C[0] == 0x8B && C[1] == 0x05 &&
@@ -814,46 +831,62 @@ void UnicornEmu::PatchSystemModuleExports() {
 void UnicornEmu::BuildSysModFuncCache() {
     std::lock_guard<std::mutex> Guard(SysModFuncCacheLock);
     SysModFuncCache.clear();
+    ClearSysModMissCache();
+    size_t TotalExports = 0;
     for (auto& Mod : MappedSysMods) {
-        auto AllExports = Mod.Pe->GetAllExports();
-        for (auto& [Rva, Name] : AllExports) {
-            SysModFuncEntry Entry;
-            Entry.UcBase = Mod.UcBase;
-            Entry.Size = Mod.Size;
-            Entry.ModName = Mod.Name;
-            Entry.FuncName = Name;
-            Entry.HostFunc = nullptr;
-            Entry.IsPassthrough = false;
-            Entry.IsKnown = false;
+        if (Mod.Pe) TotalExports += Mod.Pe->GetAllExports().size();
+    }
+    SysModFuncCache.reserve(TotalExports);
+    HMODULE NtdllMod = GetModuleHandleA("ntdll.dll");
+    if (!NtdllMod) NtdllMod = LoadLibraryA("ntdll.dll");
+    std::vector<std::pair<std::string, PVOID>> NewPassthroughs;
+    {
+        std::shared_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
+        for (auto& Mod : MappedSysMods) {
+            const auto& AllExports = Mod.Pe->GetAllExports();
+            for (const auto& [Rva, Name] : AllExports) {
+                SysModFuncEntry Entry;
+                Entry.UcBase = Mod.UcBase;
+                Entry.Size = Mod.Size;
+                Entry.ModName = Mod.Name;
+                Entry.FuncName = Name;
+                Entry.HostFunc = nullptr;
+                Entry.IsPassthrough = false;
+                Entry.IsKnown = false;
 
-            {
-                std::shared_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
-                if (Provider::function_providers.contains(Name)) {
-                    Entry.HostFunc = Provider::function_providers[Name];
+                auto FpIt = Provider::function_providers.find(Name);
+                if (FpIt != Provider::function_providers.end()) {
+                    Entry.HostFunc = FpIt->second;
                     Entry.IsKnown = true;
-                } else if (Provider::passthrough_provider_cache.contains(Name)) {
-                    Entry.HostFunc = Provider::passthrough_provider_cache[Name];
-                    Entry.IsPassthrough = true;
-                    Entry.IsKnown = true;
-                } else if (Name == "NtQuerySystemInformation" || Name == "ZwQuerySystemInformation" ||
-                           Name == "NtQueryInformationProcess" || Name == "IoWMIOpenBlock" ||
-                           Name == "IoGetDeviceInterfaces" || Name == "ExGetFirmwareEnvironmentVariable") {
-                    Logger::Log("{RED}BuildSysModFuncCache: critical function '%s' NOT in function_providers!{RESET}\n", Name.c_str());
-                }
-            }
-            if (!Entry.HostFunc && Provider::IsSafeNtdllPassthrough(Name.c_str())) {
-                auto NtdllAddr = (PVOID)GetProcAddress(LoadLibraryA("ntdll.dll"), Name.c_str());
-                if (NtdllAddr) {
-                    Entry.HostFunc = NtdllAddr;
-                    Entry.IsPassthrough = true;
-                    Entry.IsKnown = true;
-                    {
-                        std::unique_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
-                        Provider::passthrough_provider_cache[Name] = NtdllAddr;
+                } else {
+                    auto PtIt = Provider::passthrough_provider_cache.find(Name);
+                    if (PtIt != Provider::passthrough_provider_cache.end()) {
+                        Entry.HostFunc = PtIt->second;
+                        Entry.IsPassthrough = true;
+                        Entry.IsKnown = true;
+                    } else if (Name == "NtQuerySystemInformation" || Name == "ZwQuerySystemInformation" ||
+                               Name == "NtQueryInformationProcess" || Name == "IoWMIOpenBlock" ||
+                               Name == "IoGetDeviceInterfaces" || Name == "ExGetFirmwareEnvironmentVariable") {
+                        Logger::Log("{RED}BuildSysModFuncCache: critical function '%s' NOT in function_providers!{RESET}\n", Name.c_str());
                     }
                 }
+                if (!Entry.HostFunc && NtdllMod && Provider::IsSafeNtdllPassthrough(Name.c_str())) {
+                    auto NtdllAddr = (PVOID)GetProcAddress(NtdllMod, Name.c_str());
+                    if (NtdllAddr) {
+                        Entry.HostFunc = NtdllAddr;
+                        Entry.IsPassthrough = true;
+                        Entry.IsKnown = true;
+                        NewPassthroughs.emplace_back(Name, NtdllAddr);
+                    }
+                }
+                SysModFuncCache[Mod.UcBase + Rva] = std::move(Entry);
             }
-            SysModFuncCache[Mod.UcBase + Rva] = Entry;
+        }
+    }
+    if (!NewPassthroughs.empty()) {
+        std::unique_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
+        for (auto& [Name, Addr] : NewPassthroughs) {
+            Provider::passthrough_provider_cache[std::move(Name)] = Addr;
         }
     }
     Logger::Log("{GRN}BuildSysModFuncCache: %llu functions cached across %zu modules{RESET}\n",

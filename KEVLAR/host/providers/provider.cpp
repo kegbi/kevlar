@@ -2,6 +2,10 @@
 #include <PEMapper/pefile.h>
 #include <SymParser/symparser.hpp>
 
+#include <algorithm>
+#include <array>
+#include <string_view>
+
 #include "host/providers/provider.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
@@ -23,22 +27,40 @@ bool Provider::IsSafeNtdllPassthrough(const char* nameFunc) {
     if (!nameFunc || !nameFunc[0]) return false;
     // Only pure value-only (non-pointer, non-handle, non-TEB) functions may call host user-mode ntdll directly.
     // All pointer-taking kernel APIs must translate guest 0xFFFF... VAs via UcPtr in explicit handlers.
-    static const char* kSafeValueFuncs[] = {
-        "RtlUpcaseUnicodeChar",
+    static constexpr std::array<std::string_view, 31> kSafeValueFuncs = {
         "RtlDowncaseUnicodeChar",
-        "RtlUpperChar",
         "RtlNtStatusToDosError",
         "RtlNtStatusToDosErrorNoTeb",
-        "isalnum", "isalpha", "iscntrl", "isdigit", "isgraph",
-        "islower", "isprint", "ispunct", "isspace", "isupper", "isxdigit",
-        "iswalnum", "iswalpha", "iswcntrl", "iswdigit", "iswgraph",
-        "iswlower", "iswprint", "iswpunct", "iswspace", "iswupper", "iswxdigit",
-        "abs", "labs", "llabs", "_abs64",
+        "RtlUpcaseUnicodeChar",
+        "RtlUpperChar",
+        "_abs64",
+        "abs",
+        "isalnum",
+        "isalpha",
+        "iscntrl",
+        "isdigit",
+        "isgraph",
+        "islower",
+        "isprint",
+        "ispunct",
+        "isspace",
+        "isupper",
+        "iswalnum",
+        "iswalpha",
+        "iswcntrl",
+        "iswdigit",
+        "iswgraph",
+        "iswlower",
+        "iswprint",
+        "iswpunct",
+        "iswspace",
+        "iswupper",
+        "iswxdigit",
+        "isxdigit",
+        "labs",
+        "llabs",
     };
-    for (const char* Safe : kSafeValueFuncs) {
-        if (strcmp(nameFunc, Safe) == 0) return true;
-    }
-    return false;
+    return std::binary_search(kSafeValueFuncs.begin(), kSafeValueFuncs.end(), std::string_view(nameFunc));
 }
 
 uintptr_t Provider::FindFuncImpl(uintptr_t ptr) {
@@ -66,11 +88,13 @@ uintptr_t Provider::FindFuncImpl(uintptr_t ptr) {
 
     {
         std::shared_lock<std::shared_mutex> Guard(ProviderLock);
-        if (function_providers.contains(exported_func))
-            return (uintptr_t)function_providers[exported_func];
+        auto FpIt = function_providers.find(exported_func);
+        if (FpIt != function_providers.end())
+            return (uintptr_t)FpIt->second;
 
-        if (passthrough_provider_cache.contains(exported_func))
-            return (uintptr_t)passthrough_provider_cache[exported_func];
+        auto PtIt = passthrough_provider_cache.find(exported_func);
+        if (PtIt != passthrough_provider_cache.end())
+            return (uintptr_t)PtIt->second;
     }
 
     implPtr = IsSafeNtdllPassthrough(exported_func)
@@ -111,8 +135,9 @@ uintptr_t Provider::FindDataImpl(uintptr_t ptr) {
 
     {
         std::shared_lock<std::shared_mutex> Guard(ProviderLock);
-        if (data_providers.contains(exported_func))
-            return (uintptr_t)data_providers[exported_func];
+        auto DpIt = data_providers.find(exported_func);
+        if (DpIt != data_providers.end())
+            return (uintptr_t)DpIt->second;
     }
 
     Logger::Log("{YEL}Exported Data %s!%s is not implemented{RESET}\n", pe_file->name.c_str(), exported_func);

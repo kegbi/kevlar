@@ -30,6 +30,7 @@ std::mutex gMu;
 std::string gTraceOutPath;
 std::string gCheckInPath;
 std::ofstream gTraceFile;
+std::vector<char> gTraceFileBuf;
 std::vector<TraceStep> gBaseline;
 uint64_t gStep = 0;
 DivergenceInfo gDiv{};
@@ -70,13 +71,12 @@ void RecordWatchRvaHit(uc_engine* Uc, uint64_t Address, uint32_t Size, void* Use
     }
     if (HitNum <= 256 || (HitNum % 1000) == 0) {
         uint64_t Rax = 0, Rcx = 0, Rdx = 0, Rbx = 0, Rsp = 0, R8 = 0, R9 = 0;
-        uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
-        uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-        uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-        uc_reg_read(Uc, UC_X86_REG_RBX, &Rbx);
-        uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
-        uc_reg_read(Uc, UC_X86_REG_R8, &R8);
-        uc_reg_read(Uc, UC_X86_REG_R9, &R9);
+        static int RegIds[7] = {
+            UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+            UC_X86_REG_RSP, UC_X86_REG_R8, UC_X86_REG_R9
+        };
+        void* RegVals[7] = { &Rax, &Rcx, &Rdx, &Rbx, &Rsp, &R8, &R9 };
+        uc_reg_read_batch(Uc, RegIds, RegVals, 7);
         Logger::Log(
             "{YEL}[WATCH-RVA] rva=0x%llx addr=0x%llx hit=%llu RAX=0x%llx RCX=0x%llx RDX=0x%llx RBX=0x%llx RSP=0x%llx R8=0x%llx R9=0x%llx{RESET}\n",
             (unsigned long long)Rva, (unsigned long long)Address, (unsigned long long)HitNum,
@@ -95,6 +95,8 @@ bool Initialize(const std::string& TraceOutPath, const std::string& CheckInPath)
     gCheckInPath = CheckInPath;
 
     if (!TraceOutPath.empty()) {
+        if (gTraceFileBuf.empty()) gTraceFileBuf.resize(256u * 1024u);
+        gTraceFile.rdbuf()->pubsetbuf(gTraceFileBuf.data(), gTraceFileBuf.size());
         gTraceFile.open(TraceOutPath, std::ios::binary | std::ios::trunc);
         if (!gTraceFile.is_open()) {
             Logger::Log("{RED}[TRACE] Failed to open trace output: %s{RESET}\n", TraceOutPath.c_str());
@@ -123,11 +125,10 @@ void OnBlock(uc_engine* Uc, uint64_t Addr, uint32_t Size) {
     const bool DoCheck = detail::gCheckActive.load(std::memory_order_relaxed);
 
     uint64_t Rax = 0, Rcx = 0, Rdx = 0, Rsp = 0;
+    static int kBlockRegIds[4] = { UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RSP };
+    void* BlockRegVals[4] = { &Rax, &Rcx, &Rdx, &Rsp };
     if (DoTrace) {
-        uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
-        uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-        uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-        uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
+        uc_reg_read_batch(Uc, kBlockRegIds, BlockRegVals, 4);
     }
 
     bool StopNow = false;
@@ -174,10 +175,7 @@ void OnBlock(uc_engine* Uc, uint64_t Addr, uint32_t Size) {
 
     if (StopNow) {
         if (!DoTrace) {
-            uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
-            uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
-            uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-            uc_reg_read(Uc, UC_X86_REG_RSP, &Rsp);
+            uc_reg_read_batch(Uc, kBlockRegIds, BlockRegVals, 4);
         }
         DivergenceInfo Info = GetDivergenceInfo();
         Logger::Log(

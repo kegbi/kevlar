@@ -27,6 +27,7 @@ bool IsInProlog(uint32_t ControlPcRva, uint32_t BeginAddress, uint8_t SizeOfProl
 LanguageHandlerKind ClassifyLanguageHandler(
     uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva,
     uint32_t ScopeTableRva = 0);
+void ClearHandlerClassifyCache();
 bool IsInEpilogV2(
     const uint8_t* HostBase, uint64_t ModSize,
     const RUNTIME_FUNCTION_ENTRY* RtFunc, const UNWIND_INFO_HEADER* UnwindInfo,

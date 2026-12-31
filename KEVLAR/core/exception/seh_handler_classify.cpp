@@ -8,9 +8,28 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <windows.h>
 
 namespace {
+
+struct HandlerCacheKey {
+    uint64_t UcBase = 0;
+    uint32_t HandlerRva = 0;
+    uint32_t ScopeTableRva = 0;
+    bool operator==(const HandlerCacheKey& O) const {
+        return UcBase == O.UcBase && HandlerRva == O.HandlerRva && ScopeTableRva == O.ScopeTableRva;
+    }
+};
+struct HandlerCacheKeyHash {
+    size_t operator()(const HandlerCacheKey& K) const {
+        size_t H = std::hash<uint64_t>{}(K.UcBase);
+        H ^= std::hash<uint64_t>{}(((uint64_t)K.HandlerRva << 32) | K.ScopeTableRva) + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+        return H;
+    }
+};
+std::mutex gHandlerClassifyMu;
+std::unordered_map<HandlerCacheKey, SehDetail::LanguageHandlerKind, HandlerCacheKeyHash> gHandlerClassifyCache;
 
 const ZydisDecoder* GetX64Decoder() {
     static std::once_flag Once;
@@ -535,6 +554,11 @@ bool IsInProlog(uint32_t ControlPcRva, uint32_t BeginAddress, uint8_t SizeOfProl
     return ControlPcRva >= BeginAddress && (ControlPcRva - BeginAddress) < (uint32_t)SizeOfProlog;
 }
 
+void ClearHandlerClassifyCache() {
+    std::lock_guard<std::mutex> G(gHandlerClassifyMu);
+    gHandlerClassifyCache.clear();
+}
+
 LanguageHandlerKind ClassifyLanguageHandler(
     uc_engine* Uc, uint8_t* HostBase, uint64_t UcBase, uint64_t ModSize, uint32_t HandlerRva,
     uint32_t ScopeTableRva)
@@ -543,9 +567,23 @@ LanguageHandlerKind ClassifyLanguageHandler(
         return LanguageHandlerKind::Unknown;
     }
 
+    const HandlerCacheKey CacheKey{ UcBase, HandlerRva, ScopeTableRva };
+    {
+        std::lock_guard<std::mutex> G(gHandlerClassifyMu);
+        auto CIt = gHandlerClassifyCache.find(CacheKey);
+        if (CIt != gHandlerClassifyCache.end()) {
+            return CIt->second;
+        }
+    }
+    auto StoreAndReturn = [&](LanguageHandlerKind Kind) -> LanguageHandlerKind {
+        std::lock_guard<std::mutex> G(gHandlerClassifyMu);
+        gHandlerClassifyCache[CacheKey] = Kind;
+        return Kind;
+    };
+
     // Check direct name at HandlerRva (e.g., if HandlerRva is inside a system module)
     if (auto Kind = ClassifyByName(ResolveTargetName(UcBase + HandlerRva)); Kind != LanguageHandlerKind::Unknown) {
-        return Kind;
+        return StoreAndReturn(Kind);
     }
 
     // If HandlerRva points directly to a non-executable IAT slot containing a known handler sentinel, resolve it.
@@ -568,7 +606,7 @@ LanguageHandlerKind ClassifyLanguageHandler(
                             uint64_t Target = 0;
                             memcpy(&Target, HostBase + HandlerRva, 8);
                             if (auto Kind = ClassifyByName(ResolveTargetName(Target)); Kind != LanguageHandlerKind::Unknown) {
-                                return Kind;
+                                return StoreAndReturn(Kind);
                             }
                         }
                         break;
@@ -592,7 +630,7 @@ LanguageHandlerKind ClassifyLanguageHandler(
                 uint64_t Target = 0;
                 memcpy(&Target, HostBase + (uint64_t)SlotRva, 8);
                 if (auto Kind = ClassifyByName(ResolveTargetName(Target)); Kind != LanguageHandlerKind::Unknown) {
-                    return Kind;
+                    return StoreAndReturn(Kind);
                 }
             }
             break;
@@ -606,7 +644,7 @@ LanguageHandlerKind ClassifyLanguageHandler(
             }
             CurRva = (uint32_t)NextRva;
             if (auto Kind = ClassifyByName(ResolveTargetName(UcBase + CurRva)); Kind != LanguageHandlerKind::Unknown) {
-                return Kind;
+                return StoreAndReturn(Kind);
             }
             continue;
         }
@@ -616,12 +654,12 @@ LanguageHandlerKind ClassifyLanguageHandler(
     const uint32_t ScanStartRva = CurRva;
     if (ScanHandlerBodyForCSpecificHandler(Uc, HostBase, UcBase, ModSize, ScanStartRva)) {
         if (ScopeTableRva == 0 || ValidateScopeTableData(HostBase, ModSize, ScopeTableRva, true)) {
-            return LanguageHandlerKind::GsHandlerCheckSeh;
+            return StoreAndReturn(LanguageHandlerKind::GsHandlerCheckSeh);
         }
-        return LanguageHandlerKind::GsHandlerCheck;
+        return StoreAndReturn(LanguageHandlerKind::GsHandlerCheck);
     }
 
-    return LanguageHandlerKind::Unknown;
+    return StoreAndReturn(LanguageHandlerKind::Unknown);
 }
 
 bool IsInEpilogV2(

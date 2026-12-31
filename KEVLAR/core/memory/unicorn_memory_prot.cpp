@@ -21,6 +21,7 @@ std::shared_mutex gProtLock;
 std::map<uint64_t, ProtRange> gProtRanges;
 std::map<uint64_t, ProtRange> gLogicalProtRanges;
 std::atomic<uint64_t> gProtEpoch{ 1 };
+std::atomic<bool> gHasProtOverrides{ false };
 
 std::vector<uc_engine*> CollectSafeLocalEnginesForProt(uc_engine* CallerUc) {
     std::vector<uc_engine*> Engines;
@@ -84,6 +85,7 @@ void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_
         EraseOrTrimProtOverlapLocked(Start, End);
         uint64_t NewEpoch = gProtEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
         gProtRanges[Start] = ProtRange{ End - Start, Perms, NewEpoch };
+        gHasProtOverrides.store(true, std::memory_order_release);
     }
     {
         std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
@@ -98,6 +100,9 @@ void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_
     if (!Engines.empty()) {
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         for (uc_engine* TargetUc : Engines) {
+            if (uc_mem_protect(TargetUc, Start, End - Start, Perms) == UC_ERR_OK) {
+                continue;
+            }
             uc_mem_region* Regions = nullptr;
             uint32_t Count = 0;
             if (uc_mem_regions(TargetUc, &Regions, &Count) == UC_ERR_OK && Regions) {
@@ -111,8 +116,6 @@ void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_
                     }
                 }
                 uc_free(Regions);
-            } else {
-                uc_mem_protect(TargetUc, Start, End - Start, Perms);
             }
         }
     }
@@ -130,9 +133,16 @@ void UnicornMem::SetLogicalPageProtection(uint64_t UcAddr, uint64_t Size, uint32
     std::unique_lock<std::shared_mutex> PLock(gProtLock);
     EraseOrTrimProtMapLocked(gLogicalProtRanges, Start, End);
     gLogicalProtRanges[Start] = ProtRange{ End - Start, Perms, 0 };
+    gHasProtOverrides.store(true, std::memory_order_release);
+}
+
+bool UnicornMem::HasProtectionOverrides() {
+    return gHasProtOverrides.load(std::memory_order_acquire);
 }
 
 uint32_t UnicornMem::GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms) {
+    if (!gHasProtOverrides.load(std::memory_order_acquire))
+        return DefaultPerms;
     std::shared_lock<std::shared_mutex> PLock(gProtLock);
     if (!gProtRanges.empty()) {
         auto It = gProtRanges.upper_bound(UcAddr);
@@ -155,17 +165,26 @@ uint32_t UnicornMem::GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms) {
     return DefaultPerms;
 }
 
-void UnicornMem::ClearPageProtection(uint64_t UcAddr, uint64_t Size) {
+void UnicornMem::ClearPageProtection(uint64_t UcAddr, uint64_t Size, bool NotifyPt) {
     if (Size == 0)
+        return;
+    if (!gHasProtOverrides.load(std::memory_order_acquire))
         return;
     uint64_t Start = UcAddr & ~0xFFFULL;
     uint64_t End = PAGE_ALIGN_UP(UcAddr + Size);
+    bool Modified = false;
     {
         std::unique_lock<std::shared_mutex> PLock(gProtLock);
-        EraseOrTrimProtOverlapLocked(Start, End);
-        EraseOrTrimProtMapLocked(gLogicalProtRanges, Start, End);
+        const bool Mod1 = EraseOrTrimProtOverlapLocked(Start, End);
+        const bool Mod2 = EraseOrTrimProtMapLocked(gLogicalProtRanges, Start, End);
+        Modified = Mod1 || Mod2;
+        if (gProtRanges.empty() && gLogicalProtRanges.empty()) {
+            gHasProtOverrides.store(false, std::memory_order_release);
+        }
     }
-    GuestPageTables::NotifyVaRangeChanged(Start, End);
+    if (Modified && NotifyPt) {
+        GuestPageTables::NotifyVaRangeChanged(Start, End);
+    }
 }
 
 void UnicornMem::ResetAllPageProtections() {
@@ -173,6 +192,7 @@ void UnicornMem::ResetAllPageProtections() {
         std::unique_lock<std::shared_mutex> PLock(gProtLock);
         gProtRanges.clear();
         gLogicalProtRanges.clear();
+        gHasProtOverrides.store(false, std::memory_order_release);
         gProtEpoch.store(1, std::memory_order_release);
     }
     GuestPageTables::ResetAll();
@@ -213,12 +233,20 @@ bool UnicornMem::SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, 
     uc_mem_region* Regions = nullptr;
     uint32_t Count = 0;
     if (uc_mem_regions(Uc, &Regions, &Count) == UC_ERR_OK && Regions) {
+        std::sort(Regions, Regions + Count, [](const uc_mem_region& A, const uc_mem_region& B) {
+            return A.begin < B.begin;
+        });
+        uint32_t RIdx = 0;
         for (const auto& S : Spans) {
             if (CurrentPc >= S.Start && CurrentPc < S.End && (S.Perms & UC_PROT_EXEC) == 0) {
                 CurrentPcLostExec = true;
             }
-            for (uint32_t I = 0; I < Count; ++I) {
+            while (RIdx < Count && (Regions[RIdx].end + 1ULL) <= S.Start) {
+                ++RIdx;
+            }
+            for (uint32_t I = RIdx; I < Count; ++I) {
                 uint64_t RBegin = Regions[I].begin;
+                if (RBegin >= S.End) break;
                 uint64_t REnd = Regions[I].end + 1ULL;
                 uint64_t OvStart = (std::max)(S.Start, RBegin);
                 uint64_t OvEnd = (std::min)(S.End, REnd);
@@ -235,7 +263,7 @@ bool UnicornMem::SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, 
 }
 
 void UnicornMem::ApplyProtectionOverridesToNewEngine(uc_engine* Uc, uint64_t RegionBase, uint64_t RegionSize) {
-    if (!Uc || RegionSize == 0)
+    if (!Uc || RegionSize == 0 || !gHasProtOverrides.load(std::memory_order_acquire))
         return;
     uint64_t RegionEnd = RegionBase + RegionSize;
     std::shared_lock<std::shared_mutex> PLock(gProtLock);

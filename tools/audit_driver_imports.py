@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import pathlib
 import re
+import struct
 import sys
 from typing import Any
 
@@ -36,23 +38,117 @@ _ASCII_API_RE = re.compile(
 _UTF16_API_RE = re.compile(rb"(?:[A-Za-z0-9_]\x00){5,50}\x00\x00")
 
 
+_SAFE_VALUE_RE = re.compile(r"kSafeValueFuncs\s*(?:\[\])?\s*=\s*\{(.*?)\};", re.S)
+_QUOTED_RE = re.compile(r'"([^"]+)"')
+_SKIP_DIRS = {"build", "x64", "debug", "release", "vcpkg_installed", ".git", "__pycache__", ".mcp_runs"}
+
+
 def collect_kevlar_providers(kevlar_src: pathlib.Path) -> set[str]:
     """Scan KEVLAR C++ headers/sources for registered function and data provider names."""
     names: set[str] = set()
-    for path in kevlar_src.rglob("*"):
-        if path.suffix.lower() not in (".cpp", ".h"):
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        for match in _PROVIDER_RE.finditer(text):
-            raw = match.group(1)
-            names.add(raw)
-            if "!" in raw:
-                names.add(raw.split("!", 1)[1])
-        if path.name == "provider.cpp":
-            safe_m = re.search(r"kSafeValueFuncs\[\]\s*=\s*\{(.*?)\};", text, re.S)
-            if safe_m:
-                names.update(re.findall(r'"([^"]+)"', safe_m.group(1)))
+    for dirpath, dirnames, filenames in os.walk(kevlar_src):
+        dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_DIRS]
+        for fname in filenames:
+            low = fname.lower()
+            if not (low.endswith(".cpp") or low.endswith(".h")):
+                continue
+            path = pathlib.Path(dirpath) / fname
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for match in _PROVIDER_RE.finditer(text):
+                raw = match.group(1)
+                names.add(raw)
+                if "!" in raw:
+                    names.add(raw.split("!", 1)[1])
+            if fname == "provider.cpp":
+                safe_m = _SAFE_VALUE_RE.search(text)
+                if safe_m:
+                    names.update(_QUOTED_RE.findall(safe_m.group(1)))
     return names
+
+
+def _read_pe64_export_names(path: pathlib.Path) -> list[str]:
+    """Fast minimal PE64 export-name reader; falls back to pefile on unusual images."""
+    try:
+        data = path.read_bytes()
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return []
+        e_lfanew = struct.unpack_from("<i", data, 0x3C)[0]
+        if e_lfanew < 0 or e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+            return []
+        _, num_secs, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, e_lfanew + 4)
+        opt_off = e_lfanew + 24
+        if opt_off + opt_sz > len(data) or opt_sz < 0x78:
+            return []
+        magic = struct.unpack_from("<H", data, opt_off)[0]
+        if magic != 0x020B:
+            raise ValueError("not pe32+")
+        exp_rva, exp_sz = struct.unpack_from("<II", data, opt_off + 0x70)
+        if not exp_rva or not exp_sz:
+            return []
+        sec_off = opt_off + opt_sz
+        secs: list[tuple[int, int, int]] = []
+        for i in range(num_secs):
+            so = sec_off + i * 40
+            if so + 40 > len(data):
+                break
+            vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, so + 8)
+            secs.append((va, va + max(vsize, rsize), rptr - va))
+
+        def rva2off(rva: int) -> int | None:
+            for lo, hi, delta in secs:
+                if lo <= rva < hi:
+                    off = rva + delta
+                    return off if 0 <= off < len(data) else None
+            return rva if 0 <= rva < len(data) else None
+
+        eoff = rva2off(exp_rva)
+        if eoff is None or eoff + 40 > len(data):
+            return []
+        num_names = struct.unpack_from("<I", data, eoff + 24)[0]
+        names_rva = struct.unpack_from("<I", data, eoff + 32)[0]
+        noff = rva2off(names_rva)
+        if noff is None or noff + num_names * 4 > len(data):
+            return []
+        out: list[str] = []
+        for i in range(num_names):
+            nrva = struct.unpack_from("<I", data, noff + i * 4)[0]
+            soff = rva2off(nrva)
+            if soff is None:
+                continue
+            end = data.find(b"\x00", soff)
+            if end == -1:
+                continue
+            out.append(data[soff:end].decode("ascii", errors="ignore"))
+        return out
+    except Exception:
+        pe = pefile.PE(str(path), fast_load=True)
+        try:
+            pe.parse_data_directories(
+                directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]]
+            )
+            if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+                return [
+                    sym.name.decode("ascii", errors="ignore")
+                    for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols
+                    if sym.name
+                ]
+        finally:
+            pe.close()
+        return []
+
+
+@functools.lru_cache(maxsize=4)
+def _load_system_exports_cached(root_str: str) -> tuple[tuple[str, str], ...]:
+    root = pathlib.Path(root_str)
+    exports: dict[str, str] = {}
+    for mod_name, rel_path in DEFAULT_SYSTEM_MODULES:
+        candidate = root / rel_path
+        if not candidate.is_file():
+            continue
+        for name in _read_pe64_export_names(candidate):
+            if name:
+                exports.setdefault(name, mod_name)
+    return tuple(exports.items())
 
 
 def load_system_exports(sys32_dir: pathlib.Path | None = None) -> dict[str, str]:
@@ -61,23 +157,7 @@ def load_system_exports(sys32_dir: pathlib.Path | None = None) -> dict[str, str]
     if root is None:
         win_dir = os.environ.get("SystemRoot", r"C:\Windows")
         root = pathlib.Path(win_dir) / "System32"
-    exports: dict[str, str] = {}
-    for mod_name, rel_path in DEFAULT_SYSTEM_MODULES:
-        candidate = root / rel_path
-        if not candidate.is_file():
-            continue
-        pe = pefile.PE(str(candidate), fast_load=True)
-        try:
-            pe.parse_data_directories(
-                directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"]]
-            )
-            if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
-                for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols:
-                    if sym.name:
-                        exports.setdefault(sym.name.decode("ascii", errors="ignore"), mod_name)
-        finally:
-            pe.close()
-    return exports
+    return dict(_load_system_exports_cached(str(root)))
 
 
 def _extract_imports(pe: pefile.PE, attr_name: str) -> dict[str, list[str]]:
@@ -105,8 +185,14 @@ def audit_driver(
     """Audit static imports, delay imports, and optional export strings against KEVLAR."""
     providers = collect_kevlar_providers(kevlar_src)
     raw = driver_path.read_bytes()
-    pe = pefile.PE(data=raw, fast_load=False)
+    pe = pefile.PE(data=raw, fast_load=True)
     try:
+        pe.parse_data_directories(
+            directories=[
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
+            ]
+        )
         static_imports = _extract_imports(pe, "DIRECTORY_ENTRY_IMPORT")
         delay_imports = _extract_imports(pe, "DIRECTORY_ENTRY_DELAY_IMPORT")
     finally:
@@ -132,17 +218,16 @@ def audit_driver(
     string_missing: list[str] = []
     if scan_strings:
         sys_exports = load_system_exports(sys32_dir)
+        sys_ascii = {k.encode("ascii", errors="ignore"): k for k in sys_exports}
+        sys_utf16 = {k.encode("utf-16le"): k for k in sys_exports}
         found: set[str] = set()
         for m in _ASCII_API_RE.finditer(raw):
-            sym = m.group(1).decode("ascii", errors="ignore")
-            if sym in sys_exports:
+            sym = sys_ascii.get(m.group(1))
+            if sym is not None:
                 found.add(sym)
         for m in _UTF16_API_RE.finditer(raw):
-            try:
-                sym = m.group(0)[:-2].decode("utf-16le")
-            except UnicodeDecodeError:
-                continue
-            if sym in sys_exports:
+            sym = sys_utf16.get(m.group(0)[:-2])
+            if sym is not None:
                 found.add(sym)
         string_hits_total = len(found)
         for sym in sorted(found):

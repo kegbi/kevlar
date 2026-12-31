@@ -118,5 +118,9 @@ namespace UnicornEmu {
         uint64_t& OutTargetUcAddr,
         int Depth = 0);
     uint64_t AllocateSentinelLocked(const char* FuncName, PVOID HostFunc, bool IsPassthrough = false);
+    void ClearSentinelSlots();
+    const StubEntry* LookupSentinelSlot(uint64_t Addr);
+    void ClearSysModMissCache();
+    void FlushBatchTelemetry();
     uint64_t AllocateOrReuseSentinel(const char* Key, PVOID HostFunc, bool IsPassthrough = false);
 }

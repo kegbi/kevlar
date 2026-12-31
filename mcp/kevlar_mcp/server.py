@@ -237,12 +237,13 @@ class McpServer:
 
 def _read_message() -> tuple[dict[str, Any] | None, str]:
     buf = sys.stdin.buffer
-    line = buf.readline()
-    if not line:
-        return None, "ndjson"
-    stripped = line.strip()
-    if not stripped:
-        return _read_message()
+    while True:
+        line = buf.readline()
+        if not line:
+            return None, "ndjson"
+        stripped = line.strip()
+        if stripped:
+            break
     if stripped.lower().startswith(b"content-length:"):
         length = int(stripped.split(b":", 1)[1].strip())
         while True:

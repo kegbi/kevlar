@@ -91,12 +91,15 @@ namespace KevlarGlobal {
     inline uint32_t GetVirtualProcessorCount() {
         if (OverrideCpuCount >= 1u && OverrideCpuCount <= 64u)
             return OverrideCpuCount;
-        SYSTEM_INFO Si = {};
-        GetNativeSystemInfo(&Si);
-        uint32_t Count = Si.dwNumberOfProcessors ? (uint32_t)Si.dwNumberOfProcessors : 4u;
-        if (Count < 4u) Count = 4u;
-        if (Count > 8u) Count = 8u;
-        return Count;
+        static const uint32_t sHostCount = []() {
+            SYSTEM_INFO Si = {};
+            GetNativeSystemInfo(&Si);
+            uint32_t Count = Si.dwNumberOfProcessors ? (uint32_t)Si.dwNumberOfProcessors : 4u;
+            if (Count < 4u) Count = 4u;
+            if (Count > 8u) Count = 8u;
+            return Count;
+        }();
+        return sHostCount;
     }
 
     struct DriverSectionSpans {
