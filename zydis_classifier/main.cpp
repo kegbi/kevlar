@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <Zydis/Zydis.h>
+#include <PEMapper/pe_view.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -161,44 +162,26 @@ static BinaryReport AnalyzeBinary(const std::string& Path) {
         Rep.Error = "too_small";
         return Rep;
     }
-    auto Dos = (const IMAGE_DOS_HEADER*)Buf.data();
-    if (Dos->e_magic != IMAGE_DOS_SIGNATURE || Dos->e_lfanew < 0) {
-        Rep.Error = "invalid_pe";
+    PEMapper::PEView Pe{};
+    const char* ParseErr = "invalid_pe";
+    if (!PEMapper::PEView::TryParse(Buf.data(), Buf.size(), Pe, false, &ParseErr)) {
+        Rep.Error = ParseErr;
         return Rep;
     }
-    const size_t NtOff = (size_t)Dos->e_lfanew;
-    if (NtOff > Buf.size() || sizeof(IMAGE_NT_HEADERS64) > Buf.size() - NtOff) {
-        Rep.Error = "invalid_pe";
-        return Rep;
-    }
-    auto Nt = (const IMAGE_NT_HEADERS64*)(Buf.data() + NtOff);
-    if (Nt->Signature != IMAGE_NT_SIGNATURE || Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+    if (!Pe.IsPe64) {
         Rep.Error = "not_pe64";
         return Rep;
     }
 
-    const size_t OptHdrSize = Nt->FileHeader.SizeOfOptionalHeader;
-    const size_t OptOff = NtOff + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
-    if (OptOff > Buf.size() || OptHdrSize > Buf.size() - OptOff) {
-        Rep.Error = "invalid_section_table";
-        return Rep;
-    }
-    const size_t SecOff = OptOff + OptHdrSize;
-    const size_t NumSections = Nt->FileHeader.NumberOfSections;
-    if (SecOff > Buf.size() || NumSections > (Buf.size() - SecOff) / sizeof(IMAGE_SECTION_HEADER)) {
-        Rep.Error = "invalid_section_table";
-        return Rep;
-    }
-
     Rep.Ok = true;
-    Rep.ImageBase = Nt->OptionalHeader.ImageBase;
-    Rep.EntryPointRva = Nt->OptionalHeader.AddressOfEntryPoint;
+    Rep.ImageBase = Pe.ImageBase;
+    Rep.EntryPointRva = Pe.EntryPointRva;
 
     ZydisDecoder Decoder;
     ZydisDecoderInit(&Decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
 
-    auto SecHdr = IMAGE_FIRST_SECTION(Nt);
-    for (WORD S = 0; S < Nt->FileHeader.NumberOfSections; S++) {
+    auto SecHdr = Pe.SectionsPtr;
+    for (WORD S = 0; S < Pe.NumSections; S++) {
         const auto& H = SecHdr[S];
         SectionReport Sr;
         char NameBuf[9] = {};

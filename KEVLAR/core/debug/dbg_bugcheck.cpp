@@ -82,9 +82,9 @@ void InvokeRegisteredBugCheckCallbacks(uc_engine* Uc) {
                 continue;
             if (ScratchHost) {
                 memset(ScratchHost, 0, 0x100);
-                *(uint64_t*)(ScratchHost + 0x00) = ScratchUc + 0x40ULL; // InBuffer
-                *(uint32_t*)(ScratchHost + 0x08) = 0xC0u;               // InBufferLength
-                *(uint32_t*)(ScratchHost + 0x20) = 0x1000u;             // MaximumAllowed
+                WriteLe<uint64_t>(ScratchHost + 0x00, static_cast<uint64_t>(ScratchUc + 0x40ULL)); // InBuffer
+                WriteLe<uint32_t>(ScratchHost + 0x08, static_cast<uint32_t>(0xC0u));               // InBufferLength
+                WriteLe<uint32_t>(ScratchHost + 0x20, static_cast<uint32_t>(0x1000u));             // MaximumAllowed
             }
             HostRec->State = kBcStateStarted;
             UnicornEmu::InvokeGuestFunction(
@@ -475,13 +475,13 @@ void h___security_check_cookie(uint64_t StackCookie) {
         const size_t CookieFieldOff = offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, SecurityCookie);
         if (!LcDir.VirtualAddress || (uint64_t)LcDir.VirtualAddress + sizeof(uint32_t) > ModSize)
             return false;
-        const uint32_t LcSize = *(const uint32_t*)(HostBase + LcDir.VirtualAddress);
+        const uint32_t LcSize = ReadLe<uint32_t>(HostBase + LcDir.VirtualAddress);
         if (LcSize < 0x60u || (uint64_t)LcDir.VirtualAddress + CookieFieldOff + 8ULL > ModSize)
             return false;
-        uint64_t CookieVa = *(const uint64_t*)(HostBase + LcDir.VirtualAddress + CookieFieldOff);
+        uint64_t CookieVa = ReadLe<uint64_t>(HostBase + LcDir.VirtualAddress + CookieFieldOff);
         if (CookieVa < ModBase || CookieVa + 8ULL > ModBase + ModSize)
             return false;
-        Expected = *(const uint64_t*)(HostBase + (CookieVa - ModBase));
+        Expected = ReadLe<uint64_t>(HostBase + (CookieVa - ModBase));
         return true;
     };
     if (uc_engine* Uc = GetActiveBugCheckEngine()) {
@@ -666,9 +666,9 @@ uint32_t KeDispatchBugCheckReasonCallbacks(uc_engine* Uc, uint32_t ReasonFilter,
                 continue;
             if (ScratchHost) {
                 memset(ScratchHost, 0, 0x100);
-                *(uint64_t*)(ScratchHost + 0x00) = ScratchUc + 0x40ULL; // InBuffer
-                *(uint32_t*)(ScratchHost + 0x08) = 0xC0u;               // InBufferLength
-                *(uint32_t*)(ScratchHost + 0x20) = 0x1000u;             // MaximumAllowed
+                WriteLe<uint64_t>(ScratchHost + 0x00, static_cast<uint64_t>(ScratchUc + 0x40ULL)); // InBuffer
+                WriteLe<uint32_t>(ScratchHost + 0x08, static_cast<uint32_t>(0xC0u));               // InBufferLength
+                WriteLe<uint32_t>(ScratchHost + 0x20, static_cast<uint32_t>(0x1000u));             // MaximumAllowed
             }
             HostRec->State = kBcStateStarted;
             UnicornEmu::InvokeGuestFunction(

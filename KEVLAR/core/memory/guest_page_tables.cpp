@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/memory/guest_page_tables_internal.h"
 #include <PEMapper/pefile.h>
 #include <algorithm>
@@ -229,7 +230,7 @@ uint64_t ReadActiveCr3ForEngine(uc_engine* Uc, uint64_t& OutOwnerProcUc) {
         uint64_t GsBase = 0;
         if (uc_reg_read(Uc, UC_X86_REG_GS_BASE, &GsBase) == UC_ERR_OK && GsBase >= 0xFFFF800000000000ULL) {
             if (const auto* KpcrHost = (const uint8_t*)UnicornMem::UcToHost(GsBase)) {
-                const uint64_t EthUc = *(const uint64_t*)(KpcrHost + 0x188);
+                const uint64_t EthUc = ReadLe<uint64_t>(KpcrHost + 0x188);
                 if (const auto* EthHost = (const _ETHREAD*)UnicornMem::UcToHost(EthUc)) {
                     if (EthHost->Tcb.ApcState.Process) {
                         OutOwnerProcUc = (uint64_t)EthHost->Tcb.ApcState.Process;

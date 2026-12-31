@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/timing_spoof.h"
@@ -250,18 +251,18 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         const uint32_t Cookie = (0x5A3C9E17u ^ (OsVer.Build * 0x9E3779B1u) ^ (OsVer.Major << 8) ^ OsVer.Minor) | 1u;
 
         // Hermetic KUSER_SHARED_DATA baseline (zero reads from host 0x7FFE0000)
-        *(uint32_t*)(Kusd + 0x004) = 0x0FA00000u; // TickCountMultiplier (15.625 ms)
+        WriteLe<uint32_t>(Kusd + 0x004, static_cast<uint32_t>(0x0FA00000u)); // TickCountMultiplier (15.625 ms)
         static const wchar_t kNtSystemRoot[] = L"C:\\Windows";
         memcpy(Kusd + 0x030, kNtSystemRoot, sizeof(kNtSystemRoot)); // NtSystemRoot (WCHAR[260])
 
-        *(uint32_t*)(Kusd + 0x240) = 0u;        // TimeZoneId = TIME_ZONE_ID_UNKNOWN (UTC)
-        *(uint32_t*)(Kusd + 0x244) = 0x200000u; // LargePageMinimum (2 MiB)
-        *(uint32_t*)(Kusd + 0x260) = OsVer.Build;
-        *(uint32_t*)(Kusd + 0x264) = OsVer.ProductType;
-        *(uint8_t*)(Kusd + 0x268)  = 1u;        // ProductTypeIsValid
-        *(uint16_t*)(Kusd + 0x26A) = 9u;        // NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64
-        *(uint32_t*)(Kusd + 0x26C) = OsVer.Major;
-        *(uint32_t*)(Kusd + 0x270) = OsVer.Minor;
+        WriteLe<uint32_t>(Kusd + 0x240, static_cast<uint32_t>(0u));        // TimeZoneId = TIME_ZONE_ID_UNKNOWN (UTC)
+        WriteLe<uint32_t>(Kusd + 0x244, static_cast<uint32_t>(0x200000u)); // LargePageMinimum (2 MiB)
+        WriteLe<uint32_t>(Kusd + 0x260, static_cast<uint32_t>(OsVer.Build));
+        WriteLe<uint32_t>(Kusd + 0x264, static_cast<uint32_t>(OsVer.ProductType));
+        WriteLe<uint8_t>(Kusd + 0x268, static_cast<uint8_t>(1u));        // ProductTypeIsValid
+        WriteLe<uint16_t>(Kusd + 0x26A, static_cast<uint16_t>(9u));        // NativeProcessorArchitecture = PROCESSOR_ARCHITECTURE_AMD64
+        WriteLe<uint32_t>(Kusd + 0x26C, static_cast<uint32_t>(OsVer.Major));
+        WriteLe<uint32_t>(Kusd + 0x270, static_cast<uint32_t>(OsVer.Minor));
 
         // Baseline x64 ProcessorFeatures matching KEVLAR's CPUID model (XCR0=0x3: no AVX/AVX2)
         static const uint8_t kBaselinePf[] = {
@@ -288,17 +289,17 @@ uint64_t UnicornEmu::MapKuserSharedData() {
             }
         }
 
-        *(uint32_t*)(Kusd + 0x2D0) = (uint32_t)OsVer.SuiteMask;
-        *(uint8_t*)(Kusd + 0x2D4)  = 0u;        // KdDebuggerEnabled
-        *(uint8_t*)(Kusd + 0x2D5)  = 0x02u;     // MitigationPolicies (NX AlwaysOn)
-        *(uint32_t*)(Kusd + 0x2E8) = PhysPages; // NumberOfPhysicalPages (matches myRam)
-        *(uint8_t*)(Kusd + 0x2EC)  = 0u;        // SafeBootMode
-        *(int64_t*)(Kusd + 0x300)  = GetVirtualQpcHz();
-        *(uint32_t*)(Kusd + 0x330) = Cookie;    // Deterministic Cookie
-        *(uint64_t*)(Kusd + 0x3B8) = 0ULL;      // QpcBias
-        *(uint32_t*)(Kusd + 0x3C0) = ProcCount; // ActiveProcessorCount
-        *(uint16_t*)(Kusd + 0x3C4) = 1u;        // ActiveGroupCount
-        *(uint8_t*)(Kusd + 0x3C6)  = 0u;        // QpcBypassEnabled = 0
+        WriteLe<uint32_t>(Kusd + 0x2D0, static_cast<uint32_t>((uint32_t)OsVer.SuiteMask));
+        WriteLe<uint8_t>(Kusd + 0x2D4, static_cast<uint8_t>(0u));        // KdDebuggerEnabled
+        WriteLe<uint8_t>(Kusd + 0x2D5, static_cast<uint8_t>(0x02u));     // MitigationPolicies (NX AlwaysOn)
+        WriteLe<uint32_t>(Kusd + 0x2E8, static_cast<uint32_t>(PhysPages)); // NumberOfPhysicalPages (matches myRam)
+        WriteLe<uint8_t>(Kusd + 0x2EC, static_cast<uint8_t>(0u));        // SafeBootMode
+        WriteLe<int64_t>(Kusd + 0x300, static_cast<int64_t>(GetVirtualQpcHz()));
+        WriteLe<uint32_t>(Kusd + 0x330, static_cast<uint32_t>(Cookie));    // Deterministic Cookie
+        WriteLe<uint64_t>(Kusd + 0x3B8, static_cast<uint64_t>(0ULL));      // QpcBias
+        WriteLe<uint32_t>(Kusd + 0x3C0, static_cast<uint32_t>(ProcCount)); // ActiveProcessorCount
+        WriteLe<uint16_t>(Kusd + 0x3C4, static_cast<uint16_t>(1u));        // ActiveGroupCount
+        WriteLe<uint8_t>(Kusd + 0x3C6, static_cast<uint8_t>(0u));        // QpcBypassEnabled = 0
 
         int64_t InitIntTime = GetVirtualInterruptTime100Ns();
         int64_t InitSysTime = GetVirtualSystemTime100Ns();
@@ -307,7 +308,7 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         WriteKSystemTime((volatile uint8_t*)(Kusd + 0x14), InitSysTime);
         WriteKSystemTime((volatile uint8_t*)(Kusd + 0x20), GetVirtualTimeZoneBias100Ns());
         WriteKSystemTime((volatile uint8_t*)(Kusd + 0x320), InitTickCount);
-        *(uint32_t*)(Kusd + 0x00) = (uint32_t)(InitTickCount & 0xFFFFFFFFULL);
+        WriteLe<uint32_t>(Kusd + 0x00, static_cast<uint32_t>((uint32_t)(InitTickCount & 0xFFFFFFFFULL)));
 
         Logger::Log("{BLU}KUSD hermetic: OS=%u.%u.%u Product=%u Suite=0x%x ActiveProcessors=%u PhysPages=%u Cookie=0x%08x LargePageMin=0x%x{RESET}\n",
             OsVer.Major, OsVer.Minor, OsVer.Build, OsVer.ProductType, (unsigned)OsVer.SuiteMask,
@@ -338,9 +339,9 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         memset(HyperspaceBlock, 0, (size_t)HYPERSPACE_SIZE_UC);
 
         auto Hyper = (uint8_t*)HyperspaceBlock;
-        *(uint64_t*)(Hyper + 0x40528) = EPROCESS_BASE_UC;
-        *(uint64_t*)(Hyper + 0x417d0) = KPCR_BASE_UC;
-        *(uint64_t*)(Hyper + 0x43728) = KUSD_BASE_UC;
+        WriteLe<uint64_t>(Hyper + 0x40528, static_cast<uint64_t>(EPROCESS_BASE_UC));
+        WriteLe<uint64_t>(Hyper + 0x417d0, static_cast<uint64_t>(KPCR_BASE_UC));
+        WriteLe<uint64_t>(Hyper + 0x43728, static_cast<uint64_t>(KUSD_BASE_UC));
     }
 
     MapRegionPtr(PrimaryEngine, HYPERSPACE_BASE_UC, HYPERSPACE_SIZE_UC, UC_PROT_ALL, HyperspaceBlock, "HYPERSPACE");
@@ -353,15 +354,15 @@ uint64_t UnicornEmu::MapKuserSharedData() {
         } else {
             memset(HypervisorSharedPageBlock, 0, 0x1000);
             auto Page = (uint8_t*)HypervisorSharedPageBlock;
-            *(uint32_t*)(Page + 0x00) = 0;
-            *(uint32_t*)(Page + 0x04) = 0;
+            WriteLe<uint32_t>(Page + 0x00, static_cast<uint32_t>(0));
+            WriteLe<uint32_t>(Page + 0x04, static_cast<uint32_t>(0));
             uint64_t QpcFreq = (uint64_t)GetVirtualQpcHz();
             uint64_t QpcMultiplier = (QpcFreq > 0) ? ((10000000ULL << 32) / QpcFreq) : 0;
-            *(uint64_t*)(Page + 0x08) = QpcMultiplier;
-            *(uint64_t*)(Page + 0x10) = 0;
+            WriteLe<uint64_t>(Page + 0x08, static_cast<uint64_t>(QpcMultiplier));
+            WriteLe<uint64_t>(Page + 0x10, static_cast<uint64_t>(0));
             Logger::Log("{BLU}HypervisorSharedPage: TimeUpdateLock=0x%08x Reserved=0x%08x QpcMultiplier=0x%llx QpcBias=0x%llx{RESET}\n",
-                *(uint32_t*)(Page + 0x00), *(uint32_t*)(Page + 0x04),
-                *(uint64_t*)(Page + 0x08), *(uint64_t*)(Page + 0x10));
+                ReadLe<uint32_t>(Page + 0x00), ReadLe<uint32_t>(Page + 0x04),
+                ReadLe<uint64_t>(Page + 0x08), ReadLe<uint64_t>(Page + 0x10));
         }
     }
 
@@ -574,7 +575,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                 auto PatchPagingBaseSlot = [&](const char* SymName, uint64_t Rva, uint64_t CanonVal) {
                     if (!IsNonExecRva(Rva))
                         return;
-                    *(uint64_t*)(HostBase + Rva) = CanonVal;
+                    WriteLe<uint64_t>(HostBase + Rva, static_cast<uint64_t>(CanonVal));
                     std::unique_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
                     Provider::data_providers[SymName] = (PVOID)(Mod.UcBase + Rva);
                     Logger::Log("{GRN}  Initialized ntoskrnl!%s at RVA 0x%llx (UC 0x%llx) = 0x%llx{RESET}\n",
@@ -621,7 +622,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                         if (!PteBaseRva && B0 == 0x48 && memcmp(P, kMiGetPtePrefix, sizeof(kMiGetPtePrefix)) == 0) {
                             const uint8_t* R = P + sizeof(kMiGetPtePrefix);
                             if ((R[0] == 0x48 || R[0] == 0x4C) && (R[1] == 0x8B || R[1] == 0x03) && ((R[2] & 0xC7) == 0x05)) {
-                                int64_t Cand = (int64_t)(Off + sizeof(kMiGetPtePrefix) + 7) + (int64_t)(*(const int32_t*)(R + 3));
+                                int64_t Cand = (int64_t)(Off + sizeof(kMiGetPtePrefix) + 7) + (int64_t)(ReadLe<int32_t>(R + 3));
                                 if (Cand > 0 && IsNonExecRva((uint64_t)Cand))
                                     PteBaseRva = (uint64_t)Cand;
                             }
@@ -629,16 +630,16 @@ void UnicornEmu::PatchSystemModuleExports() {
                         if (!PdeBaseRva && B0 == 0x48 && memcmp(P, kMiGetPdePrefix, sizeof(kMiGetPdePrefix)) == 0) {
                             const uint8_t* R = P + sizeof(kMiGetPdePrefix);
                             if ((R[0] == 0x48 || R[0] == 0x4C) && (R[1] == 0x8B || R[1] == 0x03) && ((R[2] & 0xC7) == 0x05)) {
-                                int64_t Cand = (int64_t)(Off + sizeof(kMiGetPdePrefix) + 7) + (int64_t)(*(const int32_t*)(R + 3));
+                                int64_t Cand = (int64_t)(Off + sizeof(kMiGetPdePrefix) + 7) + (int64_t)(ReadLe<int32_t>(R + 3));
                                 if (Cand > 0 && IsNonExecRva((uint64_t)Cand))
                                     PdeBaseRva = (uint64_t)Cand;
                             }
                         }
                         if ((!PteBaseRva || !PdeBaseRva) &&
                             (P[1] == 0x8B || P[1] == 0x03) && ((P[2] & 0xC7) == 0x05)) {
-                            int64_t Cand = (int64_t)(Off + 7) + (int64_t)(*(const int32_t*)(P + 3));
+                            int64_t Cand = (int64_t)(Off + 7) + (int64_t)(ReadLe<int32_t>(P + 3));
                             if (Cand > 0 && IsNonExecRva((uint64_t)Cand)) {
-                                uint64_t SlotVal = *(const uint64_t*)(HostBase + (uint64_t)Cand);
+                                uint64_t SlotVal = ReadLe<uint64_t>(HostBase + (uint64_t)Cand);
                                 if (!PteBaseRva && SlotVal == GuestPageTables::kPteBaseVa)
                                     PteBaseRva = (uint64_t)Cand;
                                 else if (!PdeBaseRva && SlotVal == GuestPageTables::kPdeBaseVa)
@@ -659,18 +660,18 @@ void UnicornEmu::PatchSystemModuleExports() {
                     const uint8_t* P = HostBase + PsExRva + Off;
                     if (P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
                         P[7] == 0x48 && P[8] == 0x8B && P[9] == 0x58 && P[10] == 0x78) {
-                        int64_t PartGlobalSigned = (int64_t)PsExRva + (int64_t)Off + 7 + (int64_t)(*(const int32_t*)(P + 3));
+                        int64_t PartGlobalSigned = (int64_t)PsExRva + (int64_t)Off + 7 + (int64_t)(ReadLe<int32_t>(P + 3));
                         if (PartGlobalSigned >= 0 && (uint64_t)PartGlobalSigned + 8 <= Mod.Size) {
                             uint64_t PartGlobalRva = (uint64_t)PartGlobalSigned;
                             uint64_t PartUc = UnicornMem::AllocateVariable(PrimaryEngine, 0x100, "PspSystemPartition");
                             void* PartHost = PartUc ? UnicornMem::UcToHost(PartUc) : nullptr;
                             if (PartUc && PartHost) {
                                 memset(PartHost, 0, 0x100);
-                                *(uint64_t*)((uint8_t*)PartHost + 0x78) = EPROCESS_BASE_UC;
-                                *(uint64_t*)(HostBase + PartGlobalRva) = PartUc;
+                                WriteLe<uint64_t>((uint8_t*)PartHost + 0x78, static_cast<uint64_t>(EPROCESS_BASE_UC));
+                                WriteLe<uint64_t>(HostBase + PartGlobalRva, static_cast<uint64_t>(PartUc));
                                 void* EprocHost = UnicornMem::UcToHost(EPROCESS_BASE_UC);
                                 if (EprocHost) {
-                                    *(uint32_t*)((uint8_t*)EprocHost + 0x5FC) |= 0x1000u;
+                                    WriteLe<uint32_t>((uint8_t*)EprocHost + 0x5FC, static_cast<uint32_t>(ReadLe<uint32_t>((uint8_t*)EprocHost + 0x5FC) | (0x1000u)));
                                 }
                                 Logger::Log("{CYN}  Patched PspSystemPartition at RVA 0x%llx -> UC 0x%llx (EPROCESS+0x5FC|=0x1000){RESET}\n",
                                     PartGlobalRva, PartUc);
@@ -750,7 +751,7 @@ void UnicornEmu::PatchSystemModuleExports() {
                             const uint8_t* M = Code + (MatchOff + Fwd);
                             if (M[0] != 0x48 || M[1] != 0x89 || M[2] != 0x05)
                                 continue;
-                            const int32_t Disp = *(const int32_t*)(M + 3);
+                            const int32_t Disp = ReadLe<int32_t>(M + 3);
                             const int64_t PtrRvaSigned = (int64_t)(SecVa + MatchOff + Fwd + 7) + (int64_t)Disp;
                             if (PtrRvaSigned <= 0 || (PtrRvaSigned & 7) != 0 || (uint64_t)PtrRvaSigned + 8 > Mod.Size)
                                 continue;
@@ -761,20 +762,20 @@ void UnicornEmu::PatchSystemModuleExports() {
                             void* UnloadedHost = UnloadedUc ? UnicornMem::UcToHost(UnloadedUc) : nullptr;
                             if (UnloadedUc && UnloadedHost) {
                                 memset(UnloadedHost, 0, 0x7D0);
-                                *(uint64_t*)(HostBase + PtrRva) = UnloadedUc;
+                                WriteLe<uint64_t>(HostBase + PtrRva, static_cast<uint64_t>(UnloadedUc));
                                 uint64_t LastRva = 0;
                                 const uint64_t MovEnd = MatchOff + Fwd + 7;
                                 for (uint64_t K = 0; K + 9 <= 48 && MovEnd + K + 9 <= SecSize; ++K) {
                                     const uint8_t* C = Code + (MovEnd + K);
                                     if (C[0] == 0x8B && C[1] == 0x05 &&
                                         C[6] == 0x83 && C[7] == 0xF8 && C[8] == 0x32) {
-                                        const int32_t LDisp = *(const int32_t*)(C + 2);
+                                        const int32_t LDisp = ReadLe<int32_t>(C + 2);
                                         const int64_t LRvaSigned = (int64_t)(SecVa + MovEnd + K + 6) + (int64_t)LDisp;
                                         if (LRvaSigned > 0 && (LRvaSigned & 3) == 0 &&
                                             (uint64_t)LRvaSigned + 4 <= Mod.Size &&
                                             IsRvaInWritableSection(HostBase, (uint32_t)LRvaSigned)) {
                                             LastRva = (uint64_t)LRvaSigned;
-                                            *(uint32_t*)(HostBase + LastRva) = 0u;
+                                            WriteLe<uint32_t>(HostBase + LastRva, static_cast<uint32_t>(0u));
                                         }
                                         break;
                                     }
@@ -805,13 +806,13 @@ void UnicornEmu::PatchSystemModuleExports() {
             // mov rax, [rip+disp32]; mov [rbx+0x18], rax (MmPfnDatabase)
             if (P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
                 P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x18) {
-                const int32_t Disp = *(const int32_t*)(P + 3);
+                const int32_t Disp = ReadLe<int32_t>(P + 3);
                 const int64_t TargetSigned = (int64_t)(Off + 7) + (int64_t)Disp;
                 if (TargetSigned > 0 && (TargetSigned & 7) == 0 &&
                     (uint64_t)TargetSigned + 8 <= Mod.Size &&
                     IsRvaInWritableSection(HostBase, (uint32_t)TargetSigned)) {
                     const uint64_t PfnGlobalRva = (uint64_t)TargetSigned;
-                    *(uint64_t*)(HostBase + PfnGlobalRva) = GuestPageTables::kPfnDatabaseBaseVa;
+                    WriteLe<uint64_t>(HostBase + PfnGlobalRva, static_cast<uint64_t>(GuestPageTables::kPfnDatabaseBaseVa));
                     Logger::Log("{CYN}  Patched MmPfnDatabase at RVA 0x%llx -> UC 0x%llx{RESET}\n",
                         (unsigned long long)PfnGlobalRva, (unsigned long long)GuestPageTables::kPfnDatabaseBaseVa);
                     break;

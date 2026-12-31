@@ -109,9 +109,15 @@
     <Filter Include="include">
       <UniqueIdentifier>{d0000001-0000-0000-0000-000000000001}</UniqueIdentifier>
     </Filter>
+    <Filter Include="include\ntstatus">
+      <UniqueIdentifier>{c0000001-0000-0000-0000-000000000010}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="core\exec\unicorn_engine.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
+    <ClCompile Include="core\exec\unicorn_engine_cpu_setup.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
     <ClCompile Include="core\exec\unicorn_engine_util.cpp">
@@ -522,6 +528,9 @@
     <ClCompile Include="api\rtl\crt_string.cpp">
       <Filter>api\rtl</Filter>
     </ClCompile>
+    <ClCompile Include="api\rtl\crt_string_ops.cpp">
+      <Filter>api\rtl</Filter>
+    </ClCompile>
     <ClCompile Include="api\wdf\wdf_loader.cpp">
       <Filter>api\wdf</Filter>
     </ClCompile>
@@ -918,6 +927,21 @@
       <Filter>include</Filter>
     </ClInclude>
     <ClInclude Include="include\nt_define.h">
+      <Filter>include</Filter>
+    </ClInclude>
+    <ClInclude Include="include\ntstatus\nt_status_base.h">
+      <Filter>include\ntstatus</Filter>
+    </ClInclude>
+    <ClInclude Include="include\ntstatus\nt_status_subsystem_a.h">
+      <Filter>include\ntstatus</Filter>
+    </ClInclude>
+    <ClInclude Include="include\ntstatus\nt_status_subsystem_b.h">
+      <Filter>include\ntstatus</Filter>
+    </ClInclude>
+    <ClInclude Include="include\ntstatus\nt_status_warnings.h">
+      <Filter>include\ntstatus</Filter>
+    </ClInclude>
+    <ClInclude Include="include\unaligned_io.h">
       <Filter>include</Filter>
     </ClInclude>
     <ClInclude Include="include\ntoskrnl_struct.h">

@@ -223,7 +223,7 @@ ULONG h_MmIsDriverVerifying(_DRIVER_OBJECT* DriverObject) {
     if (const auto* HostDrv = (const _DRIVER_OBJECT*)UnicornMem::UcToHost((uint64_t)DriverObject)) {
         if (HostDrv->DriverSection) {
             if (const auto* LdrBytes = (const uint8_t*)UnicornMem::UcToHost((uint64_t)HostDrv->DriverSection)) {
-                const uint32_t LdrFlags = *(const uint32_t*)(LdrBytes + 0x68);
+                const uint32_t LdrFlags = ReadLe<uint32_t>(LdrBytes + 0x68);
                 if ((LdrFlags & 0x02000000u /*LDRP_IMAGE_VERIFYING*/) != 0u) {
                     return 1u;
                 }

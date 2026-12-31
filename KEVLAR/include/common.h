@@ -9,6 +9,7 @@
 
 #include "core/object/handle_manager.h"
 #include "include/nt_define.h"
+#include "include/unaligned_io.h"
 #include <Logger/Logger.h>
 
 #include "core/loader/environment.h"

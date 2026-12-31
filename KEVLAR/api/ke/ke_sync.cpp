@@ -688,7 +688,7 @@ ULONG h_KeCapturePersistentThreadState(
                     if (!KdbgRva && P[0] == 0x48 && P[1] == 0x8D && P[2] == 0x05 &&
                         P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x83 &&
                         P[10] == 0x80 && P[11] == 0x00 && P[12] == 0x00 && P[13] == 0x00) {
-                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int32_t Disp = ReadLe<int32_t>(P + 3);
                         const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
                         if (Target > 0 && (uint64_t)Target < Mod.Size) {
                             KdbgRva = (uint64_t)Target;
@@ -711,7 +711,7 @@ ULONG h_KeCapturePersistentThreadState(
                     if (!PsActiveProcessHeadUc && Off + 11 <= ScanEnd &&
                         P[0] == 0x48 && P[1] == 0x8D && P[2] == 0x05 &&
                         P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x28) {
-                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int32_t Disp = ReadLe<int32_t>(P + 3);
                         const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
                         if (Target > 0 && (uint64_t)Target < Mod.Size) {
                             PsActiveProcessHeadUc = NtosBaseUc + (uint64_t)Target;
@@ -721,7 +721,7 @@ ULONG h_KeCapturePersistentThreadState(
                     if (!PfnDatabaseVal && Off + 11 <= ScanEnd &&
                         P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
                         P[7] == 0x48 && P[8] == 0x89 && P[9] == 0x43 && P[10] == 0x18) {
-                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int32_t Disp = ReadLe<int32_t>(P + 3);
                         const int64_t Target = (int64_t)(Off + 7) + (int64_t)Disp;
                         if (Target > 0 && (uint64_t)Target + 8 <= Mod.Size) {
                             memcpy(&PfnDatabaseVal, NtosHost + (uint64_t)Target, sizeof(PfnDatabaseVal));
@@ -854,8 +854,8 @@ void h_KeGenericCallDpc(PVOID Routine, PVOID Context) {
     auto* ScratchHost = ScratchUc ? (uint8_t*)UnicornMem::UcToHost(ScratchUc) : nullptr;
     if (!ScratchUc || !ScratchHost) return;
     memset(ScratchHost, 0, 0x80);
-    *(LONG*)(ScratchHost + 0x40) = 1; // Done counter
-    *(LONG*)(ScratchHost + 0x44) = 1; // Barrier counter
+    WriteLe<LONG>(ScratchHost + 0x40, static_cast<LONG>(1)); // Done counter
+    WriteLe<LONG>(ScratchHost + 0x44, static_cast<LONG>(1)); // Barrier counter
     UnicornEmu::InvokeGuestFunction(
         (uint64_t)(uintptr_t)Routine,
         ScratchUc,

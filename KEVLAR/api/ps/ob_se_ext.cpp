@@ -174,7 +174,7 @@ BOOLEAN h_PsIsSystemProcess(_EPROCESS* Process) {
     if (!HostProc) return FALSE;
     if (OsLayout::GetProcessId(HostProc) == (PVOID)4) return TRUE;
     const uint32_t FlagsOff = OsLayout::GetActiveKernelOffsets().EpProtection + 2u;
-    const uint32_t Flags = *(const uint32_t*)((const uint8_t*)HostProc + FlagsOff);
+    const uint32_t Flags = ReadLe<uint32_t>((const uint8_t*)HostProc + FlagsOff);
     return ((Flags & 0x1000u) != 0) ? TRUE : FALSE;
 }
 
@@ -214,7 +214,7 @@ LONGLONG h_PsGetThreadCreateTime(_ETHREAD* Thread) {
     auto* HostThread = UcPtr(Thread);
     if (!HostThread) return GetBootSystemTime100Ns();
     const uint32_t CreateTimeOff = OsLayout::GetActiveKernelOffsets().EtStartAddress - 0x20u;
-    const int64_t Val = *(const int64_t*)((const uint8_t*)HostThread + CreateTimeOff);
+    const int64_t Val = ReadLe<int64_t>((const uint8_t*)HostThread + CreateTimeOff);
     return (Val != 0) ? Val : GetBootSystemTime100Ns();
 }
 

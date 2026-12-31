@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/process/unicorn_threading.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/instruction_emulator.h"
@@ -339,22 +340,22 @@ static ThreadContext* CreateThreadInternal(
     static std::atomic<uint32_t> NextWorkerCpuOrd{ 1 };
     uint32_t WorkerCpuNum = NextWorkerCpuOrd.fetch_add(1, std::memory_order_relaxed) % VirtCpuCount;
 
-    *(uint64_t*)(PerThreadKpcr + 0x00) = GdtAddr;                        // GdtBase
-    *(uint64_t*)(PerThreadKpcr + 0x08) = Ctx->StackBase + Ctx->StackSize;// NtTib.StackBase
-    *(uint64_t*)(PerThreadKpcr + 0x10) = Ctx->StackBase;                 // NtTib.StackLimit
-    *(uint64_t*)(PerThreadKpcr + 0x18) = ThreadKpcrAddr;                 // Self
-    *(uint64_t*)(PerThreadKpcr + 0x20) = KprcbAddr;                      // CurrentPrcb
-    *(uint64_t*)(PerThreadKpcr + 0x28) = KPCR_LOCK_ARRAY_UC;             // LockArray
-    *(uint64_t*)(PerThreadKpcr + 0x38) = IdtAddr;                        // IdtBase
+    WriteLe<uint64_t>(PerThreadKpcr + 0x00, static_cast<uint64_t>(GdtAddr));                        // GdtBase
+    WriteLe<uint64_t>(PerThreadKpcr + 0x08, static_cast<uint64_t>(Ctx->StackBase + Ctx->StackSize));// NtTib.StackBase
+    WriteLe<uint64_t>(PerThreadKpcr + 0x10, static_cast<uint64_t>(Ctx->StackBase));                 // NtTib.StackLimit
+    WriteLe<uint64_t>(PerThreadKpcr + 0x18, static_cast<uint64_t>(ThreadKpcrAddr));                 // Self
+    WriteLe<uint64_t>(PerThreadKpcr + 0x20, static_cast<uint64_t>(KprcbAddr));                      // CurrentPrcb
+    WriteLe<uint64_t>(PerThreadKpcr + 0x28, static_cast<uint64_t>(KPCR_LOCK_ARRAY_UC));             // LockArray
+    WriteLe<uint64_t>(PerThreadKpcr + 0x38, static_cast<uint64_t>(IdtAddr));                        // IdtBase
     PerThreadKpcr[0x52] = (uint8_t)WorkerCpuNum;                         // ObsoleteNumber
     PerThreadKpcr[0x184] = (uint8_t)WorkerCpuNum;                        // Prcb.LegacyNumber
-    *(uint64_t*)(PerThreadKpcr + 0x188) = Ctx->EthreadUcAddr;            // Prcb.CurrentThread
-    *(uint64_t*)(PerThreadKpcr + 0x198) = Ctx->EthreadUcAddr;            // Prcb.IdleThread
-    *(uint32_t*)(PerThreadKpcr + 0x1A4) = WorkerCpuNum;                  // Prcb.Number
-    *(uint64_t*)(PerThreadKpcr + 0x1A8) = Ctx->StackBase + Ctx->StackSize; // Prcb.RspBase
-    *(uint64_t*)(PerThreadKpcr + 0x248) = (1ULL << (WorkerCpuNum & 63u));// Prcb.GroupSetMember
+    WriteLe<uint64_t>(PerThreadKpcr + 0x188, static_cast<uint64_t>(Ctx->EthreadUcAddr));            // Prcb.CurrentThread
+    WriteLe<uint64_t>(PerThreadKpcr + 0x198, static_cast<uint64_t>(Ctx->EthreadUcAddr));            // Prcb.IdleThread
+    WriteLe<uint32_t>(PerThreadKpcr + 0x1A4, static_cast<uint32_t>(WorkerCpuNum));                  // Prcb.Number
+    WriteLe<uint64_t>(PerThreadKpcr + 0x1A8, static_cast<uint64_t>(Ctx->StackBase + Ctx->StackSize)); // Prcb.RspBase
+    WriteLe<uint64_t>(PerThreadKpcr + 0x248, static_cast<uint64_t>((1ULL << (WorkerCpuNum & 63u))));// Prcb.GroupSetMember
     PerThreadKpcr[0x251] = (uint8_t)WorkerCpuNum;                        // Prcb.GroupIndex
-    *(uint32_t*)(PerThreadKpcr + 0x254) = WorkerCpuNum;                  // Prcb.InitialApicId
+    WriteLe<uint32_t>(PerThreadKpcr + 0x254, static_cast<uint32_t>(WorkerCpuNum));                  // Prcb.InitialApicId
     OsLayout::InitKprcbLockQueue(PerThreadKpcr, UnicornEmu::GetEffectiveLockQueueBaseUc());
 
     UnicornMem::TrackExisting(Ctx->StackBase, StackHost, THREAD_STACK_SIZE_UC, "ThreadStack");

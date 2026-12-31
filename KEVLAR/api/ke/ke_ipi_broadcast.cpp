@@ -168,22 +168,22 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                         }
 
                         const uint64_t PeerStackTop = PeerStackBase + 0x20000ULL;
-                        *(uint64_t*)(PeerKpcrHost + 0x00) = GDT_BASE_UC;
-                        *(uint64_t*)(PeerKpcrHost + 0x08) = PeerStackTop;
-                        *(uint64_t*)(PeerKpcrHost + 0x10) = PeerStackBase;
-                        *(uint64_t*)(PeerKpcrHost + 0x18) = PeerKpcrBase;
-                        *(uint64_t*)(PeerKpcrHost + 0x20) = PeerKpcrBase + 0x180ULL;
-                        *(uint64_t*)(PeerKpcrHost + 0x38) = IDT_BASE_UC;
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x00, static_cast<uint64_t>(GDT_BASE_UC));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x08, static_cast<uint64_t>(PeerStackTop));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x10, static_cast<uint64_t>(PeerStackBase));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x18, static_cast<uint64_t>(PeerKpcrBase));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x20, static_cast<uint64_t>(PeerKpcrBase + 0x180ULL));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x38, static_cast<uint64_t>(IDT_BASE_UC));
                         PeerKpcrHost[0x50] = 14; // IPI_LEVEL
                         PeerKpcrHost[0x52] = (uint8_t)CpuNum;
                         PeerKpcrHost[0x184] = (uint8_t)CpuNum;
-                        *(uint64_t*)(PeerKpcrHost + 0x188) = ETHREAD_BASE_UC;
-                        *(uint64_t*)(PeerKpcrHost + 0x198) = ETHREAD_BASE_UC;
-                        *(uint32_t*)(PeerKpcrHost + 0x1A4) = CpuNum;
-                        *(uint64_t*)(PeerKpcrHost + 0x1A8) = PeerStackTop;
-                        *(uint64_t*)(PeerKpcrHost + 0x248) = (1ULL << (CpuNum & 63u));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x188, static_cast<uint64_t>(ETHREAD_BASE_UC));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x198, static_cast<uint64_t>(ETHREAD_BASE_UC));
+                        WriteLe<uint32_t>(PeerKpcrHost + 0x1A4, static_cast<uint32_t>(CpuNum));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x1A8, static_cast<uint64_t>(PeerStackTop));
+                        WriteLe<uint64_t>(PeerKpcrHost + 0x248, static_cast<uint64_t>((1ULL << (CpuNum & 63u))));
                         PeerKpcrHost[0x251] = (uint8_t)CpuNum;
-                        *(uint32_t*)(PeerKpcrHost + 0x254) = CpuNum;
+                        WriteLe<uint32_t>(PeerKpcrHost + 0x254, static_cast<uint32_t>(CpuNum));
 
                         UnicornMem::TrackExisting(PeerStackBase, PeerStackHost, 0x20000, "IpiPeerStack");
                         UnicornMem::TrackExisting(PeerKpcrBase, PeerKpcrHost, 0x10000, "IpiPeerKPCR");

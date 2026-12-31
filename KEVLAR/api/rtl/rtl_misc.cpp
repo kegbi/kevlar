@@ -781,7 +781,7 @@ NTSTATUS h_RtlConvertSidToUnicodeString(PUNICODE_STRING UnicodeString, PSID Sid,
     wchar_t Tmp[256] = {};
     int Off = swprintf_s(Tmp, L"S-%u-%llu", (unsigned)HostSid[0], (unsigned long long)AuthVal);
     for (uint8_t I = 0; I < HostSid[1] && Off > 0 && Off < 240; ++I) {
-        uint32_t Sub = *(const uint32_t*)(HostSid + 8 + 4 * I);
+        uint32_t Sub = ReadLe<uint32_t>(HostSid + 8 + 4 * I);
         int Added = swprintf_s(Tmp + Off, 256 - Off, L"-%lu", (unsigned long)Sub);
         if (Added > 0) Off += Added;
     }

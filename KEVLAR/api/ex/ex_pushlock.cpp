@@ -74,7 +74,7 @@ static __int64 h_ExpLookupHandleTableEntry(__int64 A1Uc, __int64 A2) {
     unsigned int Limit = *(const unsigned int*)HostA1;
     if (V2 >= (unsigned __int64)Limit) return 0;
 
-    uint64_t TableCode = *(const uint64_t*)(HostA1 + 8);
+    uint64_t TableCode = ReadLe<uint64_t>(HostA1 + 8);
     uint64_t TableBase = TableCode & ~3ULL;
     if (!TableBase) return 0;
 

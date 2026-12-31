@@ -565,8 +565,8 @@ void h_IoWriteErrorLogEntry(PVOID ElEntry) {
     uint32_t ErrCode = 0;
     uint32_t FinalStatus = 0;
     if (const auto* HostEntry = (const uint8_t*)UnicornMem::UcToHost((uint64_t)ElEntry)) {
-        ErrCode = *(const uint32_t*)(HostEntry + 0x0C);
-        FinalStatus = *(const uint32_t*)(HostEntry + 0x14);
+        ErrCode = ReadLe<uint32_t>(HostEntry + 0x0C);
+        FinalStatus = ReadLe<uint32_t>(HostEntry + 0x14);
     }
     Logger::Log("{YEL}\tIoWriteErrorLogEntry: entry=0x%llx ErrorCode=0x%08x FinalStatus=0x%08x{RESET}\n",
         (uint64_t)ElEntry, ErrCode, FinalStatus);

@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "cm_callback.h"
 #include "api/ps/ps_process.h"
 #include "core/exec/unicorn_engine.h"
@@ -144,9 +145,9 @@ CmCallbackManager::CmPreResult DispatchPreInternal(
 
     for (const auto& Cb : List) {
         if (PreHost) {
-            if (CallCtxOff != SIZE_MAX) *(uint64_t*)(PreHost + CallCtxOff) = 0;
+            if (CallCtxOff != SIZE_MAX) WriteLe<uint64_t>(PreHost + CallCtxOff, static_cast<uint64_t>(0));
             if (ObjCtxOff != SIZE_MAX) {
-                *(uint64_t*)(PreHost + ObjCtxOff) = CmKeyObjects::GetObjectContext(KeyObjUc, Cb.Cookie);
+                WriteLe<uint64_t>(PreHost + ObjCtxOff, static_cast<uint64_t>(CmKeyObjects::GetObjectContext(KeyObjUc, Cb.Cookie)));
             }
         }
         uint64_t RetRax = 0;
@@ -154,7 +155,7 @@ CmCallbackManager::CmPreResult DispatchPreInternal(
             Cb.FunctionUc, Cb.ContextUc, (uint64_t)PreNotifyClass, PreInfoUc, 0, 3, &RetRax, CurIrql);
         if (!Ran) continue;
 
-        uint64_t SavedCallCtx = (PreHost && CallCtxOff != SIZE_MAX) ? *(const uint64_t*)(PreHost + CallCtxOff) : 0ULL;
+        uint64_t SavedCallCtx = (PreHost && CallCtxOff != SIZE_MAX) ? ReadLe<uint64_t>(PreHost + CallCtxOff) : 0ULL;
         NTSTATUS St = (NTSTATUS)(uint32_t)RetRax;
         if (St == CmCallbackManager::kStatusCallbackBypass) {
             Res.Kind = CmCallbackManager::CmPreKind::Bypass;
@@ -195,18 +196,18 @@ NTSTATUS DispatchPostInternal(CmCallbackManager::CmPreResult& Pre, uint64_t KeyO
             // Post callbacks run in ascending altitude order (reverse of Pre order).
             for (auto It = Pre.Invoked.rbegin(); It != Pre.Invoked.rend(); ++It) {
                 memset(PostHost, 0, 0x38u);
-                *(uint64_t*)(PostHost + 0x00) = KeyObjUc;                          // Object
-                *(int32_t*)(PostHost + 0x08) = FinalStatus;                        // Status
-                *(uint64_t*)(PostHost + 0x10) = Pre.PreInfoUc;                     // PreInformation
-                *(int32_t*)(PostHost + 0x18) = FinalStatus;                        // ReturnStatus
-                *(uint64_t*)(PostHost + 0x20) = It->CallContextUc;                 // CallContext
-                *(uint64_t*)(PostHost + 0x28) = CmKeyObjects::GetObjectContext(KeyObjUc, It->Cookie); // ObjectContext
+                WriteLe<uint64_t>(PostHost + 0x00, static_cast<uint64_t>(KeyObjUc));                          // Object
+                WriteLe<int32_t>(PostHost + 0x08, static_cast<int32_t>(FinalStatus));                        // Status
+                WriteLe<uint64_t>(PostHost + 0x10, static_cast<uint64_t>(Pre.PreInfoUc));                     // PreInformation
+                WriteLe<int32_t>(PostHost + 0x18, static_cast<int32_t>(FinalStatus));                        // ReturnStatus
+                WriteLe<uint64_t>(PostHost + 0x20, static_cast<uint64_t>(It->CallContextUc));                 // CallContext
+                WriteLe<uint64_t>(PostHost + 0x28, static_cast<uint64_t>(CmKeyObjects::GetObjectContext(KeyObjUc, It->Cookie))); // ObjectContext
 
                 uint64_t RetRax = 0;
                 bool Ran = UnicornEmu::InvokeGuestFunction(
                     It->FunctionUc, It->ContextUc, (uint64_t)Pre.PostNotifyClass, PostUc, 0, 3, &RetRax, CurIrql);
                 if (Ran && (NTSTATUS)(uint32_t)RetRax == CmCallbackManager::kStatusCallbackBypass) {
-                    FinalStatus = *(const int32_t*)(PostHost + 0x18);
+                    FinalStatus = ReadLe<int32_t>(PostHost + 0x18);
                 }
             }
         }
@@ -264,10 +265,10 @@ CmPreResult NotifyPreCreateOrOpenKeyEx(bool IsCreate, const wchar_t* CompleteNam
     }
     memset(BufHost, 0, Total);
     uint64_t UsUc = WriteEmbeddedUnicodeString(BufHost, BufUc, 0x88u, 0x98u, NameStr);
-    *(uint64_t*)(BufHost + 0x00) = UsUc;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(UsUc));
     *(ACCESS_MASK*)(BufHost + 0x38) = DesiredAccess;
     *(ACCESS_MASK*)(BufHost + 0x3C) = DesiredAccess;
-    *(uint32_t*)(BufHost + 0x68) = 1u; // Version = 1
+    WriteLe<uint32_t>(BufHost + 0x68, static_cast<uint32_t>(1u)); // Version = 1
 
     // RegNtPreCreateKeyEx = 26 / Post = 27; RegNtPreOpenKeyEx = 28 / Post = 29
     uint32_t PreCls = IsCreate ? 26u : 28u;
@@ -299,12 +300,12 @@ CmPreResult NotifyPreSetValueKey(HANDLE KeyHandle, const std::wstring& NtPath, c
     uint64_t DataUc = (HostData && Clamped > 0) ? (BufUc + DataOff) : 0;
     if (HostData && Clamped > 0) memcpy(BufHost + DataOff, HostData, Clamped);
 
-    *(uint64_t*)(BufHost + 0x00) = KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle;
-    *(uint64_t*)(BufHost + 0x08) = UsUc;
-    *(uint32_t*)(BufHost + 0x10) = TitleIndex;
-    *(uint32_t*)(BufHost + 0x14) = Type;
-    *(uint64_t*)(BufHost + 0x18) = DataUc;
-    *(uint32_t*)(BufHost + 0x20) = Clamped;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle));
+    WriteLe<uint64_t>(BufHost + 0x08, static_cast<uint64_t>(UsUc));
+    WriteLe<uint32_t>(BufHost + 0x10, static_cast<uint32_t>(TitleIndex));
+    WriteLe<uint32_t>(BufHost + 0x14, static_cast<uint32_t>(Type));
+    WriteLe<uint64_t>(BufHost + 0x18, static_cast<uint64_t>(DataUc));
+    WriteLe<uint32_t>(BufHost + 0x20, static_cast<uint32_t>(Clamped));
     return DispatchPreInternal(1u, 16u, BufUc, KeyObjUc, 0x28u, 0x30u);
 }
 
@@ -327,12 +328,12 @@ CmPreResult NotifyPreQueryValueKey(HANDLE KeyHandle, const std::wstring& NtPath,
     memset(BufHost, 0, Total);
     uint64_t UsUc = WriteEmbeddedUnicodeString(BufHost, BufUc, 0x48u, 0x58u, ValueName);
 
-    *(uint64_t*)(BufHost + 0x00) = KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle;
-    *(uint64_t*)(BufHost + 0x08) = UsUc;
-    *(uint32_t*)(BufHost + 0x10) = InfoClass;
-    *(uint64_t*)(BufHost + 0x18) = KeyValueInfoUc;
-    *(uint32_t*)(BufHost + 0x20) = Length;
-    *(uint64_t*)(BufHost + 0x28) = ResultLengthUc;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle));
+    WriteLe<uint64_t>(BufHost + 0x08, static_cast<uint64_t>(UsUc));
+    WriteLe<uint32_t>(BufHost + 0x10, static_cast<uint32_t>(InfoClass));
+    WriteLe<uint64_t>(BufHost + 0x18, static_cast<uint64_t>(KeyValueInfoUc));
+    WriteLe<uint32_t>(BufHost + 0x20, static_cast<uint32_t>(Length));
+    WriteLe<uint64_t>(BufHost + 0x28, static_cast<uint64_t>(ResultLengthUc));
     return DispatchPreInternal(8u, 23u, BufUc, KeyObjUc, 0x30u, 0x38u);
 }
 
@@ -353,8 +354,8 @@ CmPreResult NotifyPreDeleteValueKey(HANDLE KeyHandle, const std::wstring& NtPath
     memset(BufHost, 0, Total);
     uint64_t UsUc = WriteEmbeddedUnicodeString(BufHost, BufUc, 0x28u, 0x38u, ValueName);
 
-    *(uint64_t*)(BufHost + 0x00) = KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle;
-    *(uint64_t*)(BufHost + 0x08) = UsUc;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle));
+    WriteLe<uint64_t>(BufHost + 0x08, static_cast<uint64_t>(UsUc));
     return DispatchPreInternal(2u, 17u, BufUc, KeyObjUc, 0x10u, 0x18u);
 }
 
@@ -371,7 +372,7 @@ CmPreResult NotifyPreDeleteKey(HANDLE KeyHandle, const std::wstring& NtPath) {
     auto* BufHost = BufUc ? (uint8_t*)UnicornMem::UcToHost(BufUc) : nullptr;
     if (!BufHost) { SafeFreePool(Uc, BufUc); return {}; }
     memset(BufHost, 0, 0x20u);
-    *(uint64_t*)(BufHost + 0x00) = KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle));
     return DispatchPreInternal(0u, 15u, BufUc, KeyObjUc, 0x08u, 0x10u);
 }
 
@@ -388,7 +389,7 @@ CmPreResult NotifyPreKeyHandleClose(HANDLE KeyHandle, const std::wstring& NtPath
     auto* BufHost = BufUc ? (uint8_t*)UnicornMem::UcToHost(BufUc) : nullptr;
     if (!BufHost) { SafeFreePool(Uc, BufUc); return {}; }
     memset(BufHost, 0, 0x20u);
-    *(uint64_t*)(BufHost + 0x00) = KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle;
+    WriteLe<uint64_t>(BufHost + 0x00, static_cast<uint64_t>(KeyObjUc ? KeyObjUc : (uint64_t)(uintptr_t)KeyHandle));
     return DispatchPreInternal(14u, 25u, BufUc, KeyObjUc, 0x08u, 0x10u);
 }
 
@@ -629,15 +630,15 @@ uint32_t DispatchCallbacks(uc_engine* Uc, uint32_t ImageType, uint32_t Verificat
     if (InfoUc) {
         if (auto* Host = (uint8_t*)UnicornMem::UcToHost(InfoUc)) {
             memset(Host, 0, 0x100u);
-            *(uint32_t*)(Host + 0x00) = 0x100u;
-            *(uint32_t*)(Host + 0x04) = ImageType;
-            *(uint32_t*)(Host + 0x08) = VerificationLevel;
+            WriteLe<uint32_t>(Host + 0x00, static_cast<uint32_t>(0x100u));
+            WriteLe<uint32_t>(Host + 0x04, static_cast<uint32_t>(ImageType));
+            WriteLe<uint32_t>(Host + 0x08, static_cast<uint32_t>(VerificationLevel));
             const size_t MaxChars = (0xC0u / sizeof(wchar_t)) - 1;
             const size_t CopyChars = (ImagePath.size() < MaxChars) ? ImagePath.size() : MaxChars;
             const uint16_t ByteLen = (uint16_t)(CopyChars * sizeof(wchar_t));
-            *(uint16_t*)(Host + 0x10) = ByteLen;
-            *(uint16_t*)(Host + 0x12) = (uint16_t)(ByteLen + sizeof(wchar_t));
-            *(uint64_t*)(Host + 0x18) = InfoUc + 0x40ULL;
+            WriteLe<uint16_t>(Host + 0x10, static_cast<uint16_t>(ByteLen));
+            WriteLe<uint16_t>(Host + 0x12, static_cast<uint16_t>((uint16_t)(ByteLen + sizeof(wchar_t))));
+            WriteLe<uint64_t>(Host + 0x18, static_cast<uint64_t>(InfoUc + 0x40ULL));
             if (CopyChars > 0) memcpy(Host + 0x40, ImagePath.c_str(), ByteLen);
         }
     }

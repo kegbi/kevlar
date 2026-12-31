@@ -53,6 +53,7 @@ target_compile_features(SymParser PRIVATE cxx_std_23)
 add_library(PEMapper STATIC
     libs/PEMapper/pefile.cpp
     libs/PEMapper/pefile.h
+    libs/PEMapper/pe_view.h
 )
 target_include_directories(PEMapper PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
 target_link_libraries(PEMapper PUBLIC Logger SymParser)
@@ -60,6 +61,7 @@ target_compile_definitions(PEMapper PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARN
 
 set(KEVLAR_SOURCES
     KEVLAR/core/exec/unicorn_engine.cpp
+    KEVLAR/core/exec/unicorn_engine_cpu_setup.cpp
     KEVLAR/core/exec/unicorn_engine_util.cpp
     KEVLAR/core/exec/emulation_loop.cpp
     KEVLAR/core/exec/timing_spoof.cpp
@@ -196,6 +198,7 @@ set(KEVLAR_SOURCES
     KEVLAR/api/rtl/rtl_ver_crt.cpp
     KEVLAR/api/rtl/rtl_generic_ext.cpp
     KEVLAR/api/rtl/crt_string.cpp
+    KEVLAR/api/rtl/crt_string_ops.cpp
     KEVLAR/api/wdf/wdf_loader.cpp
     KEVLAR/api/wdf/wdf_core.cpp
     KEVLAR/api/wdf/wdf_device.cpp
@@ -364,6 +367,7 @@ add_executable(zydis_classifier
     zydis_classifier/main.cpp
 )
 set_target_properties(zydis_classifier PROPERTIES OUTPUT_NAME zydis_vm_classifier)
+target_include_directories(zydis_classifier PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs")
 target_link_libraries(zydis_classifier PRIVATE ${KEVLAR_ZYDIS_TARGET})
 if(MSVC)
     target_compile_options(zydis_classifier PRIVATE /EHsc /MP)

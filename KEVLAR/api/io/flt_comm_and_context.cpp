@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "flt_internal.h"
 #include "api/nt/nt_file.h"
 #include "api/nt/nt_query.h"
@@ -457,9 +458,9 @@ NTSTATUS h_FltAllocateContext(PVOID Filter, uint16_t ContextType, uint64_t Conte
         return kStatusInsufficientResources;
     }
     memset(BaseHost, 0, kFltCtxHeaderBytes + ContextSize);
-    *(uint32_t*)(BaseHost + 0x00) = kFltCtxHeaderMagic;
-    *(uint16_t*)(BaseHost + 0x04) = ContextType;
-    *(uint32_t*)(BaseHost + 0x08) = (uint32_t)ContextSize;
+    WriteLe<uint32_t>(BaseHost + 0x00, static_cast<uint32_t>(kFltCtxHeaderMagic));
+    WriteLe<uint16_t>(BaseHost + 0x04, static_cast<uint16_t>(ContextType));
+    WriteLe<uint32_t>(BaseHost + 0x08, static_cast<uint32_t>((uint32_t)ContextSize));
     uint64_t PayloadUc = BaseUc + kFltCtxHeaderBytes;
     {
         std::lock_guard<std::mutex> Guard(gFltCtxMu);

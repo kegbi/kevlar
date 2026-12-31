@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 
 #include "host/providers/static_export_provider.h"
 #include "host/providers/ntoskrnl_provider.h"
@@ -109,17 +110,17 @@ namespace ntoskrnl_export {
             12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24
         };
         for (size_t i = 0; i < sizeof(kPrivBlock0) / sizeof(kPrivBlock0[0]); ++i) {
-            *(uint64_t*)(Base + i * 8) = kPrivBlock0[i];
+            WriteLe<uint64_t>(Base + i * 8, static_cast<uint64_t>(kPrivBlock0[i]));
         }
         static constexpr uint64_t kPrivBlock1[] = { 0x19, 0x1a, 0x1b };
         for (size_t i = 0; i < sizeof(kPrivBlock1) / sizeof(kPrivBlock1[0]); ++i) {
-            *(uint64_t*)(Base + 0x168 + i * 8) = kPrivBlock1[i];
+            WriteLe<uint64_t>(Base + 0x168 + i * 8, static_cast<uint64_t>(kPrivBlock1[i]));
         }
         static constexpr uint64_t kPrivBlock2[] = { 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23 };
         for (size_t i = 0; i < sizeof(kPrivBlock2) / sizeof(kPrivBlock2[0]); ++i) {
-            *(uint64_t*)(Base + 0x190 + i * 8) = kPrivBlock2[i];
+            WriteLe<uint64_t>(Base + 0x190 + i * 8, static_cast<uint64_t>(kPrivBlock2[i]));
         }
-        *(uint64_t*)(Base + 0x228) = 0x24;
+        WriteLe<uint64_t>(Base + 0x228, static_cast<uint64_t>(0x24));
 
         size_t SidCursor = kSeExportsTableEnd;
         auto AllocSid = [&](uint8_t SubCount, uint8_t AuthLastByte, DWORD Sub0, DWORD Sub1) -> uint64_t {
@@ -132,9 +133,9 @@ namespace ntoskrnl_export {
             S[0] = 1; // Revision
             S[1] = SubCount;
             S[7] = AuthLastByte;
-            *(DWORD*)(S + 8) = Sub0;
+            WriteLe<DWORD>(S + 8, static_cast<DWORD>(Sub0));
             if (SubCount >= 2)
-                *(DWORD*)(S + 12) = Sub1;
+                WriteLe<DWORD>(S + 12, static_cast<DWORD>(Sub1));
             SidCursor += 0x20;
             return UcSid;
         };
@@ -175,7 +176,7 @@ namespace ntoskrnl_export {
                 case 0x1f8: SidUc = AllocSid(1, 16, 0x4000, 0);    break; // SeSystemMandatorySid
                 default:    SidUc = AllocSid(1, 5, Idx, 0);        break;
                 }
-                *(uint64_t*)(Base + Off) = SidUc;
+                WriteLe<uint64_t>(Base + Off, static_cast<uint64_t>(SidUc));
             }
         };
 
@@ -190,7 +191,7 @@ namespace ntoskrnl_export {
 
         SeExportsPtr = SepExportsUc;
         Logger::Log("{CYN}InitializeSeExports: PSE_EXPORTS -> UC 0x%llx (SeDebugPrivilege=0x%llx, LocalSystemSid=0x%llx){RESET}\n",
-            SeExportsPtr, *(uint64_t*)(Base + 0x90), *(uint64_t*)(Base + 0x108));
+            SeExportsPtr, ReadLe<uint64_t>(Base + 0x90), ReadLe<uint64_t>(Base + 0x108));
     }
 
     static uint64_t NTAPI h_HalDispatchStub(uint64_t A1, uint64_t A2, uint64_t A3, uint64_t A4) {

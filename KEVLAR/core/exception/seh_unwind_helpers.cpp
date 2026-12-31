@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/exception/seh_unwind_helpers.h"
 #include "core/exec/unicorn_engine.h"
@@ -727,16 +728,16 @@ bool BuildExceptionContext(uc_engine* Uc, uint32_t ExceptionCode, uint64_t Fault
 
     uint8_t ExRecBuf[0xA0];
     memset(ExRecBuf, 0, sizeof(ExRecBuf));
-    *(uint32_t*)(ExRecBuf + 0x00) = ExceptionCode;
-    *(uint32_t*)(ExRecBuf + 0x04) = 0;
-    *(uint64_t*)(ExRecBuf + 0x08) = 0;
-    *(uint64_t*)(ExRecBuf + 0x10) = FaultRip;
+    WriteLe<uint32_t>(ExRecBuf + 0x00, static_cast<uint32_t>(ExceptionCode));
+    WriteLe<uint32_t>(ExRecBuf + 0x04, static_cast<uint32_t>(0));
+    WriteLe<uint64_t>(ExRecBuf + 0x08, static_cast<uint64_t>(0));
+    WriteLe<uint64_t>(ExRecBuf + 0x10, static_cast<uint64_t>(FaultRip));
 
     if (ExceptionCode == STATUS_ACCESS_VIOLATION_EX) {
         bool IsNonCanonical = (FaultAddress >= 0x0000800000000000ULL && FaultAddress < 0xFFFF800000000000ULL);
-        *(uint32_t*)(ExRecBuf + 0x18) = 2;
-        *(uint64_t*)(ExRecBuf + 0x20) = AccessType;
-        *(uint64_t*)(ExRecBuf + 0x28) = IsNonCanonical ? 0xFFFFFFFFFFFFFFFFULL : FaultAddress;
+        WriteLe<uint32_t>(ExRecBuf + 0x18, static_cast<uint32_t>(2));
+        WriteLe<uint64_t>(ExRecBuf + 0x20, static_cast<uint64_t>(AccessType));
+        WriteLe<uint64_t>(ExRecBuf + 0x28, static_cast<uint64_t>(IsNonCanonical ? 0xFFFFFFFFFFFFFFFFULL : FaultAddress));
     }
 
     uc_mem_write(Uc, ExRecAddr, ExRecBuf, 0xA0);
@@ -770,7 +771,7 @@ bool FindScopeWithFilter(uint8_t* HostImageBase, uint64_t UcImageBase, uint64_t 
                                  uint32_t FaultRva, uint32_t StartIndex,
                                  uint64_t& OutJumpTarget, uint32_t& OutFilterRva, uint32_t& OutMatchedIndex) {
     if (!HostImageBase || ScopeTableRva == 0 || (uint64_t)ScopeTableRva + 4ULL > ModSize) return false;
-    auto ScopeCount = *(uint32_t*)(HostImageBase + ScopeTableRva);
+    auto ScopeCount = ReadLe<uint32_t>(HostImageBase + ScopeTableRva);
     if (ScopeCount == 0 || ScopeCount > kMaxSehScopeCount) return false;
     if ((uint64_t)ScopeTableRva + 4ULL + (uint64_t)ScopeCount * sizeof(SCOPE_TABLE_ENTRY) > ModSize) return false;
     auto Entries = (SCOPE_TABLE_ENTRY*)(HostImageBase + ScopeTableRva + 4);
@@ -807,7 +808,7 @@ void CollectFinallyHandlersInScope(
 {
     if (!HostImageBase || ScopeTableRva == 0 || (uint64_t)ScopeTableRva + 4ULL > ModSize)
         return;
-    uint32_t ScopeCount = *(uint32_t*)(HostImageBase + ScopeTableRva);
+    uint32_t ScopeCount = ReadLe<uint32_t>(HostImageBase + ScopeTableRva);
     if (ScopeCount == 0 || ScopeCount > kMaxSehScopeCount)
         return;
     if ((uint64_t)ScopeTableRva + 4ULL + (uint64_t)ScopeCount * sizeof(SCOPE_TABLE_ENTRY) > ModSize)
@@ -906,7 +907,7 @@ uint64_t SehDispatch::CalculateEstablishedFrame(uc_engine* Uc, uint8_t* HostImag
 bool SehDispatch::ProcessScopeTable(uint8_t* HostImageBase, uint64_t UcImageBase, uint64_t ModSize, uint32_t ScopeTableRva, uint32_t FaultRva, uint64_t& OutJumpTarget) {
     if (!HostImageBase || ScopeTableRva == 0 || (uint64_t)ScopeTableRva + 4ULL > ModSize)
         return false;
-    auto ScopeCount = *(uint32_t*)(HostImageBase + ScopeTableRva);
+    auto ScopeCount = ReadLe<uint32_t>(HostImageBase + ScopeTableRva);
     Logger::Log("{MAG}  SEH ScopeTable: %u entries{RESET}\n", ScopeCount);
 
     if (ScopeCount > kMaxSehScopeCount || (uint64_t)ScopeTableRva + 4ULL + (uint64_t)ScopeCount * sizeof(SCOPE_TABLE_ENTRY) > ModSize) {

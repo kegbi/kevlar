@@ -2,10 +2,12 @@
 #include "core/io/ioctl_framing_xxtea.h"
 #include "core/runtime/subsystem_registry.h"
 #include <PEMapper/pefile.h>
+#include <PEMapper/pe_view.h>
 #include <SymParser/symparser.hpp>
 #include <Windows.h>
 #include <winternl.h>
 #include "include/utils.h"
+#include "include/unaligned_io.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -197,6 +199,65 @@ void TestSubsystemRegistry() {
     CHECK(SubsystemRegistry::RegisteredCount() == 0);
 }
 
+void TestPeView() {
+    std::vector<uint8_t> Bad(0x20, 0);
+    PEMapper::PEView Pe{};
+    CHECK(!PEMapper::PEView::TryParse(nullptr, 0, Pe));
+    CHECK(!PEMapper::PEView::TryParse(Bad.data(), Bad.size(), Pe));
+
+    // Minimal valid PE64 image with 1 section (.text at RVA 0x1000, raw 0x200)
+    std::vector<uint8_t> Img(0x400, 0);
+    WriteLeAt<uint16_t>(Img.data(), 0x00, IMAGE_DOS_SIGNATURE);
+    WriteLeAt<int32_t>(Img.data(), 0x3C, 0x40);
+    WriteLeAt<uint32_t>(Img.data(), 0x40, IMAGE_NT_SIGNATURE);
+    // IMAGE_FILE_HEADER at 0x44
+    WriteLeAt<uint16_t>(Img.data(), 0x44, IMAGE_FILE_MACHINE_AMD64);
+    WriteLeAt<uint16_t>(Img.data(), 0x46, 1); // NumberOfSections
+    WriteLeAt<uint16_t>(Img.data(), 0x54, sizeof(IMAGE_OPTIONAL_HEADER64));
+    // IMAGE_OPTIONAL_HEADER64 at 0x58
+    WriteLeAt<uint16_t>(Img.data(), 0x58, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x10, 0x1000u); // AddressOfEntryPoint
+    WriteLeAt<uint64_t>(Img.data(), 0x58 + 0x18, 0x140000000ULL); // ImageBase
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x38, 0x2000u); // SizeOfImage
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x6C, IMAGE_NUMBEROF_DIRECTORY_ENTRIES);
+    // Section header at 0x58 + sizeof(IMAGE_OPTIONAL_HEADER64) = 0x148
+    const size_t SecOff = 0x58 + sizeof(IMAGE_OPTIONAL_HEADER64);
+    std::memcpy(Img.data() + SecOff, ".text", 5);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 8, 0x100u);  // VirtualSize
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 12, 0x1000u); // VirtualAddress
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 16, 0x100u);  // SizeOfRawData
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 20, 0x200u);  // PointerToRawData
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 36, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ);
+    Img[0x210] = 0xCCu;
+
+    CHECK(PEMapper::PEView::TryParse(Img.data(), Img.size(), Pe, false));
+    CHECK(Pe.IsPe64);
+    CHECK(Pe.ImageBase == 0x140000000ULL);
+    CHECK(Pe.EntryPointRva == 0x1000u);
+    CHECK(Pe.NumSections == 1);
+    size_t FileOff = 0;
+    CHECK(Pe.RvaToFileOffset(0x1010u, FileOff) && FileOff == 0x210u);
+    const uint8_t* BytePtr = Pe.PtrForRva(0x1010u, 1);
+    CHECK(BytePtr && *BytePtr == 0xCCu);
+    CHECK(!Pe.RvaToFileOffset(0x9000u, FileOff));
+
+    // Truncated section table must fail
+    WriteLeAt<uint16_t>(Img.data(), 0x46, 50);
+    CHECK(!PEMapper::PEView::TryParse(Img.data(), Img.size(), Pe, false));
+}
+
+void TestUnalignedIo() {
+    uint8_t Buf[32] = {};
+    WriteLe<uint16_t>(Buf + 1, 0xBEEFu);
+    WriteLe<uint32_t>(Buf + 3, 0x12345678u);
+    WriteLeAt<uint64_t>(Buf, 7, 0x0102030405060708ULL);
+    CHECK(ReadLe<uint16_t>(Buf + 1) == 0xBEEFu);
+    CHECK(ReadLe<uint32_t>(Buf + 3) == 0x12345678u);
+    CHECK(ReadLeAt<uint64_t>(Buf, 7) == 0x0102030405060708ULL);
+    CHECK(Buf[1] == 0xEFu && Buf[2] == 0xBEu);
+    CHECK(Buf[3] == 0x78u && Buf[6] == 0x12u);
+}
+
 } // namespace
 
 int main() {
@@ -206,8 +267,10 @@ int main() {
     TestSymParserMalformedMsf();
     TestUtilsHelpers();
     TestSubsystemRegistry();
+    TestPeView();
+    TestUnalignedIo();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 6 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 8 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

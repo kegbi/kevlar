@@ -298,8 +298,8 @@ static NTSTATUS WriteDirectRegistryValue(uint64_t EntryContextUc, ULONG Flags, U
             return (NTSTATUS)0xC0000023;
         ULONG MaxData = Cap - 2 * sizeof(ULONG);
         ULONG CopyBytes = (ValSize < MaxData) ? ValSize : MaxData;
-        *(ULONG*)(HostDst + 0) = CopyBytes;
-        *(ULONG*)(HostDst + 4) = ValType;
+        WriteLe<ULONG>(HostDst + 0, static_cast<ULONG>(CopyBytes));
+        WriteLe<ULONG>(HostDst + 4, static_cast<ULONG>(ValType));
         if (ValData && CopyBytes > 0)
             memcpy(HostDst + 8, ValData, CopyBytes);
         return (ValSize > MaxData) ? (NTSTATUS)0x80000005 : 0; // STATUS_BUFFER_OVERFLOW or SUCCESS

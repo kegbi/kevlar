@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "nt_query.h"
 #include "api/nt/nt_memory.h"
 #include "api/ps/ps_process.h"
@@ -284,8 +285,8 @@ NTSTATUS h_NtQuerySystemInformation(uint32_t SystemInformationClass, uintptr_t S
         if (SystemInformationLength < kReq || SystemInformation == 0)
             return STATUS_INFO_LENGTH_MISMATCH;
         uint8_t AdjBuf[12] = {};
-        *(uint32_t*)(AdjBuf + 0x00) = GetVirtualTimerResolution100Ns();
-        *(uint32_t*)(AdjBuf + 0x04) = 156250u;
+        WriteLe<uint32_t>(AdjBuf + 0x00, static_cast<uint32_t>(GetVirtualTimerResolution100Ns()));
+        WriteLe<uint32_t>(AdjBuf + 0x04, static_cast<uint32_t>(156250u));
         AdjBuf[0x08] = 1u;
         WriteBuf(AdjBuf, kReq);
         return STATUS_SUCCESS;
@@ -519,13 +520,13 @@ NTSTATUS h_NtQuerySystemInformation(uint32_t SystemInformationClass, uintptr_t S
     std::vector<uint8_t> OutBuf(RequiredSize, 0);
     for (ULONG I = 0; I < ModCount; ++I) {
         uint8_t* RecPtr = OutBuf.data() + (size_t)I * kModExStride;
-        *(uint16_t*)(RecPtr + 0x00) = (uint16_t)kModExStride; // NextOffset
+        WriteLe<uint16_t>(RecPtr + 0x00, static_cast<uint16_t>((uint16_t)kModExStride)); // NextOffset
         memcpy(RecPtr + 0x08, &ModList[I].Base, sizeof(RTL_PROCESS_MODULE_INFORMATION));
-        *(uint32_t*)(RecPtr + 0x130) = ModList[I].CheckSum;
-        *(uint32_t*)(RecPtr + 0x134) = ModList[I].TimeDateStamp;
-        *(uint64_t*)(RecPtr + 0x138) = ModList[I].DefaultBase;
+        WriteLe<uint32_t>(RecPtr + 0x130, static_cast<uint32_t>(ModList[I].CheckSum));
+        WriteLe<uint32_t>(RecPtr + 0x134, static_cast<uint32_t>(ModList[I].TimeDateStamp));
+        WriteLe<uint64_t>(RecPtr + 0x138, static_cast<uint64_t>(ModList[I].DefaultBase));
     }
-    *(uint16_t*)(OutBuf.data() + (size_t)ModCount * kModExStride) = 0u; // NextOffset = 0 terminator
+    WriteLe<uint16_t>(OutBuf.data() + (size_t)ModCount * kModExStride, static_cast<uint16_t>(0u)); // NextOffset = 0 terminator
     WriteBuf(OutBuf.data(), RequiredSize);
     Logger::Log("  {CYN}SystemModuleInformationEx(0x4D): %u hermetic modules (%u B){RESET}\n", ModCount, RequiredSize);
     return STATUS_SUCCESS;
@@ -551,52 +552,52 @@ NTSTATUS QuerySyntheticLogicalProcessorRelationship(
 
     if (RelationshipFilter == 0u || RelationshipFilter == 0xFFFFu) {
         uint8_t Core[0x30] = {};
-        *(uint32_t*)(Core + 0x00) = 0u;
-        *(uint32_t*)(Core + 0x04) = 0x30u;
+        WriteLe<uint32_t>(Core + 0x00, static_cast<uint32_t>(0u));
+        WriteLe<uint32_t>(Core + 0x04, static_cast<uint32_t>(0x30u));
         Core[0x08] = (CpuCnt > 1u && ScopedCpuMask == 0ULL) ? 1u : 0u;
-        *(uint16_t*)(Core + 0x1E) = 1u;
-        *(uint64_t*)(Core + 0x20) = EffMask;
+        WriteLe<uint16_t>(Core + 0x1E, static_cast<uint16_t>(1u));
+        WriteLe<uint64_t>(Core + 0x20, static_cast<uint64_t>(EffMask));
         Out.insert(Out.end(), Core, Core + sizeof(Core));
     }
     if (RelationshipFilter == 1u || RelationshipFilter == 0xFFFFu) {
         uint8_t Numa[0x30] = {};
-        *(uint32_t*)(Numa + 0x00) = 1u;
-        *(uint32_t*)(Numa + 0x04) = 0x30u;
-        *(uint32_t*)(Numa + 0x08) = 0u;
-        *(uint16_t*)(Numa + 0x1E) = 1u;
-        *(uint64_t*)(Numa + 0x20) = FullAffinity;
+        WriteLe<uint32_t>(Numa + 0x00, static_cast<uint32_t>(1u));
+        WriteLe<uint32_t>(Numa + 0x04, static_cast<uint32_t>(0x30u));
+        WriteLe<uint32_t>(Numa + 0x08, static_cast<uint32_t>(0u));
+        WriteLe<uint16_t>(Numa + 0x1E, static_cast<uint16_t>(1u));
+        WriteLe<uint64_t>(Numa + 0x20, static_cast<uint64_t>(FullAffinity));
         Out.insert(Out.end(), Numa, Numa + sizeof(Numa));
     }
     if (RelationshipFilter == 2u || RelationshipFilter == 0xFFFFu) {
         uint8_t Cache[0x38] = {};
-        *(uint32_t*)(Cache + 0x00) = 2u;     // RelationCache
-        *(uint32_t*)(Cache + 0x04) = 0x38u;
+        WriteLe<uint32_t>(Cache + 0x00, static_cast<uint32_t>(2u));     // RelationCache
+        WriteLe<uint32_t>(Cache + 0x04, static_cast<uint32_t>(0x38u));
         Cache[0x08] = 1u;                    // L1
         Cache[0x09] = 8u;                    // 8-way
-        *(uint16_t*)(Cache + 0x0A) = 64u;    // 64B line
-        *(uint32_t*)(Cache + 0x0C) = 32768u; // 32 KB
-        *(uint32_t*)(Cache + 0x10) = 2u;     // CacheData
-        *(uint16_t*)(Cache + 0x26) = 1u;     // GroupCount = 1
-        *(uint64_t*)(Cache + 0x28) = EffMask;
+        WriteLe<uint16_t>(Cache + 0x0A, static_cast<uint16_t>(64u));    // 64B line
+        WriteLe<uint32_t>(Cache + 0x0C, static_cast<uint32_t>(32768u)); // 32 KB
+        WriteLe<uint32_t>(Cache + 0x10, static_cast<uint32_t>(2u));     // CacheData
+        WriteLe<uint16_t>(Cache + 0x26, static_cast<uint16_t>(1u));     // GroupCount = 1
+        WriteLe<uint64_t>(Cache + 0x28, static_cast<uint64_t>(EffMask));
         Out.insert(Out.end(), Cache, Cache + sizeof(Cache));
     }
     if (RelationshipFilter == 3u || RelationshipFilter == 0xFFFFu) {
         uint8_t Pkg[0x30] = {};
-        *(uint32_t*)(Pkg + 0x00) = 3u;       // RelationProcessorPackage
-        *(uint32_t*)(Pkg + 0x04) = 0x30u;
-        *(uint16_t*)(Pkg + 0x1E) = 1u;
-        *(uint64_t*)(Pkg + 0x20) = FullAffinity;
+        WriteLe<uint32_t>(Pkg + 0x00, static_cast<uint32_t>(3u));       // RelationProcessorPackage
+        WriteLe<uint32_t>(Pkg + 0x04, static_cast<uint32_t>(0x30u));
+        WriteLe<uint16_t>(Pkg + 0x1E, static_cast<uint16_t>(1u));
+        WriteLe<uint64_t>(Pkg + 0x20, static_cast<uint64_t>(FullAffinity));
         Out.insert(Out.end(), Pkg, Pkg + sizeof(Pkg));
     }
     if (RelationshipFilter == 4u || RelationshipFilter == 0xFFFFu) {
         uint8_t Grp[0x50] = {};
-        *(uint32_t*)(Grp + 0x00) = 4u;
-        *(uint32_t*)(Grp + 0x04) = 0x50u;
-        *(uint16_t*)(Grp + 0x08) = 1u;
-        *(uint16_t*)(Grp + 0x0A) = 1u;
+        WriteLe<uint32_t>(Grp + 0x00, static_cast<uint32_t>(4u));
+        WriteLe<uint32_t>(Grp + 0x04, static_cast<uint32_t>(0x50u));
+        WriteLe<uint16_t>(Grp + 0x08, static_cast<uint16_t>(1u));
+        WriteLe<uint16_t>(Grp + 0x0A, static_cast<uint16_t>(1u));
         Grp[0x20] = (uint8_t)((CpuCnt > 64u) ? 64u : CpuCnt);
         Grp[0x21] = (uint8_t)((CpuCnt > 64u) ? 64u : CpuCnt);
-        *(uint64_t*)(Grp + 0x48) = FullAffinity;
+        WriteLe<uint64_t>(Grp + 0x48, static_cast<uint64_t>(FullAffinity));
         Out.insert(Out.end(), Grp, Grp + sizeof(Grp));
     }
 

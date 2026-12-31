@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/instruction_emulator.h"
@@ -277,22 +278,22 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     }
 
     StackTopLimitUc = StackBaseUc + AlignedStackSize;
-    *(uint64_t*)(CallKpcr + 0x00) = GDT_BASE_UC;
-    *(uint64_t*)(CallKpcr + 0x08) = StackTopLimitUc;
-    *(uint64_t*)(CallKpcr + 0x10) = StackBaseUc;
-    *(uint64_t*)(CallKpcr + 0x18) = CallKpcrUc;
-    *(uint64_t*)(CallKpcr + 0x20) = CallKpcrUc + 0x180ULL;
-    *(uint64_t*)(CallKpcr + 0x38) = IDT_BASE_UC;
+    WriteLe<uint64_t>(CallKpcr + 0x00, static_cast<uint64_t>(GDT_BASE_UC));
+    WriteLe<uint64_t>(CallKpcr + 0x08, static_cast<uint64_t>(StackTopLimitUc));
+    WriteLe<uint64_t>(CallKpcr + 0x10, static_cast<uint64_t>(StackBaseUc));
+    WriteLe<uint64_t>(CallKpcr + 0x18, static_cast<uint64_t>(CallKpcrUc));
+    WriteLe<uint64_t>(CallKpcr + 0x20, static_cast<uint64_t>(CallKpcrUc + 0x180ULL));
+    WriteLe<uint64_t>(CallKpcr + 0x38, static_cast<uint64_t>(IDT_BASE_UC));
     CallKpcr[0x50] = EffectiveIrql;
     CallKpcr[0x52] = (uint8_t)EffectiveCpu;
     CallKpcr[0x184] = (uint8_t)EffectiveCpu;
-    *(uint64_t*)(CallKpcr + 0x188) = CallerEthreadUc;
-    *(uint64_t*)(CallKpcr + 0x198) = CallerEthreadUc;
-    *(uint32_t*)(CallKpcr + 0x1A4) = EffectiveCpu;
-    *(uint64_t*)(CallKpcr + 0x1A8) = StackTopLimitUc;
-    *(uint64_t*)(CallKpcr + 0x248) = (1ULL << (EffectiveCpu & 63u));
+    WriteLe<uint64_t>(CallKpcr + 0x188, static_cast<uint64_t>(CallerEthreadUc));
+    WriteLe<uint64_t>(CallKpcr + 0x198, static_cast<uint64_t>(CallerEthreadUc));
+    WriteLe<uint32_t>(CallKpcr + 0x1A4, static_cast<uint32_t>(EffectiveCpu));
+    WriteLe<uint64_t>(CallKpcr + 0x1A8, static_cast<uint64_t>(StackTopLimitUc));
+    WriteLe<uint64_t>(CallKpcr + 0x248, static_cast<uint64_t>((1ULL << (EffectiveCpu & 63u))));
     CallKpcr[0x251] = (uint8_t)EffectiveCpu;
-    *(uint32_t*)(CallKpcr + 0x254) = EffectiveCpu;
+    WriteLe<uint32_t>(CallKpcr + 0x254, static_cast<uint32_t>(EffectiveCpu));
 
     if (!Reused.Uc) {
         UnicornMem::TrackExisting(StackBaseUc, StackHost, AlignedStackSize, "CallStack");

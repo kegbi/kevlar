@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/exception/seh_unwind_helpers.h"
 #include "core/exec/unicorn_engine.h"
@@ -441,7 +442,7 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
             const uint64_t HandlerFieldOff = (uint64_t)((uint8_t*)(UnwindInfo + 1) - HostBase) +
                 (uint64_t)AlignedCodesSize * sizeof(UNWIND_CODE);
             if (HandlerFieldOff + sizeof(uint32_t) <= ModSize) {
-                uint32_t HandlerRva = *(uint32_t*)(HostBase + HandlerFieldOff);
+                uint32_t HandlerRva = ReadLe<uint32_t>(HostBase + HandlerFieldOff);
                 uint32_t ScopeTableRva = (uint32_t)(HandlerFieldOff + sizeof(uint32_t));
                 auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva, ScopeTableRva);
                 if (HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh &&
@@ -750,7 +751,7 @@ bool SehDispatch::CompleteFilterDispatch(uc_engine* Uc) {
                         const uint64_t HandlerFieldOff = (uint64_t)((uint8_t*)(UnwindInfo + 1) - HostBase) +
                             (uint64_t)AlignedCodesSize * sizeof(UNWIND_CODE);
                         if (HandlerFieldOff + sizeof(uint32_t) <= ModSize) {
-                            uint32_t HandlerRva = *(uint32_t*)(HostBase + HandlerFieldOff);
+                            uint32_t HandlerRva = ReadLe<uint32_t>(HostBase + HandlerFieldOff);
                             uint32_t ScopeTableRva = (uint32_t)(HandlerFieldOff + sizeof(uint32_t));
                             auto HandlerKind = SehDetail::ClassifyLanguageHandler(Uc, HostBase, UcBase, ModSize, HandlerRva, ScopeTableRva);
                             if (HandlerKind == SehDetail::LanguageHandlerKind::GsHandlerCheckSeh &&

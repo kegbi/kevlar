@@ -449,10 +449,10 @@ NTSTATUS h_ZwQueryObject(
                 Attrs |= 0x10u; // OBJ_PERMANENT
             }
         }
-        *(uint32_t*)(HostInfo + 0x00) = Attrs;       // Attributes
-        *(uint32_t*)(HostInfo + 0x04) = 0x001F0003u; // GrantedAccess
-        *(uint32_t*)(HostInfo + 0x08) = 1u;          // HandleCount
-        *(uint32_t*)(HostInfo + 0x0C) = 2u;          // PointerCount
+        WriteLe<uint32_t>(HostInfo + 0x00, static_cast<uint32_t>(Attrs));       // Attributes
+        WriteLe<uint32_t>(HostInfo + 0x04, static_cast<uint32_t>(0x001F0003u)); // GrantedAccess
+        WriteLe<uint32_t>(HostInfo + 0x08, static_cast<uint32_t>(1u));          // HandleCount
+        WriteLe<uint32_t>(HostInfo + 0x0C, static_cast<uint32_t>(2u));          // PointerCount
         return STATUS_SUCCESS;
     }
     if (ObjectInformationClass == 1u) { // ObjectNameInformation

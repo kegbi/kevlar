@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/timing_spoof.h"
@@ -88,7 +89,7 @@ static const char* LookupNtoskrnlSsdtName(const UnicornEmu::SysModInfo& Mod, uin
                             if (Ord >= ExpDir->NumberOfFunctions) continue;
                             const uint8_t* Stub = Nd + Funcs[Ord];
                             if (Stub[0] == 0x4C && Stub[1] == 0x8B && Stub[2] == 0xD1 && Stub[3] == 0xB8) {
-                                uint32_t Sid = *(const uint32_t*)(Stub + 4);
+                                uint32_t Sid = ReadLe<uint32_t>(Stub + 4);
                                 if (Sid < 1024) {
                                     SidToName[Sid] = Name;
                                     if (Sid > MaxSid) MaxSid = Sid;
@@ -190,7 +191,7 @@ const char* UnicornEmu::TryResolveSysModExport(
                 uint64_t PsThrRva = Mod.Pe->GetExport(std::string("PsThreadType"));
                 for (size_t Off = 0; Off + 6 <= 0x200; Off++) {
                     if (Fn[Off] == 0x8B && (Fn[Off + 1] & 0xC7) == 0x05) {
-                        int32_t Disp32 = *(const int32_t*)(Fn + Off + 2);
+                        int32_t Disp32 = ReadLe<int32_t>(Fn + Off + 2);
                         uint64_t TargetRva = (uint64_t)((int64_t)Rva + (int64_t)Off + 6 + (int64_t)Disp32);
                         if (PsProcRva && TargetRva == PsProcRva) {
                             ExportName = "NtGetNextProcess";
@@ -253,7 +254,7 @@ const char* UnicornEmu::TryResolveSysModExport(
                     Fn[4] == 0x45 && Fn[5] == 0x33 && Fn[6] == 0xC9 && Fn[7] == 0xE8 &&
                     Fn[12] == 0x48 && Fn[13] == 0x83 && Fn[14] == 0xC4 && Fn[15] == 0x28 &&
                     Fn[16] == 0xC3) {
-                    int64_t TargetSigned = (int64_t)Rva + 12 + (int64_t)(*(const int32_t*)(Fn + 8));
+                    int64_t TargetSigned = (int64_t)Rva + 12 + (int64_t)(ReadLe<int32_t>(Fn + 8));
                     if (TargetSigned >= 0 && (uint64_t)TargetSigned + sizeof(NtOpenKeyExSig) <= Mod.Size &&
                         memcmp(ImgBase + (uint64_t)TargetSigned, NtOpenKeyExSig, sizeof(NtOpenKeyExSig)) == 0) {
                         ExportName = "NtOpenKey";
@@ -310,7 +311,7 @@ const char* UnicornEmu::TryResolveSysModExport(
                             const uint8_t* P = Img + PsExRva + Off;
                             if (P[0] == 0x48 && P[1] == 0x89 && P[2] == 0x5C && P[3] == 0x24 && P[4] == 0x20 && P[5] == 0xE8 &&
                                 P[10] == 0x8B && P[11] == 0xF8) {
-                                int32_t Disp32 = *(const int32_t*)(P + 6);
+                                int32_t Disp32 = ReadLe<int32_t>(P + 6);
                                 int64_t TargetSigned = (int64_t)PsExRva + (int64_t)Off + 10 + (int64_t)Disp32;
                                 if (TargetSigned > 0 && (uint64_t)TargetSigned < Mod.Size) {
                                     CachedPspCreateThreadRva = (uint64_t)TargetSigned;
@@ -352,7 +353,7 @@ const char* UnicornEmu::TryResolveSysModExport(
                                 continue;
                             }
                             if (Instr.mnemonic == ZYDIS_MNEMONIC_CALL && Instr.length == 5 && Img[BaseRva + Off] == 0xE8) {
-                                int32_t Disp = *(const int32_t*)(Img + BaseRva + Off + 1);
+                                int32_t Disp = ReadLe<int32_t>(Img + BaseRva + Off + 1);
                                 int64_t Tgt = (int64_t)BaseRva + (int64_t)Off + 5 + (int64_t)Disp;
                                 if (Tgt > 0 && (uint64_t)Tgt < Mod.Size) {
                                     if (Seen == TargetOrdinal) return (uint64_t)Tgt;
@@ -535,10 +536,10 @@ const char* UnicornEmu::TryResolveSysModExport(
                     if (KdbgRvaSigned >= 0 && KdbgSize >= 0x300u && KdbgSize <= 0x1000u &&
                         (uint64_t)KdbgRvaSigned + KdbgSize <= Mod.Size) {
                         uint8_t* KdbgHost = (uint8_t*)UnicornMem::UcToHost(Mod.UcBase + (uint64_t)KdbgRvaSigned);
-                        if (KdbgHost && *(uint32_t*)(KdbgHost + 0x10) == 0u) {
-                            *(uint32_t*)(KdbgHost + 0x10) = 0x4742444Bu; // 'KDBG'
-                            *(uint32_t*)(KdbgHost + 0x14) = KdbgSize;
-                            *(uint64_t*)(KdbgHost + 0x18) = Mod.UcBase;
+                        if (KdbgHost && ReadLe<uint32_t>(KdbgHost + 0x10) == 0u) {
+                            WriteLe<uint32_t>(KdbgHost + 0x10, static_cast<uint32_t>(0x4742444Bu)); // 'KDBG'
+                            WriteLe<uint32_t>(KdbgHost + 0x14, static_cast<uint32_t>(KdbgSize));
+                            WriteLe<uint64_t>(KdbgHost + 0x18, static_cast<uint64_t>(Mod.UcBase));
                         }
                         KeSetNtoskrnlKdbgBlock(Mod.UcBase + (uint64_t)KdbgRvaSigned, KdbgSize);
                         ExportName = "KdCopyDataBlock";

@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/timing_spoof.h"
@@ -338,18 +339,18 @@ bool PopulateSyntheticPciHeader(uint32_t Bus, uint32_t Dev, uint32_t Func, uint8
 
     auto InitStdHeader = [&](uint16_t Vid, uint16_t Did, uint8_t Rev, uint8_t ProgIf, uint8_t SubCls, uint8_t BaseCls, uint8_t HdrType, uint16_t SubVid, uint16_t SubDid) {
         memset(Cfg, 0, sizeof(Cfg));
-        *(uint16_t*)(Cfg + 0x00) = Vid;
-        *(uint16_t*)(Cfg + 0x02) = Did;
-        *(uint16_t*)(Cfg + 0x04) = 0x0006u;
-        *(uint16_t*)(Cfg + 0x06) = 0x0010u;
+        WriteLe<uint16_t>(Cfg + 0x00, static_cast<uint16_t>(Vid));
+        WriteLe<uint16_t>(Cfg + 0x02, static_cast<uint16_t>(Did));
+        WriteLe<uint16_t>(Cfg + 0x04, static_cast<uint16_t>(0x0006u));
+        WriteLe<uint16_t>(Cfg + 0x06, static_cast<uint16_t>(0x0010u));
         Cfg[0x08] = Rev;
         Cfg[0x09] = ProgIf;
         Cfg[0x0A] = SubCls;
         Cfg[0x0B] = BaseCls;
         Cfg[0x0E] = HdrType;
         if ((HdrType & 0x7Fu) == 0x00u) {
-            *(uint16_t*)(Cfg + 0x2C) = SubVid;
-            *(uint16_t*)(Cfg + 0x2E) = SubDid;
+            WriteLe<uint16_t>(Cfg + 0x2C, static_cast<uint16_t>(SubVid));
+            WriteLe<uint16_t>(Cfg + 0x2E, static_cast<uint16_t>(SubDid));
         }
     };
 
@@ -359,7 +360,7 @@ bool PopulateSyntheticPciHeader(uint32_t Bus, uint32_t Dev, uint32_t Func, uint8
     if (Bus == 1) {
         if (Dev == 0 && Func == 0) {
             InitStdHeader(0x144Du, 0xA80Au, 0x00u, 0x02u, 0x08u, 0x01u, 0x00u, 0x144Du, 0xA801u);
-            *(uint32_t*)(Cfg + 0x10) = 0xF7100004u;
+            WriteLe<uint32_t>(Cfg + 0x10, static_cast<uint32_t>(0xF7100004u));
             Cfg[0x34] = 0x40u;
             Cfg[0x3C] = 0x10u; Cfg[0x3D] = 0x01u;
             return true;
@@ -380,13 +381,13 @@ bool PopulateSyntheticPciHeader(uint32_t Bus, uint32_t Dev, uint32_t Func, uint8
     }
     if (Dev == 2 && Func == 0) {
         InitStdHeader(IsAmd ? 0x1002u : 0x8086u, IsAmd ? 0x164Eu : 0xA780u, 0x04u, 0x00u, 0x00u, 0x03u, 0x00u, SubVid, SubDid);
-        *(uint32_t*)(Cfg + 0x10) = 0xE0000004u;
-        *(uint32_t*)(Cfg + 0x18) = 0xC000000Cu;
+        WriteLe<uint32_t>(Cfg + 0x10, static_cast<uint32_t>(0xE0000004u));
+        WriteLe<uint32_t>(Cfg + 0x18, static_cast<uint32_t>(0xC000000Cu));
         return true;
     }
     if (Dev == 4 && Func == 0) {
         InitStdHeader(0x144Du, 0xA80Au, 0x00u, 0x02u, 0x08u, 0x01u, 0x00u, 0x144Du, 0xA801u);
-        *(uint32_t*)(Cfg + 0x10) = 0xF7000004u;
+        WriteLe<uint32_t>(Cfg + 0x10, static_cast<uint32_t>(0xF7000004u));
         Cfg[0x3C] = 0x11u; Cfg[0x3D] = 0x01u;
         return true;
     }

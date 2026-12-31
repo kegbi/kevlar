@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "flt_internal.h"
 #include "core/loader/os_layout.h"
 #include "api/ke/ke_event.h"
@@ -239,19 +240,19 @@ NTSTATUS h_FltRegisterFilter(PVOID Driver, PVOID Registration, PVOID* RetFilter)
     if (!RegBytes)
         return STATUS_INVALID_PARAMETER;
 
-    uint16_t Sz = *(const uint16_t*)(RegBytes + 0x00);
-    uint16_t Ver = *(const uint16_t*)(RegBytes + 0x02);
-    uint32_t RegFlags = (Sz >= 0x08) ? *(const uint32_t*)(RegBytes + 0x04) : 0u;
-    uint64_t CtxRegPtr = (Sz >= 0x10) ? *(const uint64_t*)(RegBytes + 0x08) : 0ULL;
-    uint64_t OpRegPtr = (Sz >= 0x18) ? *(const uint64_t*)(RegBytes + 0x10) : 0ULL;
-    uint64_t UnloadCb = (Sz >= 0x20) ? *(const uint64_t*)(RegBytes + 0x18) : 0ULL;
-    uint64_t SetupCb = (Sz >= 0x28) ? *(const uint64_t*)(RegBytes + 0x20) : 0ULL;
-    uint64_t QueryTdCb = (Sz >= 0x30) ? *(const uint64_t*)(RegBytes + 0x28) : 0ULL;
-    uint64_t TdStartCb = (Sz >= 0x38) ? *(const uint64_t*)(RegBytes + 0x30) : 0ULL;
-    uint64_t TdCompleteCb = (Sz >= 0x40) ? *(const uint64_t*)(RegBytes + 0x38) : 0ULL;
-    uint64_t GenNameCb = (Sz >= 0x48) ? *(const uint64_t*)(RegBytes + 0x40) : 0ULL;
-    uint64_t NormNameCb = (Sz >= 0x50) ? *(const uint64_t*)(RegBytes + 0x48) : 0ULL;
-    uint64_t NormCleanCb = (Sz >= 0x58) ? *(const uint64_t*)(RegBytes + 0x50) : 0ULL;
+    uint16_t Sz = ReadLe<uint16_t>(RegBytes + 0x00);
+    uint16_t Ver = ReadLe<uint16_t>(RegBytes + 0x02);
+    uint32_t RegFlags = (Sz >= 0x08) ? ReadLe<uint32_t>(RegBytes + 0x04) : 0u;
+    uint64_t CtxRegPtr = (Sz >= 0x10) ? ReadLe<uint64_t>(RegBytes + 0x08) : 0ULL;
+    uint64_t OpRegPtr = (Sz >= 0x18) ? ReadLe<uint64_t>(RegBytes + 0x10) : 0ULL;
+    uint64_t UnloadCb = (Sz >= 0x20) ? ReadLe<uint64_t>(RegBytes + 0x18) : 0ULL;
+    uint64_t SetupCb = (Sz >= 0x28) ? ReadLe<uint64_t>(RegBytes + 0x20) : 0ULL;
+    uint64_t QueryTdCb = (Sz >= 0x30) ? ReadLe<uint64_t>(RegBytes + 0x28) : 0ULL;
+    uint64_t TdStartCb = (Sz >= 0x38) ? ReadLe<uint64_t>(RegBytes + 0x30) : 0ULL;
+    uint64_t TdCompleteCb = (Sz >= 0x40) ? ReadLe<uint64_t>(RegBytes + 0x38) : 0ULL;
+    uint64_t GenNameCb = (Sz >= 0x48) ? ReadLe<uint64_t>(RegBytes + 0x40) : 0ULL;
+    uint64_t NormNameCb = (Sz >= 0x50) ? ReadLe<uint64_t>(RegBytes + 0x48) : 0ULL;
+    uint64_t NormCleanCb = (Sz >= 0x58) ? ReadLe<uint64_t>(RegBytes + 0x50) : 0ULL;
 
     auto* Uc = CurrentUc();
     uint64_t FakeFilter = Uc ? UnicornMem::AllocatePoolWithTag(Uc, 0x200u, kFltFilterTag) : 0;
@@ -531,14 +532,14 @@ NTSTATUS h_FltGetFilterInformation(PVOID Filter, uint32_t InfoClass, PVOID Buffe
         if (!Out) return STATUS_INVALID_PARAMETER;
         memset(Out, 0, Required);
         if (InfoClass == 0u) {
-            *(uint32_t*)(Out + 0x08) = NumInst;             // NumberOfInstances
-            *(uint16_t*)(Out + 0x0C) = (uint16_t)NameBytes; // FilterNameLength
+            WriteLe<uint32_t>(Out + 0x08, static_cast<uint32_t>(NumInst));             // NumberOfInstances
+            WriteLe<uint16_t>(Out + 0x0C, static_cast<uint16_t>((uint16_t)NameBytes)); // FilterNameLength
             if (NameBytes > 0) memcpy(Out + 0x0E, Name.data(), NameBytes);
         } else {
-            *(uint32_t*)(Out + 0x04) = 1u;                  // FLTFL_AGGREGATE_INFO_IS_MINIFILTER
-            *(uint32_t*)(Out + 0x0C) = NumInst;             // MiniFilter.NumberOfInstances
-            *(uint16_t*)(Out + 0x10) = (uint16_t)NameBytes; // MiniFilter.FilterNameLength
-            *(uint16_t*)(Out + 0x12) = 0x18u;               // MiniFilter.FilterNameBufferOffset
+            WriteLe<uint32_t>(Out + 0x04, static_cast<uint32_t>(1u));                  // FLTFL_AGGREGATE_INFO_IS_MINIFILTER
+            WriteLe<uint32_t>(Out + 0x0C, static_cast<uint32_t>(NumInst));             // MiniFilter.NumberOfInstances
+            WriteLe<uint16_t>(Out + 0x10, static_cast<uint16_t>((uint16_t)NameBytes)); // MiniFilter.FilterNameLength
+            WriteLe<uint16_t>(Out + 0x12, static_cast<uint16_t>(0x18u));               // MiniFilter.FilterNameBufferOffset
             if (NameBytes > 0) memcpy(Out + 0x18, Name.data(), NameBytes);
         }
         return STATUS_SUCCESS;
@@ -660,8 +661,8 @@ NTSTATUS h_FltQueryVolumeInformation(PVOID Instance, PVOID IoStatusBlock, PVOID 
         if (Length < Req) { St = kStatusBufferTooSmall; }
         else {
             memset(HostInfo, 0, Req);
-            *(uint32_t*)(HostInfo + 0x08) = 0x1A2B3C4Du;
-            *(uint32_t*)(HostInfo + 0x0C) = (ULONG)(sizeof(kLabel) - sizeof(wchar_t));
+            WriteLe<uint32_t>(HostInfo + 0x08, static_cast<uint32_t>(0x1A2B3C4Du));
+            WriteLe<uint32_t>(HostInfo + 0x0C, static_cast<uint32_t>((ULONG)(sizeof(kLabel) - sizeof(wchar_t))));
             memcpy(HostInfo + 0x12, kLabel, sizeof(kLabel) - sizeof(wchar_t));
             Written = Req;
         }
@@ -669,10 +670,10 @@ NTSTATUS h_FltQueryVolumeInformation(PVOID Instance, PVOID IoStatusBlock, PVOID 
         if (Length < 24u) { St = kStatusBufferTooSmall; }
         else {
             memset(HostInfo, 0, 24u);
-            *(uint64_t*)(HostInfo + 0x00) = 0x01000000ULL;
-            *(uint64_t*)(HostInfo + 0x08) = 0x00800000ULL;
-            *(uint32_t*)(HostInfo + 0x10) = 8u;
-            *(uint32_t*)(HostInfo + 0x14) = 512u;
+            WriteLe<uint64_t>(HostInfo + 0x00, static_cast<uint64_t>(0x01000000ULL));
+            WriteLe<uint64_t>(HostInfo + 0x08, static_cast<uint64_t>(0x00800000ULL));
+            WriteLe<uint32_t>(HostInfo + 0x10, static_cast<uint32_t>(8u));
+            WriteLe<uint32_t>(HostInfo + 0x14, static_cast<uint32_t>(512u));
             Written = 24u;
         }
     } else if (FsInformationClass == 5u /*FileFsAttributeInformation*/) {
@@ -681,9 +682,9 @@ NTSTATUS h_FltQueryVolumeInformation(PVOID Instance, PVOID IoStatusBlock, PVOID 
         if (Length < Req) { St = kStatusBufferTooSmall; }
         else {
             memset(HostInfo, 0, Req);
-            *(uint32_t*)(HostInfo + 0x00) = 0x0003000Fu;
-            *(uint32_t*)(HostInfo + 0x04) = 255u;
-            *(uint32_t*)(HostInfo + 0x08) = (ULONG)(sizeof(kFs) - sizeof(wchar_t));
+            WriteLe<uint32_t>(HostInfo + 0x00, static_cast<uint32_t>(0x0003000Fu));
+            WriteLe<uint32_t>(HostInfo + 0x04, static_cast<uint32_t>(255u));
+            WriteLe<uint32_t>(HostInfo + 0x08, static_cast<uint32_t>((ULONG)(sizeof(kFs) - sizeof(wchar_t))));
             memcpy(HostInfo + 0x0C, kFs, sizeof(kFs) - sizeof(wchar_t));
             Written = Req;
         }

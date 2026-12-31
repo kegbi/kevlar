@@ -95,10 +95,10 @@ ULONG ComputeSecurityDescriptorSubComponentsLength(const uint8_t* HostSd, uint16
     auto Align4 = [](ULONG V) -> ULONG { return (V + 3u) & ~3u; };
     ULONG Extra = 0;
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t OwnerOff = *(const uint32_t*)(HostSd + 4);
-        uint32_t GroupOff = *(const uint32_t*)(HostSd + 8);
-        uint32_t SaclOff  = *(const uint32_t*)(HostSd + 12);
-        uint32_t DaclOff  = *(const uint32_t*)(HostSd + 16);
+        uint32_t OwnerOff = ReadLe<uint32_t>(HostSd + 4);
+        uint32_t GroupOff = ReadLe<uint32_t>(HostSd + 8);
+        uint32_t SaclOff  = ReadLe<uint32_t>(HostSd + 12);
+        uint32_t DaclOff  = ReadLe<uint32_t>(HostSd + 16);
         if (OwnerOff && IsValidHostSidHeader(HostSd + OwnerOff)) Extra += Align4(h_RtlLengthRequiredSid((HostSd + OwnerOff)[1]));
         if (GroupOff && IsValidHostSidHeader(HostSd + GroupOff)) Extra += Align4(h_RtlLengthRequiredSid((HostSd + GroupOff)[1]));
         if ((Control & SE_SACL_PRESENT) && SaclOff && IsValidHostAclHeader(HostSd + SaclOff)) Extra += Align4(((const ACL*)(HostSd + SaclOff))->AclSize);
@@ -122,12 +122,12 @@ ULONG ComputeSecurityDescriptorSubComponentsLength(const uint8_t* HostSd, uint16
 BOOLEAN h_RtlValidSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor) {
     auto* HostSd = (const uint8_t*)UnicornMem::ResolveGuestToHost((uint64_t)SecurityDescriptor);
     if (!HostSd || HostSd[0] != SECURITY_DESCRIPTOR_REVISION) return FALSE;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t OwnerOff = *(const uint32_t*)(HostSd + 4);
-        uint32_t GroupOff = *(const uint32_t*)(HostSd + 8);
-        uint32_t SaclOff  = *(const uint32_t*)(HostSd + 12);
-        uint32_t DaclOff  = *(const uint32_t*)(HostSd + 16);
+        uint32_t OwnerOff = ReadLe<uint32_t>(HostSd + 4);
+        uint32_t GroupOff = ReadLe<uint32_t>(HostSd + 8);
+        uint32_t SaclOff  = ReadLe<uint32_t>(HostSd + 12);
+        uint32_t DaclOff  = ReadLe<uint32_t>(HostSd + 16);
         if (OwnerOff && (OwnerOff < 20 || !IsValidHostSidHeader(HostSd + OwnerOff))) return FALSE;
         if (GroupOff && (GroupOff < 20 || !IsValidHostSidHeader(HostSd + GroupOff))) return FALSE;
         if ((Control & SE_SACL_PRESENT) && SaclOff && (SaclOff < 20 || !IsValidHostAclHeader(HostSd + SaclOff))) return FALSE;
@@ -146,13 +146,13 @@ BOOLEAN h_RtlValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescri
     if (SecurityDescriptorLength < 20) return FALSE;
     auto* HostSd = (const uint8_t*)UnicornMem::ResolveGuestToHost((uint64_t)SecurityDescriptorInput);
     if (!HostSd || HostSd[0] != SECURITY_DESCRIPTOR_REVISION) return FALSE;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     if (!(Control & SE_SELF_RELATIVE)) return FALSE;
 
-    uint32_t OwnerOff = *(const uint32_t*)(HostSd + 4);
-    uint32_t GroupOff = *(const uint32_t*)(HostSd + 8);
-    uint32_t SaclOff  = *(const uint32_t*)(HostSd + 12);
-    uint32_t DaclOff  = *(const uint32_t*)(HostSd + 16);
+    uint32_t OwnerOff = ReadLe<uint32_t>(HostSd + 4);
+    uint32_t GroupOff = ReadLe<uint32_t>(HostSd + 8);
+    uint32_t SaclOff  = ReadLe<uint32_t>(HostSd + 12);
+    uint32_t DaclOff  = ReadLe<uint32_t>(HostSd + 16);
 
     if ((RequiredInformation & OWNER_SECURITY_INFORMATION) && OwnerOff == 0) return FALSE;
     if ((RequiredInformation & GROUP_SECURITY_INFORMATION) && GroupOff == 0) return FALSE;
@@ -178,7 +178,7 @@ BOOLEAN h_RtlValidRelativeSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescri
 ULONG h_RtlLengthSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor) {
     auto* HostSd = (const uint8_t*)UnicornMem::ResolveGuestToHost((uint64_t)SecurityDescriptor);
     if (!HostSd) return 0;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     ULONG HdrLen = (Control & SE_SELF_RELATIVE) ? 20u : (ULONG)sizeof(SECURITY_DESCRIPTOR);
     return HdrLen + ComputeSecurityDescriptorSubComponentsLength(HostSd, Control);
 }
@@ -190,7 +190,7 @@ NTSTATUS h_RtlGetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor,
     auto* HostDef = DaclDefaulted ? UcPtr(DaclDefaulted) : nullptr;
     if (!HostSd || !HostPres || !HostDacl || !HostDef || HostSd[0] != SECURITY_DESCRIPTOR_REVISION)
         return STATUS_INVALID_SECURITY_DESCR;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     *HostPres = (Control & SE_DACL_PRESENT) ? TRUE : FALSE;
     *HostDef  = (Control & SE_DACL_DEFAULTED) ? TRUE : FALSE;
     if (!*HostPres) {
@@ -198,7 +198,7 @@ NTSTATUS h_RtlGetDaclSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor,
         return STATUS_SUCCESS;
     }
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t Off = *(const uint32_t*)(HostSd + 16);
+        uint32_t Off = ReadLe<uint32_t>(HostSd + 16);
         *HostDacl = Off ? (PACL)((uint64_t)SecurityDescriptor + Off) : nullptr;
     } else {
         *HostDacl = ((const SECURITY_DESCRIPTOR*)HostSd)->Dacl;
@@ -213,7 +213,7 @@ NTSTATUS h_RtlGetSaclSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor,
     auto* HostDef = SaclDefaulted ? UcPtr(SaclDefaulted) : nullptr;
     if (!HostSd || !HostPres || !HostSacl || !HostDef || HostSd[0] != SECURITY_DESCRIPTOR_REVISION)
         return STATUS_INVALID_SECURITY_DESCR;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     *HostPres = (Control & SE_SACL_PRESENT) ? TRUE : FALSE;
     *HostDef  = (Control & SE_SACL_DEFAULTED) ? TRUE : FALSE;
     if (!*HostPres) {
@@ -221,7 +221,7 @@ NTSTATUS h_RtlGetSaclSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor,
         return STATUS_SUCCESS;
     }
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t Off = *(const uint32_t*)(HostSd + 12);
+        uint32_t Off = ReadLe<uint32_t>(HostSd + 12);
         *HostSacl = Off ? (PACL)((uint64_t)SecurityDescriptor + Off) : nullptr;
     } else {
         *HostSacl = ((const SECURITY_DESCRIPTOR*)HostSd)->Sacl;
@@ -235,10 +235,10 @@ NTSTATUS h_RtlGetOwnerSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor
     auto* HostDef = OwnerDefaulted ? UcPtr(OwnerDefaulted) : nullptr;
     if (!HostSd || !HostOwner || !HostDef || HostSd[0] != SECURITY_DESCRIPTOR_REVISION)
         return STATUS_INVALID_SECURITY_DESCR;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     *HostDef = (Control & SE_OWNER_DEFAULTED) ? TRUE : FALSE;
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t Off = *(const uint32_t*)(HostSd + 4);
+        uint32_t Off = ReadLe<uint32_t>(HostSd + 4);
         *HostOwner = Off ? (PSID)((uint64_t)SecurityDescriptor + Off) : nullptr;
     } else {
         *HostOwner = ((const SECURITY_DESCRIPTOR*)HostSd)->Owner;
@@ -252,10 +252,10 @@ NTSTATUS h_RtlGetGroupSecurityDescriptor(PSECURITY_DESCRIPTOR SecurityDescriptor
     auto* HostDef = GroupDefaulted ? UcPtr(GroupDefaulted) : nullptr;
     if (!HostSd || !HostGroup || !HostDef || HostSd[0] != SECURITY_DESCRIPTOR_REVISION)
         return STATUS_INVALID_SECURITY_DESCR;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     *HostDef = (Control & SE_GROUP_DEFAULTED) ? TRUE : FALSE;
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t Off = *(const uint32_t*)(HostSd + 8);
+        uint32_t Off = ReadLe<uint32_t>(HostSd + 8);
         *HostGroup = Off ? (PSID)((uint64_t)SecurityDescriptor + Off) : nullptr;
     } else {
         *HostGroup = ((const SECURITY_DESCRIPTOR*)HostSd)->Group;
@@ -281,13 +281,13 @@ NTSTATUS h_RtlAbsoluteToSelfRelativeSD(PSECURITY_DESCRIPTOR AbsoluteSecurityDesc
     memset(Out, 0, Req);
     Out[0] = AbsHost->Revision;
     Out[1] = AbsHost->Sbz1;
-    *(uint16_t*)(Out + 2) = (uint16_t)(AbsHost->Control | SE_SELF_RELATIVE);
+    WriteLe<uint16_t>(Out + 2, static_cast<uint16_t>((uint16_t)(AbsHost->Control | SE_SELF_RELATIVE)));
 
     ULONG Cursor = 20;
     if (AbsHost->Owner) {
         ULONG Sz = h_RtlLengthSid(AbsHost->Owner);
         if (auto* H = UnicornMem::ResolveGuestToHost((uint64_t)AbsHost->Owner)) {
-            *(uint32_t*)(Out + 4) = Cursor;
+            WriteLe<uint32_t>(Out + 4, static_cast<uint32_t>(Cursor));
             memcpy(Out + Cursor, H, Sz);
             Cursor += Sz;
         }
@@ -295,21 +295,21 @@ NTSTATUS h_RtlAbsoluteToSelfRelativeSD(PSECURITY_DESCRIPTOR AbsoluteSecurityDesc
     if (AbsHost->Group) {
         ULONG Sz = h_RtlLengthSid(AbsHost->Group);
         if (auto* H = UnicornMem::ResolveGuestToHost((uint64_t)AbsHost->Group)) {
-            *(uint32_t*)(Out + 8) = Cursor;
+            WriteLe<uint32_t>(Out + 8, static_cast<uint32_t>(Cursor));
             memcpy(Out + Cursor, H, Sz);
             Cursor += Sz;
         }
     }
     if ((AbsHost->Control & SE_SACL_PRESENT) && AbsHost->Sacl) {
         if (auto* H = (const ACL*)UnicornMem::ResolveGuestToHost((uint64_t)AbsHost->Sacl)) {
-            *(uint32_t*)(Out + 12) = Cursor;
+            WriteLe<uint32_t>(Out + 12, static_cast<uint32_t>(Cursor));
             memcpy(Out + Cursor, H, H->AclSize);
             Cursor += H->AclSize;
         }
     }
     if ((AbsHost->Control & SE_DACL_PRESENT) && AbsHost->Dacl) {
         if (auto* H = (const ACL*)UnicornMem::ResolveGuestToHost((uint64_t)AbsHost->Dacl)) {
-            *(uint32_t*)(Out + 16) = Cursor;
+            WriteLe<uint32_t>(Out + 16, static_cast<uint32_t>(Cursor));
             memcpy(Out + Cursor, H, H->AclSize);
             Cursor += H->AclSize;
         }

@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "nt_query.h"
 #include "api/nt/nt_memory.h"
 #include "api/ps/ps_process.h"
@@ -133,8 +134,8 @@ std::vector<uint8_t> BuildSyntheticRawSmbiosData(bool IsGuestVmProfile) {
         P[3] = 2;    // Manufacturer
         P[12] = 3;   // Processor Version
         P[14] = 100; // External Clock 100 MHz
-        *(uint16_t*)(P.data() + 16) = 5000; // Max Speed
-        *(uint16_t*)(P.data() + 18) = 3000; // Current Speed
+        WriteLe<uint16_t>(P.data() + 16, static_cast<uint16_t>(5000)); // Max Speed
+        WriteLe<uint16_t>(P.data() + 18, static_cast<uint16_t>(3000)); // Current Speed
         P[20] = 0x41; // CPU Populated, Enabled
         P[31] = (uint8_t)CpuCnt; // Core Count
         P[32] = (uint8_t)CpuCnt; // Core Enabled
@@ -150,7 +151,7 @@ std::vector<uint8_t> BuildSyntheticRawSmbiosData(bool IsGuestVmProfile) {
     Raw[1] = 3; // SMBIOSMajorVersion
     Raw[2] = 5; // SMBIOSMinorVersion
     Raw[3] = 0; // DmiRevision
-    *(uint32_t*)(Raw.data() + 4) = (uint32_t)Tables.size();
+    WriteLe<uint32_t>(Raw.data() + 4, static_cast<uint32_t>((uint32_t)Tables.size()));
     memcpy(Raw.data() + 8, Tables.data(), Tables.size());
     return Raw;
 }
@@ -183,59 +184,59 @@ bool BuildSyntheticAcpiTable(uint32_t Sig, bool IsGuestVmProfile, std::vector<ui
 
     if (Sig == 0x4746434Du) { // 'MCFG'
         OutTbl.assign(60u, 0u);
-        *(uint64_t*)(OutTbl.data() + 44) = 0xE0000000ULL;
+        WriteLe<uint64_t>(OutTbl.data() + 44, static_cast<uint64_t>(0xE0000000ULL));
         OutTbl[55] = 0xFFu;
     } else if (Sig == 0x50434146u) { // 'FACP' (FADT)
         OutTbl.assign(276u, 0u);
         OutTbl[45] = 1u; // Preferred_PM_Profile = Desktop
-        *(uint16_t*)(OutTbl.data() + 46) = 9u; // SCI_INT
-        *(uint32_t*)(OutTbl.data() + 48) = 0xB2u; // SMI_CMD
-        *(uint32_t*)(OutTbl.data() + 76) = 0x408u; // PM_TMR_BLK
+        WriteLe<uint16_t>(OutTbl.data() + 46, static_cast<uint16_t>(9u)); // SCI_INT
+        WriteLe<uint32_t>(OutTbl.data() + 48, static_cast<uint32_t>(0xB2u)); // SMI_CMD
+        WriteLe<uint32_t>(OutTbl.data() + 76, static_cast<uint32_t>(0x408u)); // PM_TMR_BLK
         OutTbl[91] = 4u; // PM_TMR_LEN
-        *(uint32_t*)(OutTbl.data() + 112) = 0x000085A5u; // Flags (WBINVD, TMR_VAL_EXT, SLP_BUTTON, etc.)
+        WriteLe<uint32_t>(OutTbl.data() + 112, static_cast<uint32_t>(0x000085A5u)); // Flags (WBINVD, TMR_VAL_EXT, SLP_BUTTON, etc.)
     } else if (Sig == 0x43495041u) { // 'APIC' (MADT)
         uint32_t CpuCnt = KevlarGlobal::GetVirtualProcessorCount();
         OutTbl.assign(44u + CpuCnt * 8u + 12u, 0u);
-        *(uint32_t*)(OutTbl.data() + 36) = 0xFEE00000u;
-        *(uint32_t*)(OutTbl.data() + 40) = 1u;
+        WriteLe<uint32_t>(OutTbl.data() + 36, static_cast<uint32_t>(0xFEE00000u));
+        WriteLe<uint32_t>(OutTbl.data() + 40, static_cast<uint32_t>(1u));
         size_t Off = 44u;
         for (uint32_t C = 0; C < CpuCnt; ++C) {
             OutTbl[Off + 0] = 0u; // Processor Local APIC
             OutTbl[Off + 1] = 8u;
             OutTbl[Off + 2] = (uint8_t)C;
             OutTbl[Off + 3] = (uint8_t)C;
-            *(uint32_t*)(OutTbl.data() + Off + 4) = 1u; // Enabled
+            WriteLe<uint32_t>(OutTbl.data() + Off + 4, static_cast<uint32_t>(1u)); // Enabled
             Off += 8u;
         }
         OutTbl[Off + 0] = 1u; // I/O APIC
         OutTbl[Off + 1] = 12u;
-        *(uint32_t*)(OutTbl.data() + Off + 4) = 0xFEC00000u;
+        WriteLe<uint32_t>(OutTbl.data() + Off + 4, static_cast<uint32_t>(0xFEC00000u));
     } else if (Sig == 0x54455048u) { // 'HPET'
         OutTbl.assign(56u, 0u);
-        *(uint32_t*)(OutTbl.data() + 36) = 0x8086A201u;
+        WriteLe<uint32_t>(OutTbl.data() + 36, static_cast<uint32_t>(0x8086A201u));
         OutTbl[41] = 64u;
-        *(uint64_t*)(OutTbl.data() + 44) = 0xFED00000ULL;
-        *(uint16_t*)(OutTbl.data() + 53) = 0x0080u;
+        WriteLe<uint64_t>(OutTbl.data() + 44, static_cast<uint64_t>(0xFED00000ULL));
+        WriteLe<uint16_t>(OutTbl.data() + 53, static_cast<uint16_t>(0x0080u));
     } else if (Sig == 0x52414D44u) { // 'DMAR'
         OutTbl.assign(72u, 0u);
         OutTbl[36] = 38u;
         OutTbl[37] = 1u;
-        *(uint16_t*)(OutTbl.data() + 50) = 24u;
+        WriteLe<uint16_t>(OutTbl.data() + 50, static_cast<uint16_t>(24u));
         OutTbl[52] = 1u;
-        *(uint64_t*)(OutTbl.data() + 56) = 0xFED90000ULL;
+        WriteLe<uint64_t>(OutTbl.data() + 56, static_cast<uint64_t>(0xFED90000ULL));
     } else if (Sig == 0x53525649u) { // 'IVRS'
         OutTbl.assign(48u, 0u);
-        *(uint32_t*)(OutTbl.data() + 36) = 0x00203043u;
+        WriteLe<uint32_t>(OutTbl.data() + 36, static_cast<uint32_t>(0x00203043u));
     } else if (Sig == 0x324D5054u) { // 'TPM2'
         OutTbl.assign(52u, 0u);
-        *(uint64_t*)(OutTbl.data() + 40) = 0xFED40040ULL;
-        *(uint32_t*)(OutTbl.data() + 48) = 7u;
+        WriteLe<uint64_t>(OutTbl.data() + 40, static_cast<uint64_t>(0xFED40040ULL));
+        WriteLe<uint32_t>(OutTbl.data() + 48, static_cast<uint32_t>(7u));
     } else {
         return false;
     }
 
-    *(uint32_t*)(OutTbl.data() + 0) = Sig;
-    *(uint32_t*)(OutTbl.data() + 4) = (uint32_t)OutTbl.size();
+    WriteLe<uint32_t>(OutTbl.data() + 0, static_cast<uint32_t>(Sig));
+    WriteLe<uint32_t>(OutTbl.data() + 4, static_cast<uint32_t>((uint32_t)OutTbl.size()));
     OutTbl[8] = (Sig == 0x50434146u) ? 6u : 1u;
     if (IsGuestVmProfile) {
         memcpy(OutTbl.data() + 10, "SBB_HV", 6);
@@ -244,9 +245,9 @@ bool BuildSyntheticAcpiTable(uint32_t Sig, bool IsGuestVmProfile, std::vector<ui
         memcpy(OutTbl.data() + 10, "ALASKA", 6);
         memcpy(OutTbl.data() + 16, "A M I   ", 8);
     }
-    *(uint32_t*)(OutTbl.data() + 24) = 0x01072009u;
-    *(uint32_t*)(OutTbl.data() + 28) = 0x20494D41u;
-    *(uint32_t*)(OutTbl.data() + 32) = 0x00010013u;
+    WriteLe<uint32_t>(OutTbl.data() + 24, static_cast<uint32_t>(0x01072009u));
+    WriteLe<uint32_t>(OutTbl.data() + 28, static_cast<uint32_t>(0x20494D41u));
+    WriteLe<uint32_t>(OutTbl.data() + 32, static_cast<uint32_t>(0x00010013u));
     OutTbl[9] = 0u;
     uint8_t Sum = 0u;
     for (uint8_t B : OutTbl) Sum = (uint8_t)(Sum + B);
@@ -299,38 +300,38 @@ NTSTATUS HandleSyntheticSystemProcessInfo(
         const auto& R = Rows[I];
         uint8_t* Ent = Buf.data() + R.Offset;
 
-        *(uint32_t*)(Ent + 0x00) = (I + 1 < Procs.size()) ? (uint32_t)R.EntrySize : 0u; // NextEntryOffset
-        *(uint32_t*)(Ent + 0x04) = (uint32_t)P.ThreadIds.size();                        // NumberOfThreads
-        *(int64_t*)(Ent + 0x20)  = P.CreateTime100Ns;                                   // CreateTime
-        *(int64_t*)(Ent + 0x28)  = (P.Pid > 4) ? (Elapsed100Ns / 8) : 0;                // UserTime
-        *(int64_t*)(Ent + 0x30)  = Elapsed100Ns / 4;                                    // KernelTime
-        *(uint16_t*)(Ent + 0x38) = (uint16_t)R.NameBytes;                               // ImageName.Length
-        *(uint16_t*)(Ent + 0x3A) = P.ImageName.empty() ? 0u : (uint16_t)(R.NameBytes + sizeof(wchar_t));
-        *(uint64_t*)(Ent + 0x40) = P.ImageName.empty() ? 0ULL : ((uint64_t)SystemInformation + R.Offset + R.NameRelOff);
-        *(int32_t*)(Ent + 0x48)  = (P.Pid == 0) ? 0 : 8;                                // BasePriority
-        *(uint64_t*)(Ent + 0x50) = P.Pid;                                               // UniqueProcessId
-        *(uint64_t*)(Ent + 0x58) = P.ParentPid;                                         // InheritedFromUniqueProcessId
-        *(uint32_t*)(Ent + 0x60) = (P.Pid == 0) ? 0u : 128u;                            // HandleCount
-        *(uint32_t*)(Ent + 0x64) = P.SessionId;                                         // SessionId
-        *(uint64_t*)(Ent + 0xB0) = 0x10000000ULL;                                       // PeakVirtualSize
-        *(uint64_t*)(Ent + 0xB8) = 0x08000000ULL;                                       // VirtualSize
-        *(uint64_t*)(Ent + 0xC8) = 0x02000000ULL;                                       // PeakWorkingSetSize
-        *(uint64_t*)(Ent + 0xD0) = 0x01800000ULL;                                       // WorkingSetSize
+        WriteLe<uint32_t>(Ent + 0x00, static_cast<uint32_t>((I + 1 < Procs.size()) ? (uint32_t)R.EntrySize : 0u)); // NextEntryOffset
+        WriteLe<uint32_t>(Ent + 0x04, static_cast<uint32_t>((uint32_t)P.ThreadIds.size()));                        // NumberOfThreads
+        WriteLe<int64_t>(Ent + 0x20, static_cast<int64_t>(P.CreateTime100Ns));                                   // CreateTime
+        WriteLe<int64_t>(Ent + 0x28, static_cast<int64_t>((P.Pid > 4) ? (Elapsed100Ns / 8) : 0));                // UserTime
+        WriteLe<int64_t>(Ent + 0x30, static_cast<int64_t>(Elapsed100Ns / 4));                                    // KernelTime
+        WriteLe<uint16_t>(Ent + 0x38, static_cast<uint16_t>((uint16_t)R.NameBytes));                               // ImageName.Length
+        WriteLe<uint16_t>(Ent + 0x3A, static_cast<uint16_t>(P.ImageName.empty() ? 0u : (uint16_t)(R.NameBytes + sizeof(wchar_t))));
+        WriteLe<uint64_t>(Ent + 0x40, static_cast<uint64_t>(P.ImageName.empty() ? 0ULL : ((uint64_t)SystemInformation + R.Offset + R.NameRelOff)));
+        WriteLe<int32_t>(Ent + 0x48, static_cast<int32_t>((P.Pid == 0) ? 0 : 8));                                // BasePriority
+        WriteLe<uint64_t>(Ent + 0x50, static_cast<uint64_t>(P.Pid));                                               // UniqueProcessId
+        WriteLe<uint64_t>(Ent + 0x58, static_cast<uint64_t>(P.ParentPid));                                         // InheritedFromUniqueProcessId
+        WriteLe<uint32_t>(Ent + 0x60, static_cast<uint32_t>((P.Pid == 0) ? 0u : 128u));                            // HandleCount
+        WriteLe<uint32_t>(Ent + 0x64, static_cast<uint32_t>(P.SessionId));                                         // SessionId
+        WriteLe<uint64_t>(Ent + 0xB0, static_cast<uint64_t>(0x10000000ULL));                                       // PeakVirtualSize
+        WriteLe<uint64_t>(Ent + 0xB8, static_cast<uint64_t>(0x08000000ULL));                                       // VirtualSize
+        WriteLe<uint64_t>(Ent + 0xC8, static_cast<uint64_t>(0x02000000ULL));                                       // PeakWorkingSetSize
+        WriteLe<uint64_t>(Ent + 0xD0, static_cast<uint64_t>(0x01800000ULL));                                       // WorkingSetSize
 
         for (size_t T = 0; T < P.ThreadIds.size(); ++T) {
             uint8_t* Thr = Ent + 0x100u + T * 0x50u;
-            *(int64_t*)(Thr + 0x00)  = Elapsed100Ns / 8;       // KernelTime
-            *(int64_t*)(Thr + 0x08)  = 0;                      // UserTime
-            *(int64_t*)(Thr + 0x10)  = P.CreateTime100Ns;      // CreateTime
-            *(uint32_t*)(Thr + 0x18) = 120u;                   // WaitTime
-            *(uint64_t*)(Thr + 0x20) = (P.Pid <= 4) ? SYSMOD_BASE_UC : 0x00007FF600001000ULL;
-            *(uint64_t*)(Thr + 0x28) = P.Pid;                  // ClientId.UniqueProcess
-            *(uint64_t*)(Thr + 0x30) = P.ThreadIds[T];         // ClientId.UniqueThread
-            *(int32_t*)(Thr + 0x38)  = (P.Pid == 0) ? 0 : 9;   // Priority
-            *(int32_t*)(Thr + 0x3C)  = (P.Pid == 0) ? 0 : 8;   // BasePriority
-            *(uint32_t*)(Thr + 0x40) = 256u;                   // ContextSwitches
-            *(uint32_t*)(Thr + 0x44) = (T == 0) ? 2u : 5u;     // ThreadState (Running / Waiting)
-            *(uint32_t*)(Thr + 0x48) = 5u;                     // WaitReason (Executive)
+            WriteLe<int64_t>(Thr + 0x00, static_cast<int64_t>(Elapsed100Ns / 8));       // KernelTime
+            WriteLe<int64_t>(Thr + 0x08, static_cast<int64_t>(0));                      // UserTime
+            WriteLe<int64_t>(Thr + 0x10, static_cast<int64_t>(P.CreateTime100Ns));      // CreateTime
+            WriteLe<uint32_t>(Thr + 0x18, static_cast<uint32_t>(120u));                   // WaitTime
+            WriteLe<uint64_t>(Thr + 0x20, static_cast<uint64_t>((P.Pid <= 4) ? SYSMOD_BASE_UC : 0x00007FF600001000ULL));
+            WriteLe<uint64_t>(Thr + 0x28, static_cast<uint64_t>(P.Pid));                  // ClientId.UniqueProcess
+            WriteLe<uint64_t>(Thr + 0x30, static_cast<uint64_t>(P.ThreadIds[T]));         // ClientId.UniqueThread
+            WriteLe<int32_t>(Thr + 0x38, static_cast<int32_t>((P.Pid == 0) ? 0 : 9));   // Priority
+            WriteLe<int32_t>(Thr + 0x3C, static_cast<int32_t>((P.Pid == 0) ? 0 : 8));   // BasePriority
+            WriteLe<uint32_t>(Thr + 0x40, static_cast<uint32_t>(256u));                   // ContextSwitches
+            WriteLe<uint32_t>(Thr + 0x44, static_cast<uint32_t>((T == 0) ? 2u : 5u));     // ThreadState (Running / Waiting)
+            WriteLe<uint32_t>(Thr + 0x48, static_cast<uint32_t>(5u));                     // WaitReason (Executive)
         }
 
         if (!P.ImageName.empty()) {
@@ -364,9 +365,9 @@ NTSTATUS HandleSyntheticFirmwareTableInfo(
         uc_mem_read(Engine, SystemInformation, Hdr, 16);
     }
 
-    uint32_t ProviderSig = *(const uint32_t*)(Hdr + 0);
-    uint32_t Action      = *(const uint32_t*)(Hdr + 4);
-    uint32_t TableId     = *(const uint32_t*)(Hdr + 8);
+    uint32_t ProviderSig = ReadLe<uint32_t>(Hdr + 0);
+    uint32_t Action      = ReadLe<uint32_t>(Hdr + 4);
+    uint32_t TableId     = ReadLe<uint32_t>(Hdr + 8);
 
     const bool IsRsmb = (ProviderSig == 0x52534D42u || ProviderSig == 0x424D5352u); // 'RSMB'
     const bool IsAcpi = (ProviderSig == 0x41435049u || ProviderSig == 0x49504341u); // 'ACPI'
@@ -410,7 +411,7 @@ NTSTATUS HandleSyntheticFirmwareTableInfo(
     ULONG TableSize = (ULONG)Payload.size();
     ULONG RequiredSize = 16u + TableSize;
     OutReturnLen = RequiredSize;
-    *(uint32_t*)(Hdr + 12) = TableSize;
+    WriteLe<uint32_t>(Hdr + 12, static_cast<uint32_t>(TableSize));
 
     if (SystemInformationLength < RequiredSize) {
         if (HostBufValid) memcpy((void*)HostSysInfo, Hdr, 16);
@@ -475,9 +476,9 @@ NTSTATUS FormatRegistryValueInfo(
         const ULONG Required = 12u + NameBytes;
         if (NTSTATUS Pre = CheckTarget(12u, Required); Pre != 0) return Pre;
         ULONG CopyName = (Length - 12u < NameBytes) ? (Length - 12u) : NameBytes;
-        *(ULONG*)(Out + 0) = 0;
-        *(ULONG*)(Out + 4) = Type;
-        *(ULONG*)(Out + 8) = NameBytes;
+        WriteLe<ULONG>(Out + 0, static_cast<ULONG>(0));
+        WriteLe<ULONG>(Out + 4, static_cast<ULONG>(Type));
+        WriteLe<ULONG>(Out + 8, static_cast<ULONG>(NameBytes));
         if (CopyName > 0) memcpy(Out + 12, ValName.c_str(), CopyName);
         return (Length < Required) ? (NTSTATUS)0x80000005L : 0;
     }
@@ -487,11 +488,11 @@ NTSTATUS FormatRegistryValueInfo(
         if (NTSTATUS Pre = CheckTarget(20u, Required); Pre != 0) return Pre;
         ULONG WipeBytes = (Length < Required) ? Length : Required;
         memset(Out, 0, WipeBytes);
-        *(ULONG*)(Out + 0) = 0;
-        *(ULONG*)(Out + 4) = Type;
-        *(ULONG*)(Out + 8) = DataOffset;
-        *(ULONG*)(Out + 12) = DataSize;
-        *(ULONG*)(Out + 16) = NameBytes;
+        WriteLe<ULONG>(Out + 0, static_cast<ULONG>(0));
+        WriteLe<ULONG>(Out + 4, static_cast<ULONG>(Type));
+        WriteLe<ULONG>(Out + 8, static_cast<ULONG>(DataOffset));
+        WriteLe<ULONG>(Out + 12, static_cast<ULONG>(DataSize));
+        WriteLe<ULONG>(Out + 16, static_cast<ULONG>(NameBytes));
         if (NameBytes > 0 && Length > 20u) {
             ULONG CopyName = (Length - 20u < NameBytes) ? (Length - 20u) : NameBytes;
             memcpy(Out + 20, ValName.c_str(), CopyName);
@@ -506,9 +507,9 @@ NTSTATUS FormatRegistryValueInfo(
         const ULONG Required = 12u + DataSize;
         if (NTSTATUS Pre = CheckTarget(12u, Required); Pre != 0) return Pre;
         ULONG CopyData = (Length - 12u < DataSize) ? (Length - 12u) : DataSize;
-        *(ULONG*)(Out + 0) = 0;
-        *(ULONG*)(Out + 4) = Type;
-        *(ULONG*)(Out + 8) = DataSize;
+        WriteLe<ULONG>(Out + 0, static_cast<ULONG>(0));
+        WriteLe<ULONG>(Out + 4, static_cast<ULONG>(Type));
+        WriteLe<ULONG>(Out + 8, static_cast<ULONG>(DataSize));
         if (Data && CopyData > 0) memcpy(Out + 12, Data, CopyData);
         return (Length < Required) ? (NTSTATUS)0x80000005L : 0;
     }
@@ -516,8 +517,8 @@ NTSTATUS FormatRegistryValueInfo(
         const ULONG Required = 8u + DataSize;
         if (NTSTATUS Pre = CheckTarget(8u, Required); Pre != 0) return Pre;
         ULONG CopyData = (Length - 8u < DataSize) ? (Length - 8u) : DataSize;
-        *(ULONG*)(Out + 0) = Type;
-        *(ULONG*)(Out + 4) = DataSize;
+        WriteLe<ULONG>(Out + 0, static_cast<ULONG>(Type));
+        WriteLe<ULONG>(Out + 4, static_cast<ULONG>(DataSize));
         if (Data && CopyData > 0) memcpy(Out + 8, Data, CopyData);
         return (Length < Required) ? (NTSTATUS)0x80000005L : 0;
     }
@@ -622,12 +623,12 @@ NTSTATUS h_NtQueryInformationProcess(
         if (ProcessInformationLength != kReq) return (NTSTATUS)0xC0000004L;
         if (!ProcessInformation) return (NTSTATUS)0xC0000005L;
         uint8_t Pbi[48] = {};
-        *(int32_t*)(Pbi + 0x00)  = 0x103;      // STILL_ACTIVE
-        *(uint64_t*)(Pbi + 0x08) = PebUc;      // Guest PEB VA (0 for System, guest user VA for synthetic procs)
-        *(uint64_t*)(Pbi + 0x10) = Affinity;   // AffinityMask matching GetVirtualProcessorCount()
-        *(int32_t*)(Pbi + 0x18)  = 8;          // BasePriority
-        *(uint64_t*)(Pbi + 0x20) = Pid;        // UniqueProcessId (never KEVLAR.exe host PID)
-        *(uint64_t*)(Pbi + 0x28) = ParentPid;  // InheritedFromUniqueProcessId
+        WriteLe<int32_t>(Pbi + 0x00, static_cast<int32_t>(0x103));      // STILL_ACTIVE
+        WriteLe<uint64_t>(Pbi + 0x08, static_cast<uint64_t>(PebUc));      // Guest PEB VA (0 for System, guest user VA for synthetic procs)
+        WriteLe<uint64_t>(Pbi + 0x10, static_cast<uint64_t>(Affinity));   // AffinityMask matching GetVirtualProcessorCount()
+        WriteLe<int32_t>(Pbi + 0x18, static_cast<int32_t>(8));          // BasePriority
+        WriteLe<uint64_t>(Pbi + 0x20, static_cast<uint64_t>(Pid));        // UniqueProcessId (never KEVLAR.exe host PID)
+        WriteLe<uint64_t>(Pbi + 0x28, static_cast<uint64_t>(ParentPid));  // InheritedFromUniqueProcessId
         return WriteOut(Pbi, kReq) ? 0 : (NTSTATUS)0xC0000005L;
     }
     case 0x01: { // ProcessQuotaLimits (88 bytes on x64)
@@ -642,10 +643,10 @@ NTSTATUS h_NtQueryInformationProcess(
         WriteRetLen(kReq);
         if (ProcessInformationLength < 80u) return (NTSTATUS)0xC0000004L;
         uint8_t Vm[88] = {};
-        *(uint64_t*)(Vm + 0x00) = 0x10000000ULL;
-        *(uint64_t*)(Vm + 0x08) = 0x08000000ULL;
-        *(uint64_t*)(Vm + 0x18) = 0x02000000ULL;
-        *(uint64_t*)(Vm + 0x20) = 0x01800000ULL;
+        WriteLe<uint64_t>(Vm + 0x00, static_cast<uint64_t>(0x10000000ULL));
+        WriteLe<uint64_t>(Vm + 0x08, static_cast<uint64_t>(0x08000000ULL));
+        WriteLe<uint64_t>(Vm + 0x18, static_cast<uint64_t>(0x02000000ULL));
+        WriteLe<uint64_t>(Vm + 0x20, static_cast<uint64_t>(0x01800000ULL));
         ULONG CopySz = (ProcessInformationLength >= 88u) ? 88u : 80u;
         WriteRetLen(CopySz);
         return WriteOut(Vm, CopySz) ? 0 : (NTSTATUS)0xC0000005L;
@@ -735,12 +736,12 @@ NTSTATUS h_NtQueryInformationProcess(
         if (ProcessInformationLength != kReq) return (NTSTATUS)0xC0000004L;
         uint8_t Sii[64] = {};
         uint64_t Base = (uint64_t)h_PsGetProcessSectionBaseAddress((void*)ProcUc);
-        *(uint64_t*)(Sii + 0x00) = Base + 0x1000ULL; // TransferAddress
-        *(uint64_t*)(Sii + 0x10) = 0x100000ULL;      // MaximumStackSize
-        *(uint64_t*)(Sii + 0x18) = 0x10000ULL;       // CommittedStackSize
-        *(uint32_t*)(Sii + 0x20) = (Pid <= 4ULL) ? 1u : 2u; // SubsystemType
-        *(uint16_t*)(Sii + 0x26) = 10u;              // MajorSubsystemVersion
-        *(uint16_t*)(Sii + 0x30) = (HostProc && OsLayout::GetProcessWoW64(HostProc)) ? 0x014Cu : 0x8664u;
+        WriteLe<uint64_t>(Sii + 0x00, static_cast<uint64_t>(Base + 0x1000ULL)); // TransferAddress
+        WriteLe<uint64_t>(Sii + 0x10, static_cast<uint64_t>(0x100000ULL));      // MaximumStackSize
+        WriteLe<uint64_t>(Sii + 0x18, static_cast<uint64_t>(0x10000ULL));       // CommittedStackSize
+        WriteLe<uint32_t>(Sii + 0x20, static_cast<uint32_t>((Pid <= 4ULL) ? 1u : 2u)); // SubsystemType
+        WriteLe<uint16_t>(Sii + 0x26, static_cast<uint16_t>(10u));              // MajorSubsystemVersion
+        WriteLe<uint16_t>(Sii + 0x30, static_cast<uint16_t>((HostProc && OsLayout::GetProcessWoW64(HostProc)) ? 0x014Cu : 0x8664u));
         return WriteOut(Sii, kReq) ? 0 : (NTSTATUS)0xC0000005L;
     }
     case 0x3D: { // ProcessProtectionInformation (PS_PROTECTION: 1 byte)
@@ -826,13 +827,13 @@ NTSTATUS h_NtQueryInformationThread(
         NTSTATUS ExitSt = ThrCtx
             ? (ThrCtx->Finished.load(std::memory_order_acquire) ? ThrCtx->ExitStatus : 0x103)
             : 0x103;
-        *(int32_t*)(Tbi + 0x00) = ExitSt;
-        *(uint64_t*)(Tbi + 0x08) = 0ULL; // TebBaseAddress (0 for system threads)
-        *(uint64_t*)(Tbi + 0x10) = Pid;  // ClientId.UniqueProcess
-        *(uint64_t*)(Tbi + 0x18) = Tid;  // ClientId.UniqueThread
-        *(uint64_t*)(Tbi + 0x20) = Affinity;
-        *(int32_t*)(Tbi + 0x28) = 9;     // Priority
-        *(int32_t*)(Tbi + 0x2C) = 8;     // BasePriority
+        WriteLe<int32_t>(Tbi + 0x00, static_cast<int32_t>(ExitSt));
+        WriteLe<uint64_t>(Tbi + 0x08, static_cast<uint64_t>(0ULL)); // TebBaseAddress (0 for system threads)
+        WriteLe<uint64_t>(Tbi + 0x10, static_cast<uint64_t>(Pid));  // ClientId.UniqueProcess
+        WriteLe<uint64_t>(Tbi + 0x18, static_cast<uint64_t>(Tid));  // ClientId.UniqueThread
+        WriteLe<uint64_t>(Tbi + 0x20, static_cast<uint64_t>(Affinity));
+        WriteLe<int32_t>(Tbi + 0x28, static_cast<int32_t>(9));     // Priority
+        WriteLe<int32_t>(Tbi + 0x2C, static_cast<int32_t>(8));     // BasePriority
         return WriteOut(Tbi, kReq) ? 0 : (NTSTATUS)0xC0000005L;
     }
     case 0x01: { // ThreadTimes (KERNEL_USER_TIMES: 32 bytes)

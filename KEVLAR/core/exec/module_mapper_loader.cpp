@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/loader/environment.h"
@@ -270,7 +271,7 @@ void UnicornEmu::ResolveDelayImports(PEFile* Module, uint64_t TargetBaseUc) {
 
         for (; IntRva + sizeof(uint64_t) <= ImgSize && IatRva + sizeof(uint64_t) <= ImgSize;
                IntRva += sizeof(uint64_t), IatRva += sizeof(uint64_t)) {
-            const uint64_t OrigVal = *(const uint64_t*)(UcHostBase + IntRva);
+            const uint64_t OrigVal = ReadLe<uint64_t>(UcHostBase + IntRva);
             if (OrigVal == 0) {
                 break;
             }
@@ -327,7 +328,7 @@ void UnicornEmu::ResolveDelayImports(PEFile* Module, uint64_t TargetBaseUc) {
             }
 
             if (ResolvedAddr) {
-                *(uint64_t*)(UcHostBase + IatRva) = ResolvedAddr;
+                WriteLe<uint64_t>(UcHostBase + IatRva, static_cast<uint64_t>(ResolvedAddr));
                 ResolvedCount++;
             }
         }
@@ -357,12 +358,12 @@ void UnicornEmu::InitImageLoadConfig(uint8_t* HostBase, uint64_t UcBase, uint64_
     if (!LcDir.VirtualAddress || (uint64_t)LcDir.VirtualAddress + sizeof(uint32_t) > ModSize) {
         return;
     }
-    const uint32_t LcSize = *(const uint32_t*)(HostBase + LcDir.VirtualAddress);
+    const uint32_t LcSize = ReadLe<uint32_t>(HostBase + LcDir.VirtualAddress);
     const uint64_t LcBase = LcDir.VirtualAddress;
 
     // SecurityCookie at +0x58
     if (LcSize >= 0x60u && LcBase + 0x60ULL <= ModSize) {
-        const uint64_t CookieVa = *(const uint64_t*)(HostBase + LcBase + 0x58ULL);
+        const uint64_t CookieVa = ReadLe<uint64_t>(HostBase + LcBase + 0x58ULL);
         if (CookieVa >= UcBase && CookieVa + 8ULL <= UcBase + ModSize) {
             auto* CookieSlot = (uint64_t*)(HostBase + (CookieVa - UcBase));
             uint64_t CurVal = *CookieSlot;
@@ -381,9 +382,9 @@ void UnicornEmu::InitImageLoadConfig(uint8_t* HostBase, uint64_t UcBase, uint64_
 
     // GuardCFCheckFunctionPointer at +0x70
     if (LcSize >= 0x78u && LcBase + 0x78ULL <= ModSize) {
-        const uint64_t CheckPtrVa = *(const uint64_t*)(HostBase + LcBase + 0x70ULL);
+        const uint64_t CheckPtrVa = ReadLe<uint64_t>(HostBase + LcBase + 0x70ULL);
         if (CheckPtrVa >= UcBase && CheckPtrVa + 8ULL <= UcBase + ModSize) {
-            *(uint64_t*)(HostBase + (CheckPtrVa - UcBase)) = CFG_CHECK_STUB_UC;
+            WriteLe<uint64_t>(HostBase + (CheckPtrVa - UcBase), static_cast<uint64_t>(CFG_CHECK_STUB_UC));
             Logger::Log("{GRN}InitImageLoadConfig: GuardCFCheckFunctionPointer at 0x%llx -> 0x%llx{RESET}\n",
                 (unsigned long long)CheckPtrVa, (unsigned long long)CFG_CHECK_STUB_UC);
         }
@@ -391,9 +392,9 @@ void UnicornEmu::InitImageLoadConfig(uint8_t* HostBase, uint64_t UcBase, uint64_
 
     // GuardCFDispatchFunctionPointer at +0x78
     if (LcSize >= 0x80u && LcBase + 0x80ULL <= ModSize) {
-        const uint64_t DispatchPtrVa = *(const uint64_t*)(HostBase + LcBase + 0x78ULL);
+        const uint64_t DispatchPtrVa = ReadLe<uint64_t>(HostBase + LcBase + 0x78ULL);
         if (DispatchPtrVa >= UcBase && DispatchPtrVa + 8ULL <= UcBase + ModSize) {
-            *(uint64_t*)(HostBase + (DispatchPtrVa - UcBase)) = CFG_DISPATCH_STUB_UC;
+            WriteLe<uint64_t>(HostBase + (DispatchPtrVa - UcBase), static_cast<uint64_t>(CFG_DISPATCH_STUB_UC));
             Logger::Log("{GRN}InitImageLoadConfig: GuardCFDispatchFunctionPointer at 0x%llx -> 0x%llx{RESET}\n",
                 (unsigned long long)DispatchPtrVa, (unsigned long long)CFG_DISPATCH_STUB_UC);
         }
@@ -547,15 +548,15 @@ void UnicornEmu::ResolveNtoskrnlIat(uc_engine* Uc) {
             uint64_t CurVal = 0;
             if (!UseDirectHost) {
                 if (uc_mem_read(Uc, NtosMod->UcBase + ThunkRva, &CurVal, sizeof(CurVal)) != UC_ERR_OK) {
-                    CurVal = *(uint64_t*)(HostBase + ThunkRva);
+                    CurVal = ReadLe<uint64_t>(HostBase + ThunkRva);
                 }
             } else {
-                CurVal = *(uint64_t*)(HostBase + ThunkRva);
+                CurVal = ReadLe<uint64_t>(HostBase + ThunkRva);
             }
             if (CurVal == 0) break;
 
             if (CurVal < 0xFFFF000000000000ULL) {
-                const uint64_t OrigVal = *(uint64_t*)(HostBase + OrigRva);
+                const uint64_t OrigVal = ReadLe<uint64_t>(HostBase + OrigRva);
                 std::string LookupName;
                 if (OrigVal & IMAGE_ORDINAL_FLAG64) {
                     LookupName = "#" + std::to_string((unsigned)IMAGE_ORDINAL64(OrigVal));
@@ -596,7 +597,7 @@ void UnicornEmu::ResolveNtoskrnlIat(uc_engine* Uc) {
                 }
 
                 if (ResolvedAddr) {
-                    *(uint64_t*)(HostBase + ThunkRva) = ResolvedAddr;
+                    WriteLe<uint64_t>(HostBase + ThunkRva, static_cast<uint64_t>(ResolvedAddr));
                     if (!UseDirectHost) {
                         uc_mem_write(Uc, NtosMod->UcBase + ThunkRva, &ResolvedAddr, sizeof(ResolvedAddr));
                     }

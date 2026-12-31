@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "nt_query.h"
 #include "api/io/io_device.h"
 #include "api/nt/nt_memory.h"
@@ -86,15 +87,15 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000004L;
             return true;
         }
-        *(uint32_t*)(FakeOutBuf + 0x04) = 156250u;     // TimerResolution (15.625 ms)
-        *(uint32_t*)(FakeOutBuf + 0x08) = 0x1000u;     // PageSize
-        *(uint32_t*)(FakeOutBuf + 0x0C) = 0x00400000u; // NumberOfPhysicalPages (16 GB)
-        *(uint32_t*)(FakeOutBuf + 0x10) = 1u;          // LowestPhysicalPageNumber
-        *(uint32_t*)(FakeOutBuf + 0x14) = 0x004AFFFFu; // HighestPhysicalPageNumber
-        *(uint32_t*)(FakeOutBuf + 0x18) = 0x10000u;    // AllocationGranularity
-        *(uint64_t*)(FakeOutBuf + 0x20) = 0x0000000000010000ULL;
-        *(uint64_t*)(FakeOutBuf + 0x28) = 0x00007FFFFFFEFFFFULL;
-        *(uint64_t*)(FakeOutBuf + 0x30) = Affinity;
+        WriteLe<uint32_t>(FakeOutBuf + 0x04, static_cast<uint32_t>(156250u));     // TimerResolution (15.625 ms)
+        WriteLe<uint32_t>(FakeOutBuf + 0x08, static_cast<uint32_t>(0x1000u));     // PageSize
+        WriteLe<uint32_t>(FakeOutBuf + 0x0C, static_cast<uint32_t>(0x00400000u)); // NumberOfPhysicalPages (16 GB)
+        WriteLe<uint32_t>(FakeOutBuf + 0x10, static_cast<uint32_t>(1u));          // LowestPhysicalPageNumber
+        WriteLe<uint32_t>(FakeOutBuf + 0x14, static_cast<uint32_t>(0x004AFFFFu)); // HighestPhysicalPageNumber
+        WriteLe<uint32_t>(FakeOutBuf + 0x18, static_cast<uint32_t>(0x10000u));    // AllocationGranularity
+        WriteLe<uint64_t>(FakeOutBuf + 0x20, static_cast<uint64_t>(0x0000000000010000ULL));
+        WriteLe<uint64_t>(FakeOutBuf + 0x28, static_cast<uint64_t>(0x00007FFFFFFEFFFFULL));
+        WriteLe<uint64_t>(FakeOutBuf + 0x30, static_cast<uint64_t>(Affinity));
         FakeOutBuf[0x38] = (uint8_t)ProcCount;
         WriteBuf(FakeOutBuf, kReq);
         OutStatus = 0;
@@ -108,11 +109,11 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000004L;
             return true;
         }
-        *(uint16_t*)(FakeOutBuf + 0x00) = 9u; // PROCESSOR_ARCHITECTURE_AMD64
-        *(uint16_t*)(FakeOutBuf + 0x02) = 6u;
-        *(uint16_t*)(FakeOutBuf + 0x04) = 0xB701u;
-        *(uint16_t*)(FakeOutBuf + 0x06) = (uint16_t)ProcCount;
-        *(uint32_t*)(FakeOutBuf + 0x08) = 0x2FFFBFFFu;
+        WriteLe<uint16_t>(FakeOutBuf + 0x00, static_cast<uint16_t>(9u)); // PROCESSOR_ARCHITECTURE_AMD64
+        WriteLe<uint16_t>(FakeOutBuf + 0x02, static_cast<uint16_t>(6u));
+        WriteLe<uint16_t>(FakeOutBuf + 0x04, static_cast<uint16_t>(0xB701u));
+        WriteLe<uint16_t>(FakeOutBuf + 0x06, static_cast<uint16_t>((uint16_t)ProcCount));
+        WriteLe<uint32_t>(FakeOutBuf + 0x08, static_cast<uint32_t>(0x2FFFBFFFu));
         WriteBuf(FakeOutBuf, kReq);
         OutStatus = 0;
         return true;
@@ -128,10 +129,10 @@ bool TryHandleSyntheticSysInfoQuery(
         }
         ULONG CopyLen = (SystemInformationLength < kFull) ? SystemInformationLength : kFull;
         int64_t Elapsed = ComputeVirtualElapsed100Ns();
-        *(int64_t*)(FakeOutBuf + 0x00) = Elapsed * (int64_t)ProcCount;
-        *(uint32_t*)(FakeOutBuf + 0x20) = 0x00300000u;
-        *(uint32_t*)(FakeOutBuf + 0x24) = 0x00100000u;
-        *(uint32_t*)(FakeOutBuf + 0x28) = 0x00500000u;
+        WriteLe<int64_t>(FakeOutBuf + 0x00, static_cast<int64_t>(Elapsed * (int64_t)ProcCount));
+        WriteLe<uint32_t>(FakeOutBuf + 0x20, static_cast<uint32_t>(0x00300000u));
+        WriteLe<uint32_t>(FakeOutBuf + 0x24, static_cast<uint32_t>(0x00100000u));
+        WriteLe<uint32_t>(FakeOutBuf + 0x28, static_cast<uint32_t>(0x00500000u));
         WriteRetLen(CopyLen);
         WriteBuf(FakeOutBuf, CopyLen);
         OutStatus = 0;
@@ -154,8 +155,8 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000005L;
             return true;
         }
-        *(int64_t*)(FakeOutBuf + 0x00) = GetBootSystemTime100Ns();
-        *(int64_t*)(FakeOutBuf + 0x08) = GetVirtualSystemTime100Ns();
+        WriteLe<int64_t>(FakeOutBuf + 0x00, static_cast<int64_t>(GetBootSystemTime100Ns()));
+        WriteLe<int64_t>(FakeOutBuf + 0x08, static_cast<int64_t>(GetVirtualSystemTime100Ns()));
         WriteRetLen(SystemInformationLength);
         WriteBuf(FakeOutBuf, SystemInformationLength);
         OutStatus = 0;
@@ -178,7 +179,7 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000004L;
             return true;
         }
-        *(uint32_t*)(FakeOutBuf + 0x00) = 1u; // NumberOfDisks
+        WriteLe<uint32_t>(FakeOutBuf + 0x00, static_cast<uint32_t>(1u)); // NumberOfDisks
         WriteBuf(FakeOutBuf, kReq);
         OutStatus = 0;
         return true;
@@ -200,12 +201,12 @@ bool TryHandleSyntheticSysInfoQuery(
         if (Elapsed < 100000LL) Elapsed = 100000LL;
         for (ULONG C = 0; C < FillCount; ++C) {
             uint8_t* Slot = PerfBuf.data() + C * 48u;
-            *(int64_t*)(Slot + 0x00) = (Elapsed * 3) / 4; // IdleTime
-            *(int64_t*)(Slot + 0x08) = Elapsed;           // KernelTime (includes IdleTime on Windows)
-            *(int64_t*)(Slot + 0x10) = Elapsed / 8;       // UserTime
-            *(int64_t*)(Slot + 0x18) = Elapsed / 64;      // DpcTime
-            *(int64_t*)(Slot + 0x20) = Elapsed / 128;     // InterruptTime
-            *(uint32_t*)(Slot + 0x28) = 1024u + C * 37u;  // InterruptCount
+            WriteLe<int64_t>(Slot + 0x00, static_cast<int64_t>((Elapsed * 3) / 4)); // IdleTime
+            WriteLe<int64_t>(Slot + 0x08, static_cast<int64_t>(Elapsed));           // KernelTime (includes IdleTime on Windows)
+            WriteLe<int64_t>(Slot + 0x10, static_cast<int64_t>(Elapsed / 8));       // UserTime
+            WriteLe<int64_t>(Slot + 0x18, static_cast<int64_t>(Elapsed / 64));      // DpcTime
+            WriteLe<int64_t>(Slot + 0x20, static_cast<int64_t>(Elapsed / 128));     // InterruptTime
+            WriteLe<uint32_t>(Slot + 0x28, static_cast<uint32_t>(1024u + C * 37u));  // InterruptCount
         }
         WriteBuf(PerfBuf.data(), OutBytes);
         OutStatus = 0;
@@ -257,12 +258,12 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000004L;
             return true;
         }
-        *(uint64_t*)(FakeOutBuf + 0x00) = Affinity; // ProcessorMask
-        *(uint32_t*)(FakeOutBuf + 0x08) = 0u;       // RelationProcessorCore
+        WriteLe<uint64_t>(FakeOutBuf + 0x00, static_cast<uint64_t>(Affinity)); // ProcessorMask
+        WriteLe<uint32_t>(FakeOutBuf + 0x08, static_cast<uint32_t>(0u));       // RelationProcessorCore
         FakeOutBuf[0x10] = 1u;                      // Flags = LTP_PC_SMT
-        *(uint64_t*)(FakeOutBuf + 0x20) = Affinity; // ProcessorMask
-        *(uint32_t*)(FakeOutBuf + 0x28) = 1u;       // RelationNumaNode
-        *(uint32_t*)(FakeOutBuf + 0x30) = 0u;       // NodeNumber = 0
+        WriteLe<uint64_t>(FakeOutBuf + 0x20, static_cast<uint64_t>(Affinity)); // ProcessorMask
+        WriteLe<uint32_t>(FakeOutBuf + 0x28, static_cast<uint32_t>(1u));       // RelationNumaNode
+        WriteLe<uint32_t>(FakeOutBuf + 0x30, static_cast<uint32_t>(0u));       // NodeNumber = 0
         WriteBuf(FakeOutBuf, kReq);
         OutStatus = 0;
         return true;
@@ -400,12 +401,12 @@ bool TryHandleSyntheticSysInfoQuery(
             gBootEnvLocalBuf = (void*)0xFFFFF80200180000ULL;
             gBootEnvCallerRva = CallerRva;
         }
-        *(uint32_t*)(FakeOutBuf + 0x00) = 0x5A3F9EB2;
-        *(uint32_t*)(FakeOutBuf + 0x04) = 0x428B4E1D;
-        *(uint32_t*)(FakeOutBuf + 0x08) = 0x5FB8A42C;
-        *(uint32_t*)(FakeOutBuf + 0x0C) = 0x45678B1F;
-        *(uint32_t*)(FakeOutBuf + 0x10) = 0x02;
-        *(uint64_t*)(FakeOutBuf + 0x18) = 0x0000000000000001ULL;
+        WriteLe<uint32_t>(FakeOutBuf + 0x00, static_cast<uint32_t>(0x5A3F9EB2));
+        WriteLe<uint32_t>(FakeOutBuf + 0x04, static_cast<uint32_t>(0x428B4E1D));
+        WriteLe<uint32_t>(FakeOutBuf + 0x08, static_cast<uint32_t>(0x5FB8A42C));
+        WriteLe<uint32_t>(FakeOutBuf + 0x0C, static_cast<uint32_t>(0x45678B1F));
+        WriteLe<uint32_t>(FakeOutBuf + 0x10, static_cast<uint32_t>(0x02));
+        WriteLe<uint64_t>(FakeOutBuf + 0x18, static_cast<uint64_t>(0x0000000000000001ULL));
         WriteBuf(FakeOutBuf, 0x20);
         Logger::Log("  {MAG}NtQuerySystemInformation class={WHT}0x5A{MAG} -> UEFI(2) BootFlags=0x1 {MAG}caller=drv+0x%llx{RESET}\n", CallerRva);
         if (DIAG_IS_ENABLED()) {
@@ -462,8 +463,8 @@ bool TryHandleSyntheticSysInfoQuery(
             OutStatus = (NTSTATUS)0xC0000004;
             return true;
         }
-        *(uint32_t*)(FakeOutBuf + 0x00) = 8u;
-        *(uint32_t*)(FakeOutBuf + 0x04) = 0x00000401u;
+        WriteLe<uint32_t>(FakeOutBuf + 0x00, static_cast<uint32_t>(8u));
+        WriteLe<uint32_t>(FakeOutBuf + 0x04, static_cast<uint32_t>(0x00000401u));
         WriteBuf(FakeOutBuf, kReq);
         Logger::Log("  {MAG}NtQuerySystemInformation class={WHT}0x67{MAG} -> CodeIntegrityOptions=0x00000401 {MAG}caller=drv+0x%llx{RESET}\n", CallerRva);
         OutStatus = 0;
@@ -491,7 +492,7 @@ NTSTATUS h_NtQueryInformationFile(HANDLE FileHandle, PVOID IoStatusBlock, PVOID 
                 St = HostInfo ? (NTSTATUS)0xC0000004L : STATUS_INVALID_PARAMETER;
             } else {
                 memset(HostInfo, 0, 24u);
-                *(ULONG*)(HostInfo + 16) = 1u; // NumberOfLinks
+                WriteLe<ULONG>(HostInfo + 16, static_cast<ULONG>(1u)); // NumberOfLinks
                 St = STATUS_SUCCESS;
                 InfoBytes = 24u;
             }
@@ -648,12 +649,12 @@ NTSTATUS h_ZwQueryValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, KEY_VALU
         BYTE* DataPtr = nullptr;
         BYTE* Out = (BYTE*)HostKvi;
         if (KeyValueInformationClass == KeyValuePartialInformation && Length >= 12) {
-            ValType = *(const ULONG*)(Out + 4); DataLen = *(const ULONG*)(Out + 8);
+            ValType = ReadLe<ULONG>(Out + 4); DataLen = ReadLe<ULONG>(Out + 8);
             if (DataLen <= Length - 12) DataPtr = Out + 12;
         } else if (KeyValueInformationClass == KeyValueFullInformation && Length >= 20) {
-            ValType = *(const ULONG*)(Out + 4);
-            ULONG DataOff = *(const ULONG*)(Out + 8);
-            DataLen = *(const ULONG*)(Out + 12);
+            ValType = ReadLe<ULONG>(Out + 4);
+            ULONG DataOff = ReadLe<ULONG>(Out + 8);
+            DataLen = ReadLe<ULONG>(Out + 12);
             if (DataOff < Length && DataLen <= Length - DataOff) DataPtr = Out + DataOff;
         }
         if ((ValType == 1 || ValType == 2 || ValType == 7) && DataPtr && DataLen >= 8) {

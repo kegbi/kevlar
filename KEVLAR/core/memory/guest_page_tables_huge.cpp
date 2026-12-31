@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "core/memory/guest_page_tables_internal.h"
 #include <algorithm>
 #include <cstring>
@@ -454,7 +455,7 @@ void ApplySelfRefWriteThroughBuffer(uc_engine* Uc, uint64_t SelfVa, const void* 
                         PopulatePtFrameRangeLocked(PtIt->second, PtIt->second.ChunkVaBase, PtIt->second.ChunkVaBase + 0x200000ULL);
                     }
                     if (const auto* Leaf = (const uint8_t*)ProcessVmManager::LookupRegisteredPhysPageHostNoSync(CurPa)) {
-                        CurEntry = *(const uint64_t*)(Leaf + (SlotVa & 0xFF8ULL));
+                        CurEntry = ReadLe<uint64_t>(Leaf + (SlotVa & 0xFF8ULL));
                         Resolved = true;
                     }
                 }

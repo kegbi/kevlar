@@ -74,8 +74,8 @@ void BuildAtaIdentify512(uint8_t Out[512]) {
 
 void BuildNvmeIdentifyCtrl4096(uint8_t Out[4096]) {
     memset(Out, 0, 4096);
-    *(uint16_t*)(Out + 0) = 0x144Du; // Samsung PCI VID
-    *(uint16_t*)(Out + 2) = 0x144Du; // SSVID
+    WriteLe<uint16_t>(Out + 0, static_cast<uint16_t>(0x144Du)); // Samsung PCI VID
+    WriteLe<uint16_t>(Out + 2, static_cast<uint16_t>(0x144Du)); // SSVID
     memset(Out + 4, ' ', 20);
     memcpy(Out + 4, kSerial, (std::min)(strlen(kSerial), (size_t)20));
     memset(Out + 24, ' ', 40);
@@ -83,8 +83,8 @@ void BuildNvmeIdentifyCtrl4096(uint8_t Out[4096]) {
     memset(Out + 64, ' ', 8);
     memcpy(Out + 64, kRevision, (std::min)(strlen(kRevision), (size_t)8));
     Out[77] = 6u; // MDTS
-    *(uint32_t*)(Out + 80) = 0x00010300u; // NVMe 1.3
-    *(uint32_t*)(Out + 516) = 1u; // NN = 1 namespace
+    WriteLe<uint32_t>(Out + 80, static_cast<uint32_t>(0x00010300u)); // NVMe 1.3
+    WriteLe<uint32_t>(Out + 516, static_cast<uint32_t>(1u)); // NN = 1 namespace
 }
 
 bool ParsePhysicalDiskIndex(const wchar_t* NtPath, uint32_t& OutIndex) {
@@ -158,15 +158,15 @@ NTSTATUS HandleStorageQueryProperty(const std::vector<uint8_t>& In, std::vector<
         const uint32_t SerialOff = RevOff + (uint32_t)RevLen;
         const uint32_t Total = SerialOff + (uint32_t)SerialLen;
         OutPayload.assign(Total, 0);
-        *(uint32_t*)(OutPayload.data() + 0) = 40u;       // Version
-        *(uint32_t*)(OutPayload.data() + 4) = Total;     // Size
+        WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(40u));       // Version
+        WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(Total));     // Size
         OutPayload[8] = 0u;                              // DeviceType = DIRECT_ACCESS_DEVICE
         OutPayload[11] = 1u;                             // CommandQueueing
-        *(uint32_t*)(OutPayload.data() + 12) = VendorOff;
-        *(uint32_t*)(OutPayload.data() + 16) = ProdOff;
-        *(uint32_t*)(OutPayload.data() + 20) = RevOff;
-        *(uint32_t*)(OutPayload.data() + 24) = SerialOff;
-        *(uint32_t*)(OutPayload.data() + 28) = 0x11u;    // BusTypeNvme
+        WriteLe<uint32_t>(OutPayload.data() + 12, static_cast<uint32_t>(VendorOff));
+        WriteLe<uint32_t>(OutPayload.data() + 16, static_cast<uint32_t>(ProdOff));
+        WriteLe<uint32_t>(OutPayload.data() + 20, static_cast<uint32_t>(RevOff));
+        WriteLe<uint32_t>(OutPayload.data() + 24, static_cast<uint32_t>(SerialOff));
+        WriteLe<uint32_t>(OutPayload.data() + 28, static_cast<uint32_t>(0x11u));    // BusTypeNvme
         memcpy(OutPayload.data() + VendorOff, kVendorId, VendorLen);
         memcpy(OutPayload.data() + ProdOff, kProductId, ProdLen);
         memcpy(OutPayload.data() + RevOff, kRevision, RevLen);
@@ -175,11 +175,11 @@ NTSTATUS HandleStorageQueryProperty(const std::vector<uint8_t>& In, std::vector<
     }
     if (PropId == 1u /*StorageAdapterProperty*/) {
         OutPayload.assign(32u, 0);
-        *(uint32_t*)(OutPayload.data() + 0) = 32u;
-        *(uint32_t*)(OutPayload.data() + 4) = 32u;
-        *(uint32_t*)(OutPayload.data() + 8) = 0x100000u; // MaxTransferLength (1 MiB)
-        *(uint32_t*)(OutPayload.data() + 12) = 256u;     // MaxPhysicalPages
-        *(uint32_t*)(OutPayload.data() + 16) = 3u;       // AlignmentMask
+        WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(32u));
+        WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(32u));
+        WriteLe<uint32_t>(OutPayload.data() + 8, static_cast<uint32_t>(0x100000u)); // MaxTransferLength (1 MiB)
+        WriteLe<uint32_t>(OutPayload.data() + 12, static_cast<uint32_t>(256u));     // MaxPhysicalPages
+        WriteLe<uint32_t>(OutPayload.data() + 16, static_cast<uint32_t>(3u));       // AlignmentMask
         OutPayload[22] = 1u;                             // CommandQueueing
         OutPayload[25] = 0x11u;                          // BusTypeNvme
         return STATUS_SUCCESS;
@@ -188,27 +188,27 @@ NTSTATUS HandleStorageQueryProperty(const std::vector<uint8_t>& In, std::vector<
         static const uint8_t kNguid[16] = { 0x00, 0x25, 0x38, 0xB8, 0x11, 0x40, 0x5A, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
         const uint32_t Total = 12u + 16u + 16u;
         OutPayload.assign(Total, 0);
-        *(uint32_t*)(OutPayload.data() + 0) = 12u;
-        *(uint32_t*)(OutPayload.data() + 4) = Total;
-        *(uint32_t*)(OutPayload.data() + 8) = 1u; // NumberOfIdentifiers
-        *(uint32_t*)(OutPayload.data() + 12) = 1u; // CodeSetBinary
-        *(uint32_t*)(OutPayload.data() + 16) = 2u; // TypeEUI64
-        *(uint16_t*)(OutPayload.data() + 20) = 16u;
-        *(uint16_t*)(OutPayload.data() + 22) = 28u;
-        *(uint32_t*)(OutPayload.data() + 24) = 1u; // AssociationDevice
+        WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(12u));
+        WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(Total));
+        WriteLe<uint32_t>(OutPayload.data() + 8, static_cast<uint32_t>(1u)); // NumberOfIdentifiers
+        WriteLe<uint32_t>(OutPayload.data() + 12, static_cast<uint32_t>(1u)); // CodeSetBinary
+        WriteLe<uint32_t>(OutPayload.data() + 16, static_cast<uint32_t>(2u)); // TypeEUI64
+        WriteLe<uint16_t>(OutPayload.data() + 20, static_cast<uint16_t>(16u));
+        WriteLe<uint16_t>(OutPayload.data() + 22, static_cast<uint16_t>(28u));
+        WriteLe<uint32_t>(OutPayload.data() + 24, static_cast<uint32_t>(1u)); // AssociationDevice
         memcpy(OutPayload.data() + 28, kNguid, sizeof(kNguid));
         return STATUS_SUCCESS;
     }
     if (PropId == 7u /*StorageDeviceSeekPenaltyProperty*/) {
         OutPayload.assign(8u, 0);
-        *(uint32_t*)(OutPayload.data() + 0) = 8u;
-        *(uint32_t*)(OutPayload.data() + 4) = 8u;
+        WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(8u));
+        WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(8u));
         return STATUS_SUCCESS;
     }
     if (PropId == 8u /*StorageDeviceTrimProperty*/) {
         OutPayload.assign(12u, 0);
-        *(uint32_t*)(OutPayload.data() + 0) = 12u;
-        *(uint32_t*)(OutPayload.data() + 4) = 12u;
+        WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(12u));
+        WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(12u));
         OutPayload[8] = 1u; // TrimEnabled
         return STATUS_SUCCESS;
     }
@@ -220,12 +220,12 @@ NTSTATUS HandleStorageQueryProperty(const std::vector<uint8_t>& In, std::vector<
             const uint32_t HdrSz = 48u;
             const uint32_t DataSz = 4096u;
             OutPayload.assign(HdrSz + DataSz, 0);
-            *(uint32_t*)(OutPayload.data() + 0) = HdrSz;
-            *(uint32_t*)(OutPayload.data() + 4) = HdrSz + DataSz;
-            *(uint32_t*)(OutPayload.data() + 8) = 3u;
-            *(uint32_t*)(OutPayload.data() + 12) = 1u;
-            *(uint32_t*)(OutPayload.data() + 24) = 40u;     // ProtocolDataOffset from ProtocolData
-            *(uint32_t*)(OutPayload.data() + 28) = DataSz;
+            WriteLe<uint32_t>(OutPayload.data() + 0, static_cast<uint32_t>(HdrSz));
+            WriteLe<uint32_t>(OutPayload.data() + 4, static_cast<uint32_t>(HdrSz + DataSz));
+            WriteLe<uint32_t>(OutPayload.data() + 8, static_cast<uint32_t>(3u));
+            WriteLe<uint32_t>(OutPayload.data() + 12, static_cast<uint32_t>(1u));
+            WriteLe<uint32_t>(OutPayload.data() + 24, static_cast<uint32_t>(40u));     // ProtocolDataOffset from ProtocolData
+            WriteLe<uint32_t>(OutPayload.data() + 28, static_cast<uint32_t>(DataSz));
             BuildNvmeIdentifyCtrl4096(OutPayload.data() + HdrSz);
             return STATUS_SUCCESS;
         }
@@ -236,11 +236,11 @@ NTSTATUS HandleStorageQueryProperty(const std::vector<uint8_t>& In, std::vector<
 void BuildDiskGeometry(uint8_t Out[24]) {
     memset(Out, 0, 24);
     uint64_t Cyl = kSyntheticDiskSizeBytes / (255ULL * 63ULL * kSectorSize);
-    *(uint64_t*)(Out + 0) = Cyl;
-    *(uint32_t*)(Out + 8) = 12u; // FixedMedia
-    *(uint32_t*)(Out + 12) = 255u;
-    *(uint32_t*)(Out + 16) = 63u;
-    *(uint32_t*)(Out + 20) = kSectorSize;
+    WriteLe<uint64_t>(Out + 0, static_cast<uint64_t>(Cyl));
+    WriteLe<uint32_t>(Out + 8, static_cast<uint32_t>(12u)); // FixedMedia
+    WriteLe<uint32_t>(Out + 12, static_cast<uint32_t>(255u));
+    WriteLe<uint32_t>(Out + 16, static_cast<uint32_t>(63u));
+    WriteLe<uint32_t>(Out + 20, static_cast<uint32_t>(kSectorSize));
 }
 
 } // namespace
@@ -321,7 +321,7 @@ NTSTATUS IoStorage::DispatchIoctl(
         break;
     case 0x002D1080u: // IOCTL_STORAGE_GET_DEVICE_NUMBER
         Out.assign(12u, 0);
-        *(uint32_t*)(Out.data() + 0) = 7u; // FILE_DEVICE_DISK
+        WriteLe<uint32_t>(Out.data() + 0, static_cast<uint32_t>(7u)); // FILE_DEVICE_DISK
         St = STATUS_SUCCESS;
         break;
     case 0x00070000u: // IOCTL_DISK_GET_DRIVE_GEOMETRY
@@ -332,28 +332,28 @@ NTSTATUS IoStorage::DispatchIoctl(
     case 0x000700A0u: // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX
         Out.assign(40u, 0);
         BuildDiskGeometry(Out.data());
-        *(uint64_t*)(Out.data() + 24) = kSyntheticDiskSizeBytes;
+        WriteLe<uint64_t>(Out.data() + 24, static_cast<uint64_t>(kSyntheticDiskSizeBytes));
         St = STATUS_SUCCESS;
         break;
     case 0x0007405Cu: // IOCTL_DISK_GET_LENGTH_INFO
         Out.assign(8u, 0);
-        *(uint64_t*)(Out.data() + 0) = kSyntheticDiskSizeBytes;
+        WriteLe<uint64_t>(Out.data() + 0, static_cast<uint64_t>(kSyntheticDiskSizeBytes));
         St = STATUS_SUCCESS;
         break;
     case 0x00070050u: { // IOCTL_DISK_GET_DRIVE_LAYOUT_EX (GPT)
         const uint32_t Total = 48u + 144u;
         Out.assign(Total, 0);
-        *(uint32_t*)(Out.data() + 0) = 1u; // PARTITION_STYLE_GPT
-        *(uint32_t*)(Out.data() + 4) = 1u; // PartitionCount
+        WriteLe<uint32_t>(Out.data() + 0, static_cast<uint32_t>(1u)); // PARTITION_STYLE_GPT
+        WriteLe<uint32_t>(Out.data() + 4, static_cast<uint32_t>(1u)); // PartitionCount
         const uint8_t DiskGuid[16] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x48, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01 };
         memcpy(Out.data() + 8, DiskGuid, 16);
-        *(uint64_t*)(Out.data() + 24) = 0x4400ULL;
-        *(uint64_t*)(Out.data() + 32) = kSyntheticDiskSizeBytes - 0x8800ULL;
-        *(uint32_t*)(Out.data() + 40) = 128u;
-        *(uint32_t*)(Out.data() + 48) = 1u; // GPT partition entry
-        *(uint64_t*)(Out.data() + 56) = 0x100000ULL;
-        *(uint64_t*)(Out.data() + 64) = kSyntheticDiskSizeBytes - 0x200000ULL;
-        *(uint32_t*)(Out.data() + 72) = 1u;
+        WriteLe<uint64_t>(Out.data() + 24, static_cast<uint64_t>(0x4400ULL));
+        WriteLe<uint64_t>(Out.data() + 32, static_cast<uint64_t>(kSyntheticDiskSizeBytes - 0x8800ULL));
+        WriteLe<uint32_t>(Out.data() + 40, static_cast<uint32_t>(128u));
+        WriteLe<uint32_t>(Out.data() + 48, static_cast<uint32_t>(1u)); // GPT partition entry
+        WriteLe<uint64_t>(Out.data() + 56, static_cast<uint64_t>(0x100000ULL));
+        WriteLe<uint64_t>(Out.data() + 64, static_cast<uint64_t>(kSyntheticDiskSizeBytes - 0x200000ULL));
+        WriteLe<uint32_t>(Out.data() + 72, static_cast<uint32_t>(1u));
         St = STATUS_SUCCESS;
         break;
     }
@@ -362,12 +362,12 @@ NTSTATUS IoStorage::DispatchIoctl(
         Out[0] = 1u; // bVersion
         Out[1] = 1u; // bRevision
         Out[3] = 1u; // bIDEDeviceMap
-        *(uint32_t*)(Out.data() + 4) = 7u; // fCapabilities
+        WriteLe<uint32_t>(Out.data() + 4, static_cast<uint32_t>(7u)); // fCapabilities
         St = STATUS_SUCCESS;
         break;
     case 0x0007C088u: // SMART_RCV_DRIVE_DATA
         Out.assign(16u + 512u, 0);
-        *(uint32_t*)(Out.data() + 0) = 512u; // cBufferSize
+        WriteLe<uint32_t>(Out.data() + 0, static_cast<uint32_t>(512u)); // cBufferSize
         BuildAtaIdentify512(Out.data() + 16u);
         St = STATUS_SUCCESS;
         break;

@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "api/ps/ps_notify.h"
 #include "api/ps/ps_process.h"
 #include "api/nt/nt_memory.h"
@@ -160,14 +161,14 @@ uint64_t AllocateDefaultCreateNotifyInfo(uc_engine* Uc, uint64_t ParentPid, cons
     CmdUs->Buffer = (PWSTR)CmdStrUc;
     if (CmdBytes > 0) memcpy(Host + (CmdStrUc - BufUc), CmdStr.data(), CmdBytes);
 
-    *(uint64_t*)(Host + 0x00) = 0x48ULL;      // Size
-    *(uint32_t*)(Host + 0x08) = 1u;           // Flags (FileOpenNameAvailable)
-    *(uint64_t*)(Host + 0x10) = ParentPid;    // ParentProcessId
-    *(uint64_t*)(Host + 0x18) = ParentPid;    // CreatingThreadId.UniqueProcess
-    *(uint64_t*)(Host + 0x20) = 8ULL;         // CreatingThreadId.UniqueThread
-    *(uint64_t*)(Host + 0x30) = ImgUsUc;      // ImageFileName
-    *(uint64_t*)(Host + 0x38) = CmdUsUc;      // CommandLine
-    *(int32_t*)(Host + 0x40)  = 0;            // CreationStatus = STATUS_SUCCESS
+    WriteLe<uint64_t>(Host + 0x00, static_cast<uint64_t>(0x48ULL));      // Size
+    WriteLe<uint32_t>(Host + 0x08, static_cast<uint32_t>(1u));           // Flags (FileOpenNameAvailable)
+    WriteLe<uint64_t>(Host + 0x10, static_cast<uint64_t>(ParentPid));    // ParentProcessId
+    WriteLe<uint64_t>(Host + 0x18, static_cast<uint64_t>(ParentPid));    // CreatingThreadId.UniqueProcess
+    WriteLe<uint64_t>(Host + 0x20, static_cast<uint64_t>(8ULL));         // CreatingThreadId.UniqueThread
+    WriteLe<uint64_t>(Host + 0x30, static_cast<uint64_t>(ImgUsUc));      // ImageFileName
+    WriteLe<uint64_t>(Host + 0x38, static_cast<uint64_t>(CmdUsUc));      // CommandLine
+    WriteLe<int32_t>(Host + 0x40, static_cast<int32_t>(0));            // CreationStatus = STATUS_SUCCESS
     return BufUc;
 }
 
@@ -245,7 +246,7 @@ NTSTATUS DispatchProcessNotify(
                 0 /*PASSIVE_LEVEL*/);
             if (Create && EffInfoUc) {
                 if (const auto* HostInfo = (const uint8_t*)UnicornMem::UcToHost(EffInfoUc)) {
-                    NTSTATUS CreationSt = *(const int32_t*)(HostInfo + 0x40);
+                    NTSTATUS CreationSt = ReadLe<int32_t>(HostInfo + 0x40);
                     if (CreationSt < 0) {
                         Logger::Log("{YEL}\tPsCreateProcessNotifyRoutineEx(0x%llx) vetoed PID %llu with 0x%08x{RESET}\n",
                             Entry.RoutineUc, Pid, (uint32_t)CreationSt);
@@ -359,11 +360,11 @@ void DispatchLoadImageNotify(
     const uint64_t NameBufUc = BufUc + 0x50u;
 
     uint32_t Props = SystemModeImage ? 0x100u /*ImageModeSystem*/ : 0u;
-    *(uint32_t*)(Host + 0x00) = Props;
-    *(uint64_t*)(Host + 0x08) = ImageBase;
-    *(uint32_t*)(Host + 0x10) = 0u;
-    *(uint64_t*)(Host + 0x18) = ImageSize;
-    *(uint32_t*)(Host + 0x20) = 0u;
+    WriteLe<uint32_t>(Host + 0x00, static_cast<uint32_t>(Props));
+    WriteLe<uint64_t>(Host + 0x08, static_cast<uint64_t>(ImageBase));
+    WriteLe<uint32_t>(Host + 0x10, static_cast<uint32_t>(0u));
+    WriteLe<uint64_t>(Host + 0x18, static_cast<uint64_t>(ImageSize));
+    WriteLe<uint32_t>(Host + 0x20, static_cast<uint32_t>(0u));
 
     auto* Us = (UNICODE_STRING*)(Host + 0x40u);
     Us->Length = (USHORT)StrBytes;

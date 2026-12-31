@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "host/providers/ntoskrnl_provider.h"
 #include "host/providers/static_export_provider.h"
 #include "host/providers/provider.h"
@@ -147,57 +148,57 @@ static uint64_t h_HalAcpiGetTableEx(uint64_t Arg0, uint64_t Arg1, uint64_t Arg2,
         Tbl.assign(72u, 0u);
         Tbl[36] = 38u; // HostAddressWidth (39-bit)
         Tbl[37] = 1u;  // Flags: INTR_REMAP
-        *(uint16_t*)(Tbl.data() + 48) = 0u;
-        *(uint16_t*)(Tbl.data() + 50) = 24u;
+        WriteLe<uint16_t>(Tbl.data() + 48, static_cast<uint16_t>(0u));
+        WriteLe<uint16_t>(Tbl.data() + 50, static_cast<uint16_t>(24u));
         Tbl[52] = 1u;
-        *(uint16_t*)(Tbl.data() + 54) = 0u;
-        *(uint64_t*)(Tbl.data() + 56) = 0xFED90000ULL;
+        WriteLe<uint16_t>(Tbl.data() + 54, static_cast<uint16_t>(0u));
+        WriteLe<uint64_t>(Tbl.data() + 56, static_cast<uint64_t>(0xFED90000ULL));
     } else if (Sig == 0x53525649u) { // 'IVRS' (AMD-Vi)
         Tbl.assign(48u, 0u);
-        *(uint32_t*)(Tbl.data() + 36) = 0x00203043u;
+        WriteLe<uint32_t>(Tbl.data() + 36, static_cast<uint32_t>(0x00203043u));
     } else if (Sig == 0x324D5054u) { // 'TPM2'
         Tbl.assign(52u, 0u);
-        *(uint64_t*)(Tbl.data() + 40) = 0xFED40040ULL;
-        *(uint32_t*)(Tbl.data() + 48) = 7u;
+        WriteLe<uint64_t>(Tbl.data() + 40, static_cast<uint64_t>(0xFED40040ULL));
+        WriteLe<uint32_t>(Tbl.data() + 48, static_cast<uint32_t>(7u));
     } else if (Sig == 0x43495041u) { // 'APIC' (MADT)
         Tbl.assign(44u + CpuCnt * 8u + 12u, 0u);
-        *(uint32_t*)(Tbl.data() + 36) = 0xFEE00000u; // LocalApicAddress
-        *(uint32_t*)(Tbl.data() + 40) = 1u;          // PCAT_COMPAT
+        WriteLe<uint32_t>(Tbl.data() + 36, static_cast<uint32_t>(0xFEE00000u)); // LocalApicAddress
+        WriteLe<uint32_t>(Tbl.data() + 40, static_cast<uint32_t>(1u));          // PCAT_COMPAT
         size_t Off = 44u;
         for (uint32_t C = 0; C < CpuCnt; ++C) {
             Tbl[Off + 0] = 0u; // Processor Local APIC
             Tbl[Off + 1] = 8u;
             Tbl[Off + 2] = (uint8_t)C;
             Tbl[Off + 3] = (uint8_t)C;
-            *(uint32_t*)(Tbl.data() + Off + 4) = 1u; // Enabled
+            WriteLe<uint32_t>(Tbl.data() + Off + 4, static_cast<uint32_t>(1u)); // Enabled
             Off += 8u;
         }
         Tbl[Off + 0] = 1u; Tbl[Off + 1] = 12u;
-        *(uint32_t*)(Tbl.data() + Off + 4) = 0xFEC00000u; // IoApicAddress
+        WriteLe<uint32_t>(Tbl.data() + Off + 4, static_cast<uint32_t>(0xFEC00000u)); // IoApicAddress
     } else if (Sig == 0x54455048u) { // 'HPET'
         Tbl.assign(56u, 0u);
-        *(uint32_t*)(Tbl.data() + 36) = 0x8086A201u; // EventTimerBlockId
+        WriteLe<uint32_t>(Tbl.data() + 36, static_cast<uint32_t>(0x8086A201u)); // EventTimerBlockId
         Tbl[40] = 0u;                                // AddressSpaceId (SystemMemory)
         Tbl[41] = 64u;                               // RegisterBitWidth
         Tbl[42] = 0u;                                // RegisterBitOffset
         Tbl[43] = 0u;                                // AccessSize
-        *(uint64_t*)(Tbl.data() + 44) = 0xFED00000ULL; // BaseAddress
+        WriteLe<uint64_t>(Tbl.data() + 44, static_cast<uint64_t>(0xFED00000ULL)); // BaseAddress
         Tbl[52] = 0u;                                // HpetNumber
-        *(uint16_t*)(Tbl.data() + 53) = 0x0080u;     // MinimumClockTick
+        WriteLe<uint16_t>(Tbl.data() + 53, static_cast<uint16_t>(0x0080u));     // MinimumClockTick
     } else { // 'MCFG'
         Tbl.assign(60u, 0u);
-        *(uint64_t*)(Tbl.data() + 44) = 0xE0000000ULL;
+        WriteLe<uint64_t>(Tbl.data() + 44, static_cast<uint64_t>(0xE0000000ULL));
         Tbl[55] = 0xFFu;
     }
 
-    *(uint32_t*)(Tbl.data() + 0) = Sig;
-    *(uint32_t*)(Tbl.data() + 4) = (uint32_t)Tbl.size();
+    WriteLe<uint32_t>(Tbl.data() + 0, static_cast<uint32_t>(Sig));
+    WriteLe<uint32_t>(Tbl.data() + 4, static_cast<uint32_t>((uint32_t)Tbl.size()));
     Tbl[8] = 1u;
     memcpy(Tbl.data() + 10, "ALASKA", 6);
     memcpy(Tbl.data() + 16, "A M I   ", 8);
-    *(uint32_t*)(Tbl.data() + 24) = 0x01072009u;
-    *(uint32_t*)(Tbl.data() + 28) = 0x20494D41u;
-    *(uint32_t*)(Tbl.data() + 32) = 0x00010013u;
+    WriteLe<uint32_t>(Tbl.data() + 24, static_cast<uint32_t>(0x01072009u));
+    WriteLe<uint32_t>(Tbl.data() + 28, static_cast<uint32_t>(0x20494D41u));
+    WriteLe<uint32_t>(Tbl.data() + 32, static_cast<uint32_t>(0x00010013u));
     Tbl[9] = 0u;
     uint8_t Sum = 0u;
     for (uint8_t B : Tbl) Sum = (uint8_t)(Sum + B);
@@ -234,13 +235,13 @@ static uint64_t h_GetIfTable2(uint64_t OutTablePtr) {
         return 0xC0000001ULL;
     }
     memset(Buf, 0, kTableBytes);
-    *(uint32_t*)(Buf + 0x00) = 1u; // NumEntries = 1
+    WriteLe<uint32_t>(Buf + 0x00, static_cast<uint32_t>(1u)); // NumEntries = 1
     uint8_t* Row = Buf + 0x08;     // MIB_IF_ROW2 (0x548 B)
-    *(uint64_t*)(Row + 0x000) = (6ULL << 48) | (1ULL << 24);
-    *(uint32_t*)(Row + 0x008) = 1u;
-    *(uint32_t*)(Row + 0x00C) = 0x7A1B3C01u;
-    *(uint16_t*)(Row + 0x010) = 0x4E22u;
-    *(uint16_t*)(Row + 0x012) = 0x4488u;
+    WriteLe<uint64_t>(Row + 0x000, static_cast<uint64_t>((6ULL << 48) | (1ULL << 24)));
+    WriteLe<uint32_t>(Row + 0x008, static_cast<uint32_t>(1u));
+    WriteLe<uint32_t>(Row + 0x00C, static_cast<uint32_t>(0x7A1B3C01u));
+    WriteLe<uint16_t>(Row + 0x010, static_cast<uint16_t>(0x4E22u));
+    WriteLe<uint16_t>(Row + 0x012, static_cast<uint16_t>(0x4488u));
     static const wchar_t kAlias[] = L"Ethernet";
     static const wchar_t kDesc[] = L"PCIe GbE Family Controller";
     memcpy(Row + 0x01C, kAlias, sizeof(kAlias));
@@ -249,19 +250,19 @@ static uint64_t h_GetIfTable2(uint64_t OutTablePtr) {
     const uint8_t AmdMac[6] = { 0x74, 0x56, 0x3C, 0x82, 0x1B, 0x44 };
     const uint8_t IntelMac[6] = { 0xD8, 0xBB, 0xC1, 0x4A, 0x71, 0x09 };
     const uint8_t* Mac = IsAmd ? AmdMac : IntelMac;
-    *(uint32_t*)(Row + 0x420) = 6u;
+    WriteLe<uint32_t>(Row + 0x420, static_cast<uint32_t>(6u));
     memcpy(Row + 0x424, Mac, 6u);
     memcpy(Row + 0x444, Mac, 6u);
-    *(uint32_t*)(Row + 0x464) = 1500u;
-    *(uint32_t*)(Row + 0x468) = 6u;
-    *(uint32_t*)(Row + 0x470) = 0u;
-    *(uint32_t*)(Row + 0x474) = 14u;
+    WriteLe<uint32_t>(Row + 0x464, static_cast<uint32_t>(1500u));
+    WriteLe<uint32_t>(Row + 0x468, static_cast<uint32_t>(6u));
+    WriteLe<uint32_t>(Row + 0x470, static_cast<uint32_t>(0u));
+    WriteLe<uint32_t>(Row + 0x474, static_cast<uint32_t>(14u));
     Row[0x478] = 1u;
-    *(uint32_t*)(Row + 0x484) = 1u;
-    *(uint32_t*)(Row + 0x488) = 1u;
-    *(uint32_t*)(Row + 0x48C) = 1u;
-    *(uint64_t*)(Row + 0x4A8) = 1000000000ULL;
-    *(uint64_t*)(Row + 0x4B0) = 1000000000ULL;
+    WriteLe<uint32_t>(Row + 0x484, static_cast<uint32_t>(1u));
+    WriteLe<uint32_t>(Row + 0x488, static_cast<uint32_t>(1u));
+    WriteLe<uint32_t>(Row + 0x48C, static_cast<uint32_t>(1u));
+    WriteLe<uint64_t>(Row + 0x4A8, static_cast<uint64_t>(1000000000ULL));
+    WriteLe<uint64_t>(Row + 0x4B0, static_cast<uint64_t>(1000000000ULL));
     *HostOut = TableUc;
     Logger::Log("{GRN}\tGetIfTable2: -> UC 0x%llx (NumEntries=1, amd=%d){RESET}\n", TableUc, (int)IsAmd);
     return 0;
@@ -299,9 +300,9 @@ static uint64_t h_RpcBindingCreateW(uint64_t TemplateUc, uint64_t SecurityUc, ui
     (void)SecurityUc;
     (void)OptionsUc;
     auto HostTpl = UcPtr((const uint8_t*)TemplateUc);
-    ULONG ProtoSeq = HostTpl ? *(const ULONG*)(HostTpl + 0x08) : 0;
-    std::wstring NetAddr = HostTpl ? ReadUcWstr(*(const uint64_t*)(HostTpl + 0x10)) : L"(null)";
-    std::wstring Endpoint = HostTpl ? ReadUcWstr(*(const uint64_t*)(HostTpl + 0x18)) : L"(null)";
+    ULONG ProtoSeq = HostTpl ? ReadLe<ULONG>(HostTpl + 0x08) : 0;
+    std::wstring NetAddr = HostTpl ? ReadUcWstr(ReadLe<uint64_t>(HostTpl + 0x10)) : L"(null)";
+    std::wstring Endpoint = HostTpl ? ReadUcWstr(ReadLe<uint64_t>(HostTpl + 0x18)) : L"(null)";
     auto HostOut = UcPtr((uint64_t*)OutBindingUc);
     if (HostOut) *HostOut = 0xFACE9001ULL;
     Logger::Log("{CYN}\t[MSRPC] RpcBindingCreateW: proto=%u net=%ls endpoint=%ls -> handle 0xFACE9001{RESET}\n",
@@ -313,8 +314,8 @@ static uint64_t h_RpcAsyncInitializeHandle(uint64_t AsyncUc, uint64_t Size) {
     auto HostAsync = UcPtr((uint8_t*)AsyncUc);
     if (!HostAsync || Size != 0x58) return 0xC000000DULL;
     memset(HostAsync, 0, 0x58);
-    *(uint32_t*)(HostAsync + 0) = 0x58u;
-    *(uint64_t*)(HostAsync + 4) = 0x43595341ULL;
+    WriteLe<uint32_t>(HostAsync + 0, static_cast<uint32_t>(0x58u));
+    WriteLe<uint64_t>(HostAsync + 4, static_cast<uint64_t>(0x43595341ULL));
     Logger::Log("{GRY}\t[MSRPC] RpcAsyncInitializeHandle: async=0x%llx size=0x%llx -> 0{RESET}\n", AsyncUc, Size);
     return 0;
 }
@@ -517,9 +518,9 @@ static uint64_t h_ObGetObjectType(uint64_t Object) {
     if (IsSyntheticThreadAddress(Object)) return (uint64_t)::PsThreadType;
     if (IsSyntheticProcessAddress(Object)) return (uint64_t)::PsProcessType;
     if (const auto* HostBytes = (const uint8_t*)UnicornMem::UcToHost(Object)) {
-        int16_t ObjType16 = *(const int16_t*)(HostBytes + 0);
+        int16_t ObjType16 = ReadLe<int16_t>(HostBytes + 0);
         uint8_t DispType8 = HostBytes[0];
-        uint16_t Size = *(const uint16_t*)(HostBytes + 2);
+        uint16_t Size = ReadLe<uint16_t>(HostBytes + 2);
         if (ObjType16 == 3 && Size >= sizeof(_DEVICE_OBJECT)) return (uint64_t)::IoDeviceObjectType;
         if (ObjType16 == 4 && Size >= sizeof(_DRIVER_OBJECT)) return (uint64_t)::IoDriverObjectType;
         if (ObjType16 == 5 && Size >= 0x80) return (uint64_t)::IoFileObjectType;

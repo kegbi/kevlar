@@ -335,11 +335,11 @@ PVOID h_KeRegisterProcessorChangeCallback(PVOID CallbackFunction, PVOID Callback
             for (uint32_t CpuIdx = 0; CpuIdx < CpuCount && !Failed; ++CpuIdx) {
                 for (uint32_t State = 0; State <= 1; ++State) {
                     memset(ScratchHost, 0, 64);
-                    *(uint32_t*)(ScratchHost + 0x00) = State;
-                    *(uint32_t*)(ScratchHost + 0x04) = CpuIdx;
-                    *(uint16_t*)(ScratchHost + 0x08) = 0;
+                    WriteLe<uint32_t>(ScratchHost + 0x00, static_cast<uint32_t>(State));
+                    WriteLe<uint32_t>(ScratchHost + 0x04, static_cast<uint32_t>(CpuIdx));
+                    WriteLe<uint16_t>(ScratchHost + 0x08, static_cast<uint16_t>(0));
                     ScratchHost[0x0A] = (uint8_t)CpuIdx;
-                    *(int32_t*)(ScratchHost + 0x20) = 0;
+                    WriteLe<int32_t>(ScratchHost + 0x20, static_cast<int32_t>(0));
 
                     UnicornEmu::InvokeGuestFunction(
                         (uint64_t)CallbackFunction,
@@ -423,11 +423,11 @@ uint32_t KeFireProcessorAddNotification(uint32_t ProcIndex) {
     uint32_t Fired = 0;
     for (uint32_t State = 0; State <= 1; ++State) {
         memset(ScratchHost, 0, 64);
-        *(uint32_t*)(ScratchHost + 0x00) = State;
-        *(uint32_t*)(ScratchHost + 0x04) = ProcIndex;
-        *(uint16_t*)(ScratchHost + 0x08) = (uint16_t)(ProcIndex / 64u);
+        WriteLe<uint32_t>(ScratchHost + 0x00, static_cast<uint32_t>(State));
+        WriteLe<uint32_t>(ScratchHost + 0x04, static_cast<uint32_t>(ProcIndex));
+        WriteLe<uint16_t>(ScratchHost + 0x08, static_cast<uint16_t>((uint16_t)(ProcIndex / 64u)));
         ScratchHost[0x0A] = (uint8_t)(ProcIndex % 64u);
-        *(int32_t*)(ScratchHost + 0x20) = 0;
+        WriteLe<int32_t>(ScratchHost + 0x20, static_cast<int32_t>(0));
 
         for (const auto& Reg : CopyRegs) {
             UnicornEmu::InvokeGuestFunction(
@@ -474,12 +474,12 @@ ULONG h_KeCheckProcessorAffinityEx(PVOID Affinity, ULONG Processor) {
     auto* HostAff = (const uint8_t*)UnicornMem::UcToHost((uint64_t)Affinity);
     if (!HostAff)
         return 0;
-    uint16_t Count = *(const uint16_t*)(HostAff + 0);
+    uint16_t Count = ReadLe<uint16_t>(HostAff + 0);
     uint32_t GroupIdx = Processor / 64u;
     uint32_t BitIdx = Processor % 64u;
     if (GroupIdx >= Count)
         return 0;
-    uint64_t Mask = *(const uint64_t*)(HostAff + 8 + GroupIdx * 8u);
+    uint64_t Mask = ReadLe<uint64_t>(HostAff + 8 + GroupIdx * 8u);
     return ((Mask >> BitIdx) & 1ULL) ? 1u : 0u;
 }
 
@@ -571,16 +571,16 @@ uint64_t EnsureKdbgBlockVa(uint32_t& OutSize) {
     if (KdbgUc) {
         if (auto* Host = static_cast<uint8_t*>(UnicornMem::UcToHost(KdbgUc))) {
             memset(Host, 0, KdbgSz);
-            *(uint32_t*)(Host + 0x10) = 0x4742444Bu; // 'KDBG'
-            *(uint32_t*)(Host + 0x14) = KdbgSz;
+            WriteLe<uint32_t>(Host + 0x10, static_cast<uint32_t>(0x4742444Bu)); // 'KDBG'
+            WriteLe<uint32_t>(Host + 0x14, static_cast<uint32_t>(KdbgSz));
             for (const auto& Mod : UnicornEmu::MappedSysMods) {
                 if (_stricmp(Mod.Name.c_str(), "ntoskrnl.exe") == 0) {
-                    *(uint64_t*)(Host + 0x18) = Mod.UcBase;
+                    WriteLe<uint64_t>(Host + 0x18, static_cast<uint64_t>(Mod.UcBase));
                     break;
                 }
             }
-            *(uint64_t*)(Host + 0x48) = (uint64_t)Environment::PsLoadedModuleList;
-            *(uint64_t*)(Host + 0x220) = UnloadedUc; // MmUnloadedDrivers
+            WriteLe<uint64_t>(Host + 0x48, static_cast<uint64_t>((uint64_t)Environment::PsLoadedModuleList));
+            WriteLe<uint64_t>(Host + 0x220, static_cast<uint64_t>(UnloadedUc)); // MmUnloadedDrivers
         }
         gNtoskrnlKdbgSize.store(KdbgSz, std::memory_order_release);
         gNtoskrnlKdbgUc.store(KdbgUc, std::memory_order_release);
@@ -639,14 +639,14 @@ NTSTATUS h_KeInitializeCrashDumpHeader(
     const ULONG ZeroLen = (BufferSize < kHeaderSize) ? BufferSize : kHeaderSize;
     std::vector<uint8_t> Hdr(ZeroLen, 0);
     if (Hdr.size() >= 0x88u) {
-        *(uint32_t*)(Hdr.data() + 0x00) = 0x45474150u; // 'PAGE'
-        *(uint32_t*)(Hdr.data() + 0x04) = 0x34365544u; // 'DU64'
-        *(uint32_t*)(Hdr.data() + 0x08) = 15u;         // MajorVersion
-        *(uint32_t*)(Hdr.data() + 0x0C) = 26100u;
-        *(uint64_t*)(Hdr.data() + 0x20) = (uint64_t)Environment::PsLoadedModuleList;
-        *(uint32_t*)(Hdr.data() + 0x30) = 0x8664u;     // MachineImageType
-        *(uint32_t*)(Hdr.data() + 0x34) = (uint32_t)h_KeQueryActiveProcessorCountEx(0xFFFF);
-        *(uint64_t*)(Hdr.data() + 0x80) = KdbgUc;      // KdDebuggerDataBlock
+        WriteLe<uint32_t>(Hdr.data() + 0x00, static_cast<uint32_t>(0x45474150u)); // 'PAGE'
+        WriteLe<uint32_t>(Hdr.data() + 0x04, static_cast<uint32_t>(0x34365544u)); // 'DU64'
+        WriteLe<uint32_t>(Hdr.data() + 0x08, static_cast<uint32_t>(15u));         // MajorVersion
+        WriteLe<uint32_t>(Hdr.data() + 0x0C, static_cast<uint32_t>(26100u));
+        WriteLe<uint64_t>(Hdr.data() + 0x20, static_cast<uint64_t>((uint64_t)Environment::PsLoadedModuleList));
+        WriteLe<uint32_t>(Hdr.data() + 0x30, static_cast<uint32_t>(0x8664u));     // MachineImageType
+        WriteLe<uint32_t>(Hdr.data() + 0x34, static_cast<uint32_t>((uint32_t)h_KeQueryActiveProcessorCountEx(0xFFFF)));
+        WriteLe<uint64_t>(Hdr.data() + 0x80, static_cast<uint64_t>(KdbgUc));      // KdDebuggerDataBlock
     }
     uc_engine* Uc = UnicornThread::GetCurrentEngine();
     if (!Uc) Uc = UnicornEmu::PrimaryEngine;

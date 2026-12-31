@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "se_token.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
@@ -22,7 +23,7 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         Base[1] = 1; // SubAuthorityCount
         memset(Base + 2, 0, 5);
         Base[7] = AuthLastByte;
-        *(DWORD*)(Base + 8) = SubAuth0;
+        WriteLe<DWORD>(Base + 8, static_cast<DWORD>(SubAuth0));
     };
 
     ULONG Cls = (ULONG)TokenInformationClass;
@@ -32,8 +33,8 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         if (!BufUc || !HostBuf)
             return (NTSTATUS)0xC000009A;
         memset(HostBuf, 0, 64);
-        *(uint64_t*)(HostBuf + 0) = BufUc + 16; // SID_AND_ATTRIBUTES.Sid
-        *(DWORD*)(HostBuf + 8) = 0;             // Attributes
+        WriteLe<uint64_t>(HostBuf + 0, static_cast<uint64_t>(BufUc + 16)); // SID_AND_ATTRIBUTES.Sid
+        WriteLe<DWORD>(HostBuf + 8, static_cast<DWORD>(0));             // Attributes
         WriteSidAtOffset(HostBuf + 16, 5, 18);  // S-1-5-18 (LocalSystem)
         *HostTokenInfo = (PVOID)BufUc;
         return 0;
@@ -75,8 +76,8 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         if (!BufUc || !HostBuf)
             return (NTSTATUS)0xC000009A;
         memset(HostBuf, 0, 64);
-        *(uint64_t*)(HostBuf + 0) = BufUc + 16;   // Label.Sid
-        *(DWORD*)(HostBuf + 8) = 0x60;            // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+        WriteLe<uint64_t>(HostBuf + 0, static_cast<uint64_t>(BufUc + 16));   // Label.Sid
+        WriteLe<DWORD>(HostBuf + 8, static_cast<DWORD>(0x60));            // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
         WriteSidAtOffset(HostBuf + 16, 16, 0x4000); // S-1-16-16384 (System Mandatory Level)
         *HostTokenInfo = (PVOID)BufUc;
         return 0;
@@ -137,7 +138,7 @@ NTSTATUS h_SeQueryInformationToken(PACCESS_TOKEN Token, TOKEN_INFORMATION_CLASS 
         if (!BufUc || !HostBuf)
             return (NTSTATUS)0xC000009A;
         memset(HostBuf, 0, 48);
-        *(uint64_t*)(HostBuf + 0) = BufUc + 16;
+        WriteLe<uint64_t>(HostBuf + 0, static_cast<uint64_t>(BufUc + 16));
         WriteSidAtOffset(HostBuf + 16, 5, 18); // S-1-5-18
         *HostTokenInfo = (PVOID)BufUc;
         return 0;
@@ -259,17 +260,17 @@ NTSTATUS h_SeCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR OriginalSecurityDesc
     if (HostOrig[0] != SECURITY_DESCRIPTOR_REVISION)
         return (NTSTATUS)0xC0000058L; // STATUS_UNKNOWN_REVISION
 
-    uint16_t Control = *(const uint16_t*)(HostOrig + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostOrig + 2);
     const uint8_t* OwnerPtr = nullptr; ULONG OwnerLen = 0;
     const uint8_t* GroupPtr = nullptr; ULONG GroupLen = 0;
     const uint8_t* SaclPtr  = nullptr; ULONG SaclLen  = 0;
     const uint8_t* DaclPtr  = nullptr; ULONG DaclLen  = 0;
 
     if (Control & SE_SELF_RELATIVE) {
-        uint32_t OwnerOff = *(const uint32_t*)(HostOrig + 4);
-        uint32_t GroupOff = *(const uint32_t*)(HostOrig + 8);
-        uint32_t SaclOff  = *(const uint32_t*)(HostOrig + 12);
-        uint32_t DaclOff  = *(const uint32_t*)(HostOrig + 16);
+        uint32_t OwnerOff = ReadLe<uint32_t>(HostOrig + 4);
+        uint32_t GroupOff = ReadLe<uint32_t>(HostOrig + 8);
+        uint32_t SaclOff  = ReadLe<uint32_t>(HostOrig + 12);
+        uint32_t DaclOff  = ReadLe<uint32_t>(HostOrig + 16);
 
         if (OwnerOff != 0) {
             if (OwnerOff < 20 || OwnerOff >= MaxSdAvail ||
@@ -335,26 +336,26 @@ NTSTATUS h_SeCaptureSecurityDescriptor(PSECURITY_DESCRIPTOR OriginalSecurityDesc
     memset(Out, 0, TotalBytes);
     Out[0] = SECURITY_DESCRIPTOR_REVISION;
     Out[1] = HostOrig[1];
-    *(uint16_t*)(Out + 2) = (uint16_t)(Control | SE_SELF_RELATIVE);
+    WriteLe<uint16_t>(Out + 2, static_cast<uint16_t>((uint16_t)(Control | SE_SELF_RELATIVE)));
 
     ULONG Cursor = 20u;
     if (SaclPtr && SaclLen > 0) {
-        *(uint32_t*)(Out + 12) = Cursor;
+        WriteLe<uint32_t>(Out + 12, static_cast<uint32_t>(Cursor));
         memcpy(Out + Cursor, SaclPtr, SaclLen);
         Cursor += Align4(SaclLen);
     }
     if (DaclPtr && DaclLen > 0) {
-        *(uint32_t*)(Out + 16) = Cursor;
+        WriteLe<uint32_t>(Out + 16, static_cast<uint32_t>(Cursor));
         memcpy(Out + Cursor, DaclPtr, DaclLen);
         Cursor += Align4(DaclLen);
     }
     if (OwnerPtr && OwnerLen > 0) {
-        *(uint32_t*)(Out + 4) = Cursor;
+        WriteLe<uint32_t>(Out + 4, static_cast<uint32_t>(Cursor));
         memcpy(Out + Cursor, OwnerPtr, OwnerLen);
         Cursor += Align4(OwnerLen);
     }
     if (GroupPtr && GroupLen > 0) {
-        *(uint32_t*)(Out + 8) = Cursor;
+        WriteLe<uint32_t>(Out + 8, static_cast<uint32_t>(Cursor));
         memcpy(Out + Cursor, GroupPtr, GroupLen);
         Cursor += Align4(GroupLen);
     }
@@ -391,7 +392,7 @@ NTSTATUS h_SeQuerySecurityDescriptorInfo(PSECURITY_INFORMATION SecurityInformati
         return STATUS_ACCESS_VIOLATION;
     memset(HostSd, 0, kMinSelfRelSdSize);
     HostSd[0] = SECURITY_DESCRIPTOR_REVISION;
-    *(uint16_t*)(HostSd + 2) = SE_SELF_RELATIVE;
+    WriteLe<uint16_t>(HostSd + 2, static_cast<uint16_t>(SE_SELF_RELATIVE));
     *HostLen = kMinSelfRelSdSize;
     return STATUS_SUCCESS;
 }
@@ -402,14 +403,14 @@ BOOLEAN h_SeValidSecurityDescriptor(ULONG Length, PSECURITY_DESCRIPTOR SecurityD
     auto* HostSd = (const uint8_t*)UnicornMem::UcToHost((uint64_t)SecurityDescriptor);
     if (!HostSd || HostSd[0] != SECURITY_DESCRIPTOR_REVISION)
         return FALSE;
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     if (!(Control & SE_SELF_RELATIVE))
         return FALSE;
     ULONG SubLen = 0;
-    uint32_t OwnerOff = *(const uint32_t*)(HostSd + 4);
-    uint32_t GroupOff = *(const uint32_t*)(HostSd + 8);
-    uint32_t SaclOff  = *(const uint32_t*)(HostSd + 12);
-    uint32_t DaclOff  = *(const uint32_t*)(HostSd + 16);
+    uint32_t OwnerOff = ReadLe<uint32_t>(HostSd + 4);
+    uint32_t GroupOff = ReadLe<uint32_t>(HostSd + 8);
+    uint32_t SaclOff  = ReadLe<uint32_t>(HostSd + 12);
+    uint32_t DaclOff  = ReadLe<uint32_t>(HostSd + 16);
     if (OwnerOff && (OwnerOff < 20 || OwnerOff >= Length || !ExtractValidSidBytes(HostSd + OwnerOff, Length - OwnerOff, SubLen)))
         return FALSE;
     if (GroupOff && (GroupOff < 20 || GroupOff >= Length || !ExtractValidSidBytes(HostSd + GroupOff, Length - GroupOff, SubLen)))
@@ -460,7 +461,7 @@ static bool IsSystemTokenSubjectSid(const uint8_t* SidBytes, ULONG AvailLen) {
         return false;
     const uint8_t Auth = SidBytes[7];
     const uint8_t SubCnt = SidBytes[1];
-    const uint32_t Sub0 = *(const uint32_t*)(SidBytes + 8);
+    const uint32_t Sub0 = ReadLe<uint32_t>(SidBytes + 8);
     if (SubCnt == 1 && Auth == 5) {
         return Sub0 == 18u || Sub0 == 11u || Sub0 == 4u; // SY, AU, IU
     }
@@ -468,7 +469,7 @@ static bool IsSystemTokenSubjectSid(const uint8_t* SidBytes, ULONG AvailLen) {
         return Sub0 == 0u; // WD (S-1-1-0)
     }
     if (SubCnt == 2 && Auth == 5 && AvailLen >= 16) {
-        const uint32_t Sub1 = *(const uint32_t*)(SidBytes + 12);
+        const uint32_t Sub1 = ReadLe<uint32_t>(SidBytes + 12);
         return Sub0 == 32u && Sub1 == 544u; // BA (S-1-5-32-544)
     }
     return false;
@@ -519,12 +520,12 @@ BOOLEAN h_SeAccessCheck(PSECURITY_DESCRIPTOR SecurityDescriptor, PVOID SubjectSe
     const bool WantsMaxAllowed = (DesiredAccess & MAXIMUM_ALLOWED) != 0;
     const ACCESS_MASK ReqMask = MapGenericAccessMask(DesiredAccess & ~MAXIMUM_ALLOWED, HostMap);
 
-    uint16_t Control = *(const uint16_t*)(HostSd + 2);
+    uint16_t Control = ReadLe<uint16_t>(HostSd + 2);
     const uint8_t* DaclPtr = nullptr;
     ULONG DaclAvail = 0;
     if (Control & SE_DACL_PRESENT) {
         if (Control & SE_SELF_RELATIVE) {
-            uint32_t DaclOff = *(const uint32_t*)(HostSd + 16);
+            uint32_t DaclOff = ReadLe<uint32_t>(HostSd + 16);
             if (DaclOff != 0) {
                 if (DaclOff < 20 || DaclOff >= MaxSdAvail)
                     return Deny((NTSTATUS)0xC0000022L);

@@ -2,6 +2,7 @@
 #include "core/exec/unicorn_engine_internal.h"
 #include <Logger/Logger.h>
 #include <PEMapper/pefile.h>
+#include <PEMapper/pe_view.h>
 #include <SymParser/symparser.hpp>
 #include "host/providers/provider.h"
 #include "core/memory/unicorn_memory.h"
@@ -80,19 +81,16 @@ void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {
         return;
     }
 
-    auto DosHeader = (PIMAGE_DOS_HEADER)UcHostBase;
-    if (DosHeader->e_magic != IMAGE_DOS_SIGNATURE || DosHeader->e_lfanew <= 0)
+    PEMapper::PEView Pe{};
+    const size_t HintSize = (Module && Module->GetVirtualSize() > 0) ? Module->GetVirtualSize() : 0;
+    if (!PEMapper::PEView::TryParseMapped(UcHostBase, HintSize, Pe))
         return;
-    auto NtHeaders = (PIMAGE_NT_HEADERS)(UcHostBase + DosHeader->e_lfanew);
-    if (NtHeaders->Signature != IMAGE_NT_SIGNATURE)
-        return;
-    const uint64_t ImgSize = (Module && Module->GetVirtualSize() > 0)
-        ? Module->GetVirtualSize()
-        : (uint64_t)NtHeaders->OptionalHeader.SizeOfImage;
+    const uint64_t ImgSize = Pe.Size;
     if (ImgSize == 0)
         return;
     const unsigned char* ImgEnd = UcHostBase + ImgSize;
-    auto ImportDir = &NtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    const IMAGE_DATA_DIRECTORY ImportDirVal = Pe.DataDir(IMAGE_DIRECTORY_ENTRY_IMPORT);
+    auto ImportDir = &ImportDirVal;
 
     if (!ImportDir->VirtualAddress || ImportDir->Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
         ImportDir->VirtualAddress >= ImgSize)
@@ -468,7 +466,7 @@ uint64_t UnicornEmu::MapSystemModule(PEFile* Module, const char* Name) {
                 return;
             }
             const uint64_t kiStUcAddr = UcBase + kiStSym->rva;
-            *(uint64_t*)(tableHost + 0x00) = kiStUcAddr;
+            WriteLe<uint64_t>(tableHost + 0x00, static_cast<uint64_t>(kiStUcAddr));
 
             uint32_t serviceLimit = 500;
             auto limitSym = symparser::find_symbol(ntosPath.c_str(), "KiServiceLimit");
@@ -478,11 +476,11 @@ uint64_t UnicornEmu::MapSystemModule(PEFile* Module, const char* Name) {
                     serviceLimit = *limitHost;
                 }
             }
-            *(uint32_t*)(tableHost + 0x10) = serviceLimit;
+            WriteLe<uint32_t>(tableHost + 0x10, static_cast<uint32_t>(serviceLimit));
 
             auto argSym = symparser::find_symbol(ntosPath.c_str(), "KiArgumentTable");
             if (argSym && argSym->rva) {
-                *(uint64_t*)(tableHost + 0x18) = UcBase + argSym->rva;
+                WriteLe<uint64_t>(tableHost + 0x18, static_cast<uint64_t>(UcBase + argSym->rva));
             }
 
             Logger::Log("{GRN}Initialized %s at UC 0x%llx: ServiceTable=0x%llx (ntoskrnl+0x%llx) Limit=%u{RESET}\n",

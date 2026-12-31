@@ -182,37 +182,37 @@ ACCESS_MASK DispatchHandleCallbacks(
     for (auto& Item : Matched) {
         if (!Item.PreUc) continue;
         memset(BufHost, 0, 0x80u);
-        *(uint32_t*)(BufHost + 0x00) = Operation;
-        *(uint32_t*)(BufHost + 0x04) = InfoFlags;
-        *(uint64_t*)(BufHost + 0x08) = ObjectUc;
-        *(uint64_t*)(BufHost + 0x10) = ObjectTypeUc;
-        *(uint64_t*)(BufHost + 0x18) = 0ULL;
-        *(uint64_t*)(BufHost + 0x20) = PreParamsUc;
+        WriteLe<uint32_t>(BufHost + 0x00, static_cast<uint32_t>(Operation));
+        WriteLe<uint32_t>(BufHost + 0x04, static_cast<uint32_t>(InfoFlags));
+        WriteLe<uint64_t>(BufHost + 0x08, static_cast<uint64_t>(ObjectUc));
+        WriteLe<uint64_t>(BufHost + 0x10, static_cast<uint64_t>(ObjectTypeUc));
+        WriteLe<uint64_t>(BufHost + 0x18, static_cast<uint64_t>(0ULL));
+        WriteLe<uint64_t>(BufHost + 0x20, static_cast<uint64_t>(PreParamsUc));
 
         *(ACCESS_MASK*)(BufHost + 0x40) = CurAccess;
         *(ACCESS_MASK*)(BufHost + 0x44) = OriginalDesiredAccess;
         if (Operation == 2u) {
-            *(uint64_t*)(BufHost + 0x48) = SourceProcUc;
-            *(uint64_t*)(BufHost + 0x50) = TargetProcUc;
+            WriteLe<uint64_t>(BufHost + 0x48, static_cast<uint64_t>(SourceProcUc));
+            WriteLe<uint64_t>(BufHost + 0x50, static_cast<uint64_t>(TargetProcUc));
         }
 
         uint64_t RetRax = 0;
         if (UnicornEmu::InvokeGuestFunction(Item.PreUc, Item.RegCtx, PreInfoUc, 0, 0, 2, &RetRax, CurIrql)) {
             CurAccess = *(const ACCESS_MASK*)(BufHost + 0x40);
-            Item.CallContext = *(const uint64_t*)(BufHost + 0x18);
+            Item.CallContext = ReadLe<uint64_t>(BufHost + 0x18);
         }
     }
 
     for (auto It = Matched.rbegin(); It != Matched.rend(); ++It) {
         if (!It->PostUc) continue;
         memset(BufHost + 0x80u, 0, 0x80u);
-        *(uint32_t*)(BufHost + 0x80 + 0x00) = Operation;
-        *(uint32_t*)(BufHost + 0x80 + 0x04) = InfoFlags;
-        *(uint64_t*)(BufHost + 0x80 + 0x08) = ObjectUc;
-        *(uint64_t*)(BufHost + 0x80 + 0x10) = ObjectTypeUc;
-        *(uint64_t*)(BufHost + 0x80 + 0x18) = It->CallContext;
-        *(int32_t*)(BufHost + 0x80 + 0x20) = (int32_t)ReturnStatus;
-        *(uint64_t*)(BufHost + 0x80 + 0x28) = PostParamsUc;
+        WriteLe<uint32_t>(BufHost + 0x80 + 0x00, static_cast<uint32_t>(Operation));
+        WriteLe<uint32_t>(BufHost + 0x80 + 0x04, static_cast<uint32_t>(InfoFlags));
+        WriteLe<uint64_t>(BufHost + 0x80 + 0x08, static_cast<uint64_t>(ObjectUc));
+        WriteLe<uint64_t>(BufHost + 0x80 + 0x10, static_cast<uint64_t>(ObjectTypeUc));
+        WriteLe<uint64_t>(BufHost + 0x80 + 0x18, static_cast<uint64_t>(It->CallContext));
+        WriteLe<int32_t>(BufHost + 0x80 + 0x20, static_cast<int32_t>((int32_t)ReturnStatus));
+        WriteLe<uint64_t>(BufHost + 0x80 + 0x28, static_cast<uint64_t>(PostParamsUc));
         *(ACCESS_MASK*)(BufHost + 0xC0) = (ReturnStatus >= 0) ? CurAccess : 0u;
 
         uint64_t DummyRax = 0;
@@ -297,12 +297,12 @@ NTSTATUS h_ObRegisterCallbacks(PVOID CallbackRegistration, PVOID* RegistrationHa
     if (!RegBytes)
         return STATUS_INVALID_PARAMETER;
 
-    uint16_t Ver = *(const uint16_t*)(RegBytes + 0x00);
-    uint16_t OpCount = *(const uint16_t*)(RegBytes + 0x02);
-    USHORT AltLen = *(const USHORT*)(RegBytes + 0x08);
-    uint64_t AltBufUc = *(const uint64_t*)(RegBytes + 0x10);
-    uint64_t RegCtx = *(const uint64_t*)(RegBytes + 0x18);
-    uint64_t OpArr = *(const uint64_t*)(RegBytes + 0x20);
+    uint16_t Ver = ReadLe<uint16_t>(RegBytes + 0x00);
+    uint16_t OpCount = ReadLe<uint16_t>(RegBytes + 0x02);
+    USHORT AltLen = ReadLe<USHORT>(RegBytes + 0x08);
+    uint64_t AltBufUc = ReadLe<uint64_t>(RegBytes + 0x10);
+    uint64_t RegCtx = ReadLe<uint64_t>(RegBytes + 0x18);
+    uint64_t OpArr = ReadLe<uint64_t>(RegBytes + 0x20);
 
     if (OpCount == 0 || OpCount > 64 || OpArr == 0) {
         *HostRegHandle = nullptr;
@@ -330,10 +330,10 @@ NTSTATUS h_ObRegisterCallbacks(PVOID CallbackRegistration, PVOID* RegistrationHa
     for (uint16_t I = 0; I < OpCount; ++I) {
         const uint8_t* Entry = OpBytes + (size_t)I * 0x20u;
         ObRegisteredOperation Op = {};
-        Op.ObjectTypePtrUc = *(const uint64_t*)(Entry + 0x00);
-        Op.Operations = *(const uint32_t*)(Entry + 0x08);
-        Op.PreOperationUc = *(const uint64_t*)(Entry + 0x10);
-        Op.PostOperationUc = *(const uint64_t*)(Entry + 0x18);
+        Op.ObjectTypePtrUc = ReadLe<uint64_t>(Entry + 0x00);
+        Op.Operations = ReadLe<uint32_t>(Entry + 0x08);
+        Op.PreOperationUc = ReadLe<uint64_t>(Entry + 0x10);
+        Op.PostOperationUc = ReadLe<uint64_t>(Entry + 0x18);
         if (Op.PreOperationUc == 0 && Op.PostOperationUc == 0) {
             *HostRegHandle = nullptr;
             return STATUS_INVALID_PARAMETER;

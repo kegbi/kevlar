@@ -1,4 +1,5 @@
 #include "symparser.hpp"
+#include <PEMapper/pe_view.h>
 #include <mutex>
 
 // @note: @es3n1n: UrlDownloadToFileW
@@ -151,24 +152,11 @@ namespace symparser {
         }
 
         std::vector<sym_t> parse_symbols(const uint8_t* pdb_buffer, size_t pdb_size, const uint8_t* image_buffer, size_t image_size) {
-            if (!pdb_buffer || !image_buffer || image_size < sizeof(IMAGE_DOS_HEADER))
+            PEMapper::PEView pe{};
+            if (!pdb_buffer || !PEMapper::PEView::TryParse(image_buffer, image_size, pe, false))
                 return {};
-
-            const auto dos_hdr = reinterpret_cast<const IMAGE_DOS_HEADER*>(image_buffer);
-            if (dos_hdr->e_magic != IMAGE_DOS_SIGNATURE || dos_hdr->e_lfanew <= 0 ||
-                static_cast<size_t>(dos_hdr->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > image_size)
-                return {};
-
-            const auto nt_hdrs = reinterpret_cast<const IMAGE_NT_HEADERS*>(image_buffer + dos_hdr->e_lfanew);
-            if (nt_hdrs->Signature != IMAGE_NT_SIGNATURE)
-                return {};
-
-            const uint8_t* opt_start = reinterpret_cast<const uint8_t*>(&nt_hdrs->OptionalHeader);
-            const size_t sec_offset = static_cast<size_t>(opt_start - image_buffer) + nt_hdrs->FileHeader.SizeOfOptionalHeader;
-            const size_t num_sections = nt_hdrs->FileHeader.NumberOfSections;
-            if (sec_offset > image_size || num_sections * sizeof(IMAGE_SECTION_HEADER) > image_size - sec_offset)
-                return {};
-            const auto sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(image_buffer + sec_offset);
+            const size_t num_sections = pe.NumSections;
+            const auto sections = pe.SectionsPtr;
 
             if (pdb_size < sizeof(structs::SuperBlock))
                 return {};
@@ -244,24 +232,18 @@ namespace symparser {
         }
 
         structs::cv_pdb70_t* image_find_codeview(uint8_t* image, size_t image_size) noexcept {
-            if (!image || image_size < sizeof(IMAGE_DOS_HEADER))
-                return nullptr;
-            const auto dos = reinterpret_cast<PIMAGE_DOS_HEADER>(image);
-            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
-                static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > image_size)
-                return nullptr;
-            const auto nt_hdrs = reinterpret_cast<PIMAGE_NT_HEADERS>(image + dos->e_lfanew);
-            if (nt_hdrs->Signature != IMAGE_NT_SIGNATURE)
+            PEMapper::PEView pe{};
+            if (!PEMapper::PEView::TryParse(image, image_size, pe, false))
                 return nullptr;
 
-            const auto debug_dir_data = nt_hdrs->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+            const auto debug_dir_data = pe.DataDir(IMAGE_DIRECTORY_ENTRY_DEBUG);
             if (!debug_dir_data.VirtualAddress || debug_dir_data.Size < sizeof(IMAGE_DEBUG_DIRECTORY))
                 return nullptr;
 
-            auto debug_dir = reinterpret_cast<PIMAGE_DEBUG_DIRECTORY>(
-                util::get_ptr_for_rva_bounded(debug_dir_data.VirtualAddress, nt_hdrs, image, image_size));
-            if (!debug_dir)
+            const uint8_t* debug_dir_raw = pe.PtrForRva(debug_dir_data.VirtualAddress, sizeof(IMAGE_DEBUG_DIRECTORY));
+            if (!debug_dir_raw)
                 return nullptr;
+            auto debug_dir = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(debug_dir_raw);
 
             const size_t entry_count = debug_dir_data.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
             const uint8_t* image_end = image + image_size;

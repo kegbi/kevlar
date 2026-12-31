@@ -494,7 +494,7 @@ bool IsComponentPrefixMatch(const std::wstring& Prefix, const std::wstring& Full
 void h_RtlInitializeUnicodePrefix(PVOID PrefixTable) {
     if (!PrefixTable) return;
     uint8_t Header[0x18] = {};
-    *(uint16_t*)(Header + 0) = 0x0201u; // RTL_NTC_UNICODE_PREFIX_TABLE
+    WriteLe<uint16_t>(Header + 0, static_cast<uint16_t>(0x0201u)); // RTL_NTC_UNICODE_PREFIX_TABLE
     if (!UnicornMem::WriteGuestBytes(CurrentSiloUc(), (uint64_t)PrefixTable, Header, sizeof(Header))) {
         return;
     }
@@ -520,9 +520,9 @@ BOOLEAN h_RtlInsertUnicodePrefix(PVOID PrefixTable, PUNICODE_STRING Prefix, PVOI
         Table.Entries.push_back(PrefixEntry{ EntryUc, (uint64_t)Prefix, Text });
     }
     uint8_t EntryHdr[0x38] = {};
-    *(uint16_t*)(EntryHdr + 0x00) = 0x0202u; // RTL_NTC_UNICODE_PREFIX_TABLE_ENTRY
-    *(uint16_t*)(EntryHdr + 0x02) = (uint16_t)(Text.size() * sizeof(wchar_t));
-    *(uint64_t*)(EntryHdr + 0x30) = (uint64_t)Prefix;
+    WriteLe<uint16_t>(EntryHdr + 0x00, static_cast<uint16_t>(0x0202u)); // RTL_NTC_UNICODE_PREFIX_TABLE_ENTRY
+    WriteLe<uint16_t>(EntryHdr + 0x02, static_cast<uint16_t>((uint16_t)(Text.size() * sizeof(wchar_t))));
+    WriteLe<uint64_t>(EntryHdr + 0x30, static_cast<uint64_t>((uint64_t)Prefix));
     UnicornMem::WriteGuestBytes(Uc, EntryUc, EntryHdr, sizeof(EntryHdr));
     return TRUE;
 }

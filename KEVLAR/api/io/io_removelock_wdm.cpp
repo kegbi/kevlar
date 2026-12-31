@@ -385,8 +385,8 @@ NTSTATUS h_ZwPowerInformation(
     if (InformationLevel == 12u /*ProcessorInformation*/) {
         if (!CheckOutSpan(24u)) return (NTSTATUS)0xC0000023L;
         memset(HostOut, 0, OutputBufferLength);
-        *(ULONG*)(HostOut + 4) = 3400u; // MaxMhz
-        *(ULONG*)(HostOut + 8) = 3400u; // CurrentMhz
+        WriteLe<ULONG>(HostOut + 4, static_cast<ULONG>(3400u)); // MaxMhz
+        WriteLe<ULONG>(HostOut + 8, static_cast<ULONG>(3400u)); // CurrentMhz
         return STATUS_SUCCESS;
     }
     return (NTSTATUS)0xC00000BBL; // STATUS_NOT_SUPPORTED

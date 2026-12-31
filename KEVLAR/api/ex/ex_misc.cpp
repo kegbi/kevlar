@@ -356,18 +356,18 @@ NTSTATUS h_ExGetFirmwareEnvironmentVariable(
             return (NTSTATUS)0xC0000023;
         uint8_t* Out = (uint8_t*)HostVal;
         memset(Out, 0, Total);
-        *(uint32_t*)(Out + 0) = 0x00000001u; // LOAD_OPTION_ACTIVE
-        *(uint16_t*)(Out + 4) = PathListLen;
+        WriteLe<uint32_t>(Out + 0, static_cast<uint32_t>(0x00000001u)); // LOAD_OPTION_ACTIVE
+        WriteLe<uint16_t>(Out + 4, static_cast<uint16_t>(PathListLen));
         memcpy(Out + 6, kDesc, DescBytes);
         uint8_t* Node = Out + 6 + DescBytes;
         Node[0] = 4u; // MEDIA_DEVICE_PATH
         Node[1] = 4u; // MEDIA_FILEPATH_DP
-        *(uint16_t*)(Node + 2) = FileNodeLen;
+        WriteLe<uint16_t>(Node + 2, static_cast<uint16_t>(FileNodeLen));
         memcpy(Node + 4, kFile, FileBytes);
         uint8_t* End = Node + FileNodeLen;
         End[0] = 0x7Fu; // END_DEVICE_PATH_TYPE
         End[1] = 0xFFu; // END_ENTIRE_DEVICE_PATH_SUBTYPE
-        *(uint16_t*)(End + 2) = EndNodeLen;
+        WriteLe<uint16_t>(End + 2, static_cast<uint16_t>(EndNodeLen));
         return STATUS_SUCCESS;
     }
 
@@ -523,7 +523,7 @@ PVOID h_FirstEntrySList(PVOID ListHead) {
     if (!ListHead) return nullptr;
     const auto* HostHead = (const uint8_t*)UcPtr((uint8_t*)ListHead);
     if (!HostHead) return nullptr;
-    const uint64_t Region = *(const uint64_t*)(HostHead + 8);
+    const uint64_t Region = ReadLe<uint64_t>(HostHead + 8);
     return (PVOID)(Region & ~0xFULL);
 }
 

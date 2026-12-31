@@ -53,13 +53,13 @@ static uint64_t PopulateSyntheticUserTebLocked(uc_engine* Uc, uint64_t Pid, uint
         FakeTebByPid[Key] = TebUc;
     }
     if (auto* HostTeb = (uint8_t*)UnicornMem::UcToHost(TebUc)) {
-        *(uint64_t*)(HostTeb + 0x08) = 0x0000007F00100000ULL; // NtTib.StackBase
-        *(uint64_t*)(HostTeb + 0x10) = 0x0000007F000F0000ULL; // NtTib.StackLimit
-        *(uint64_t*)(HostTeb + 0x30) = TebUc;                 // NtTib.Self
-        *(uint64_t*)(HostTeb + 0x40) = Key;                   // ClientId.UniqueProcess
-        *(uint64_t*)(HostTeb + 0x48) = Tid ? Tid : 8ULL;      // ClientId.UniqueThread
+        WriteLe<uint64_t>(HostTeb + 0x08, static_cast<uint64_t>(0x0000007F00100000ULL)); // NtTib.StackBase
+        WriteLe<uint64_t>(HostTeb + 0x10, static_cast<uint64_t>(0x0000007F000F0000ULL)); // NtTib.StackLimit
+        WriteLe<uint64_t>(HostTeb + 0x30, static_cast<uint64_t>(TebUc));                 // NtTib.Self
+        WriteLe<uint64_t>(HostTeb + 0x40, static_cast<uint64_t>(Key));                   // ClientId.UniqueProcess
+        WriteLe<uint64_t>(HostTeb + 0x48, static_cast<uint64_t>(Tid ? Tid : 8ULL));      // ClientId.UniqueThread
         if (PebUc != 0) {
-            *(uint64_t*)(HostTeb + 0x60) = PebUc;             // ProcessEnvironmentBlock
+            WriteLe<uint64_t>(HostTeb + 0x60, static_cast<uint64_t>(PebUc));             // ProcessEnvironmentBlock
         }
     }
     return TebUc;
@@ -407,7 +407,7 @@ static void EnsureSyntheticProcessList() {
         uint64_t Peb64Uc = AllocUserPage("SyntheticPEB64");
         if (Peb64Uc) {
             auto HostPeb64 = (uint8_t*)UnicornMem::UcToHost(Peb64Uc);
-            *(uint64_t*)(HostPeb64 + 0x10) = 0x00007FF600000000ULL; // ImageBaseAddress
+            WriteLe<uint64_t>(HostPeb64 + 0x10, static_cast<uint64_t>(0x00007FF600000000ULL)); // ImageBaseAddress
             OsLayout::SetProcessPeb(HostEproc, Peb64Uc);
             OsLayout::SetProcessSectionBase(HostEproc, 0x00007FF600000000ULL);
         }
@@ -419,7 +419,7 @@ static void EnsureSyntheticProcessList() {
                 auto HostEw64 = (uint64_t*)UnicornMem::UcToHost(Ew64Uc);
                 auto HostPeb32 = (uint8_t*)UnicornMem::UcToHost(Peb32Uc);
                 memset(HostEw64, 0, 0x40);
-                *(uint32_t*)(HostPeb32 + 0x08) = 0x00400000U; // PEB32 ImageBaseAddress
+                WriteLe<uint32_t>(HostPeb32 + 0x08, static_cast<uint32_t>(0x00400000U)); // PEB32 ImageBaseAddress
                 HostEw64[0] = Peb32Uc;                        // _EWOW64PROCESS::Peb (< 0x7FFF0000)
                 HostEw64[1] = 0x014CULL;                      // Machine = IMAGE_FILE_MACHINE_I386
                 OsLayout::SetProcessWoW64(HostEproc, Ew64Uc);

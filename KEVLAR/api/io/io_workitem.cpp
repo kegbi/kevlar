@@ -313,7 +313,7 @@ bool IoWmiLookupBlockGuid(uint64_t ObjUc, GUID& OutGuid) {
         }
     }
     const auto* ObjHost = (const uint8_t*)UnicornMem::UcToHost(ObjUc);
-    if (!ObjHost || *(const uint32_t*)(ObjHost + 0x00) != 0x574D424Fu)
+    if (!ObjHost || ReadLe<uint32_t>(ObjHost + 0x00) != 0x574D424Fu)
         return false;
     memcpy(&OutGuid, ObjHost + 0x08, sizeof(GUID));
     return true;
@@ -334,8 +334,8 @@ NTSTATUS h_IoWMIOpenBlock(LPCGUID Guid, ULONG DesiredAccess, PVOID* DataBlockObj
         return (NTSTATUS)0xC000009AL;
     }
     memset(ObjHost, 0, 0x40);
-    *(uint32_t*)(ObjHost + 0x00) = 0x574D424Fu; // 'OBMW'
-    *(uint32_t*)(ObjHost + 0x04) = DesiredAccess;
+    WriteLe<uint32_t>(ObjHost + 0x00, static_cast<uint32_t>(0x574D424Fu)); // 'OBMW'
+    WriteLe<uint32_t>(ObjHost + 0x04, static_cast<uint32_t>(DesiredAccess));
     memcpy(ObjHost + 0x08, HostGuid, sizeof(GUID));
     {
         std::lock_guard<std::mutex> Guard(gWmiBlockMu);
@@ -363,7 +363,7 @@ NTSTATUS h_IoWMIQueryAllData(PVOID DataBlockObject, PULONG InOutBufferSize, PVOI
     }
     if (!ValidBlock) {
         const auto* ObjHost = (const uint8_t*)UnicornMem::UcToHost((uint64_t)DataBlockObject);
-        if (!ObjHost || *(const uint32_t*)(ObjHost + 0x00) != 0x574D424Fu)
+        if (!ObjHost || ReadLe<uint32_t>(ObjHost + 0x00) != 0x574D424Fu)
             return (NTSTATUS)0xC0000008L; // STATUS_INVALID_HANDLE
         memcpy(&BlockGuid, ObjHost + 0x08, sizeof(GUID));
     }
@@ -398,11 +398,11 @@ NTSTATUS h_IoWMIQueryAllData(PVOID DataBlockObject, PULONG InOutBufferSize, PVOI
         Payload.resize(8 + Tables.size(), 0);
         Payload[1] = 3;
         Payload[2] = 5;
-        *(uint32_t*)(Payload.data() + 4) = (uint32_t)Tables.size();
+        WriteLe<uint32_t>(Payload.data() + 4, static_cast<uint32_t>((uint32_t)Tables.size()));
         memcpy(Payload.data() + 8, Tables.data(), Tables.size());
     } else {
         Payload.assign(32, 0);
-        *(uint32_t*)(Payload.data() + 0) = 1u;
+        WriteLe<uint32_t>(Payload.data() + 0, static_cast<uint32_t>(1u));
     }
 
     const size_t AlignedPayload = (Payload.size() + 7u) & ~7u;
@@ -418,28 +418,28 @@ NTSTATUS h_IoWMIQueryAllData(PVOID DataBlockObject, PULONG InOutBufferSize, PVOI
     if (CallerAvail < TotalSize || !HostOut) {
         if (HostOut && CallerAvail >= 0x34u) {
             memset(HostOut, 0, 0x34u);
-            *(uint32_t*)(HostOut + 0x00) = 0x34u;
-            *(int64_t*)(HostOut + 0x10) = GetVirtualSystemTime100Ns();
+            WriteLe<uint32_t>(HostOut + 0x00, static_cast<uint32_t>(0x34u));
+            WriteLe<int64_t>(HostOut + 0x10, static_cast<int64_t>(GetVirtualSystemTime100Ns()));
             memcpy(HostOut + 0x18, &BlockGuid, sizeof(GUID));
-            *(uint32_t*)(HostOut + 0x2C) = 0x00000020u; // WNODE_FLAG_TOO_SMALL
-            *(uint32_t*)(HostOut + 0x30) = TotalSize;
+            WriteLe<uint32_t>(HostOut + 0x2C, static_cast<uint32_t>(0x00000020u)); // WNODE_FLAG_TOO_SMALL
+            WriteLe<uint32_t>(HostOut + 0x30, static_cast<uint32_t>(TotalSize));
         }
         return (NTSTATUS)0xC0000023L; // STATUS_BUFFER_TOO_SMALL
     }
 
     memset(HostOut, 0, TotalSize);
-    *(uint32_t*)(HostOut + 0x00) = TotalSize;
-    *(uint32_t*)(HostOut + 0x04) = 1u;
-    *(int64_t*)(HostOut + 0x10) = GetVirtualSystemTime100Ns();
+    WriteLe<uint32_t>(HostOut + 0x00, static_cast<uint32_t>(TotalSize));
+    WriteLe<uint32_t>(HostOut + 0x04, static_cast<uint32_t>(1u));
+    WriteLe<int64_t>(HostOut + 0x10, static_cast<int64_t>(GetVirtualSystemTime100Ns()));
     memcpy(HostOut + 0x18, &BlockGuid, sizeof(GUID));
-    *(uint32_t*)(HostOut + 0x2C) = 0x00000021u; // WNODE_FLAG_ALL_DATA | WNODE_FLAG_FIXED_INSTANCE_SIZE
-    *(uint32_t*)(HostOut + 0x30) = 0x40u;       // DataBlockOffset
-    *(uint32_t*)(HostOut + 0x34) = 1u;          // InstanceCount
-    *(uint32_t*)(HostOut + 0x38) = NameArrOff;  // OffsetInstanceNameOffsets
-    *(uint32_t*)(HostOut + 0x3C) = (uint32_t)Payload.size();
+    WriteLe<uint32_t>(HostOut + 0x2C, static_cast<uint32_t>(0x00000021u)); // WNODE_FLAG_ALL_DATA | WNODE_FLAG_FIXED_INSTANCE_SIZE
+    WriteLe<uint32_t>(HostOut + 0x30, static_cast<uint32_t>(0x40u));       // DataBlockOffset
+    WriteLe<uint32_t>(HostOut + 0x34, static_cast<uint32_t>(1u));          // InstanceCount
+    WriteLe<uint32_t>(HostOut + 0x38, static_cast<uint32_t>(NameArrOff));  // OffsetInstanceNameOffsets
+    WriteLe<uint32_t>(HostOut + 0x3C, static_cast<uint32_t>((uint32_t)Payload.size()));
     memcpy(HostOut + 0x40, Payload.data(), Payload.size());
-    *(uint32_t*)(HostOut + NameArrOff) = NameDataOff;
-    *(uint16_t*)(HostOut + NameDataOff) = InstNameBytes;
+    WriteLe<uint32_t>(HostOut + NameArrOff, static_cast<uint32_t>(NameDataOff));
+    WriteLe<uint16_t>(HostOut + NameDataOff, static_cast<uint16_t>(InstNameBytes));
     memcpy(HostOut + NameDataOff + 2u, kInstName, InstNameBytes);
     return STATUS_SUCCESS;
 }

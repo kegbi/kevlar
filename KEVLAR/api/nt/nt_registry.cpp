@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "nt_registry.h"
 #include "nt_reg_notify.h"
 #include "nt_query.h"
@@ -319,7 +320,7 @@ void CollectOverlaySubKeys(HANDLE KeyHandle, bool IsPureVReg, const std::wstring
             }
             if (St < 0)
                 break;
-            ULONG NameBytes = *(const ULONG*)(Buf.data() + 12);
+            ULONG NameBytes = ReadLe<ULONG>(Buf.data() + 12);
             if (16u + NameBytes > Buf.size())
                 continue;
             std::wstring SubName((const wchar_t*)(Buf.data() + 16), NameBytes / sizeof(wchar_t));
@@ -368,10 +369,10 @@ void CollectOverlayValues(HANDLE KeyHandle, bool IsPureVReg, const std::wstring&
             }
             if (St < 0)
                 break;
-            ULONG ValType = *(const ULONG*)(Buf.data() + 4);
-            ULONG DataOff = *(const ULONG*)(Buf.data() + 8);
-            ULONG DataLen = *(const ULONG*)(Buf.data() + 12);
-            ULONG NameBytes = *(const ULONG*)(Buf.data() + 16);
+            ULONG ValType = ReadLe<ULONG>(Buf.data() + 4);
+            ULONG DataOff = ReadLe<ULONG>(Buf.data() + 8);
+            ULONG DataLen = ReadLe<ULONG>(Buf.data() + 12);
+            ULONG NameBytes = ReadLe<ULONG>(Buf.data() + 16);
             if (20u + NameBytes > Buf.size() || DataOff > Buf.size() || DataLen > Buf.size() - DataOff)
                 continue;
             std::wstring ValName((const wchar_t*)(Buf.data() + 20), NameBytes / sizeof(wchar_t));
@@ -468,7 +469,7 @@ NTSTATUS h_ZwEnumerateKey(HANDLE KeyHandle, ULONG Index, uint32_t KeyInformation
             if (!HostInfo) return (NTSTATUS)0xC0000005L;
             BYTE* Out = (BYTE*)HostInfo;
             memset(Out, 0, Required);
-            *(ULONG*)(Out + 12) = NameBytes;
+            WriteLe<ULONG>(Out + 12, static_cast<ULONG>(NameBytes));
             if (NameBytes > 0) memcpy(Out + 16, SubName.c_str(), NameBytes);
             return 0;
         } else if (KeyInformationClass == 1) { // KeyNodeInformation
@@ -478,8 +479,8 @@ NTSTATUS h_ZwEnumerateKey(HANDLE KeyHandle, ULONG Index, uint32_t KeyInformation
             if (!HostInfo) return (NTSTATUS)0xC0000005L;
             BYTE* Out = (BYTE*)HostInfo;
             memset(Out, 0, Required);
-            *(ULONG*)(Out + 12) = 0xFFFFFFFFu;
-            *(ULONG*)(Out + 20) = NameBytes;
+            WriteLe<ULONG>(Out + 12, static_cast<ULONG>(0xFFFFFFFFu));
+            WriteLe<ULONG>(Out + 20, static_cast<ULONG>(NameBytes));
             if (NameBytes > 0) memcpy(Out + 24, SubName.c_str(), NameBytes);
             return 0;
         } else if (KeyInformationClass == 2) { // KeyFullInformation
@@ -504,12 +505,12 @@ NTSTATUS h_ZwEnumerateKey(HANDLE KeyHandle, ULONG Index, uint32_t KeyInformation
                 if (Vnb > MaxValName) MaxValName = Vnb;
                 if ((ULONG)V.Data.size() > MaxValData) MaxValData = (ULONG)V.Data.size();
             }
-            *(ULONG*)(Out + 0x0C) = 0xFFFFFFFFu;
-            *(ULONG*)(Out + 0x14) = (ULONG)GrandSubs.size();
-            *(ULONG*)(Out + 0x18) = MaxSub;
-            *(ULONG*)(Out + 0x20) = (ULONG)ChildVals.size();
-            *(ULONG*)(Out + 0x24) = MaxValName;
-            *(ULONG*)(Out + 0x28) = MaxValData;
+            WriteLe<ULONG>(Out + 0x0C, static_cast<ULONG>(0xFFFFFFFFu));
+            WriteLe<ULONG>(Out + 0x14, static_cast<ULONG>((ULONG)GrandSubs.size()));
+            WriteLe<ULONG>(Out + 0x18, static_cast<ULONG>(MaxSub));
+            WriteLe<ULONG>(Out + 0x20, static_cast<ULONG>((ULONG)ChildVals.size()));
+            WriteLe<ULONG>(Out + 0x24, static_cast<ULONG>(MaxValName));
+            WriteLe<ULONG>(Out + 0x28, static_cast<ULONG>(MaxValData));
             return 0;
         }
         return (NTSTATUS)0xC000000DL;
@@ -801,7 +802,7 @@ NTSTATUS h_ZwQueryKey(HANDLE KeyHandle, uint32_t KeyInformationClass, PVOID KeyI
             if (!HostInfo) return (NTSTATUS)0xC0000005L;
             BYTE* Out = (BYTE*)HostInfo;
             memset(Out, 0, Required);
-            *(ULONG*)(Out + 12) = NameBytes;
+            WriteLe<ULONG>(Out + 12, static_cast<ULONG>(NameBytes));
             if (NameBytes > 0) memcpy(Out + 16, KeyName.c_str(), NameBytes);
             return 0;
         } else if (KeyInformationClass == 1) { // KeyNodeInformation
@@ -811,9 +812,9 @@ NTSTATUS h_ZwQueryKey(HANDLE KeyHandle, uint32_t KeyInformationClass, PVOID KeyI
             if (!HostInfo) return (NTSTATUS)0xC0000005L;
             BYTE* Out = (BYTE*)HostInfo;
             memset(Out, 0, Required);
-            *(ULONG*)(Out + 12) = 0xFFFFFFFFu; // ClassOffset
-            *(ULONG*)(Out + 16) = 0;           // ClassLength
-            *(ULONG*)(Out + 20) = NameBytes;
+            WriteLe<ULONG>(Out + 12, static_cast<ULONG>(0xFFFFFFFFu)); // ClassOffset
+            WriteLe<ULONG>(Out + 16, static_cast<ULONG>(0));           // ClassLength
+            WriteLe<ULONG>(Out + 20, static_cast<ULONG>(NameBytes));
             if (NameBytes > 0) memcpy(Out + 24, KeyName.c_str(), NameBytes);
             return 0;
         } else if (KeyInformationClass == 2 || KeyInformationClass == 4) { // KeyFullInformation (2) / KeyCachedInformation (4)
@@ -841,21 +842,21 @@ NTSTATUS h_ZwQueryKey(HANDLE KeyHandle, uint32_t KeyInformationClass, PVOID KeyI
 
             BYTE* Out = (BYTE*)HostInfo;
             if (KeyInformationClass == 2) {
-                *(ULONG*)(Out + 0x0C) = 0xFFFFFFFFu;          // ClassOffset
-                *(ULONG*)(Out + 0x10) = 0;                    // ClassLength
-                *(ULONG*)(Out + 0x14) = (ULONG)SubKeys.size();// SubKeys
-                *(ULONG*)(Out + 0x18) = MaxNameBytes;         // MaxNameLen
-                *(ULONG*)(Out + 0x1C) = 0;                    // MaxClassLen
-                *(ULONG*)(Out + 0x20) = (ULONG)Values.size(); // Values
-                *(ULONG*)(Out + 0x24) = MaxValNameBytes;      // MaxValueNameLen
-                *(ULONG*)(Out + 0x28) = MaxValDataBytes;      // MaxValueDataLen
+                WriteLe<ULONG>(Out + 0x0C, static_cast<ULONG>(0xFFFFFFFFu));          // ClassOffset
+                WriteLe<ULONG>(Out + 0x10, static_cast<ULONG>(0));                    // ClassLength
+                WriteLe<ULONG>(Out + 0x14, static_cast<ULONG>((ULONG)SubKeys.size()));// SubKeys
+                WriteLe<ULONG>(Out + 0x18, static_cast<ULONG>(MaxNameBytes));         // MaxNameLen
+                WriteLe<ULONG>(Out + 0x1C, static_cast<ULONG>(0));                    // MaxClassLen
+                WriteLe<ULONG>(Out + 0x20, static_cast<ULONG>((ULONG)Values.size())); // Values
+                WriteLe<ULONG>(Out + 0x24, static_cast<ULONG>(MaxValNameBytes));      // MaxValueNameLen
+                WriteLe<ULONG>(Out + 0x28, static_cast<ULONG>(MaxValDataBytes));      // MaxValueDataLen
             } else {
-                *(ULONG*)(Out + 0x0C) = (ULONG)SubKeys.size();
-                *(ULONG*)(Out + 0x10) = MaxNameBytes;
-                *(ULONG*)(Out + 0x14) = (ULONG)Values.size();
-                *(ULONG*)(Out + 0x18) = MaxValNameBytes;
-                *(ULONG*)(Out + 0x1C) = MaxValDataBytes;
-                *(ULONG*)(Out + 0x24) = NameBytes;
+                WriteLe<ULONG>(Out + 0x0C, static_cast<ULONG>((ULONG)SubKeys.size()));
+                WriteLe<ULONG>(Out + 0x10, static_cast<ULONG>(MaxNameBytes));
+                WriteLe<ULONG>(Out + 0x14, static_cast<ULONG>((ULONG)Values.size()));
+                WriteLe<ULONG>(Out + 0x18, static_cast<ULONG>(MaxValNameBytes));
+                WriteLe<ULONG>(Out + 0x1C, static_cast<ULONG>(MaxValDataBytes));
+                WriteLe<ULONG>(Out + 0x24, static_cast<ULONG>(NameBytes));
             }
             return 0;
         } else if (KeyInformationClass == 3) { // KeyNameInformation
@@ -866,7 +867,7 @@ NTSTATUS h_ZwQueryKey(HANDLE KeyHandle, uint32_t KeyInformationClass, PVOID KeyI
             if (!HostInfo) return (NTSTATUS)0xC0000005L;
             BYTE* Out = (BYTE*)HostInfo;
             memset(Out, 0, Required);
-            *(ULONG*)(Out + 0) = FullNameBytes;
+            WriteLe<ULONG>(Out + 0, static_cast<ULONG>(FullNameBytes));
             if (FullNameBytes > 0) memcpy(Out + 4, FullNtPath.c_str(), FullNameBytes);
             return 0;
         }

@@ -38,9 +38,9 @@ void InvokeDebugPrintCallbacks(const std::string& RawMsg, ULONG ComponentId, ULO
         return;
     }
     memset(Host, 0, TotalBytes);
-    *(uint16_t*)(Host + 0x00) = MsgLen;
-    *(uint16_t*)(Host + 0x02) = (uint16_t)(MsgLen + 1u);
-    *(uint64_t*)(Host + 0x08) = BufUc + 0x10ULL;
+    WriteLe<uint16_t>(Host + 0x00, static_cast<uint16_t>(MsgLen));
+    WriteLe<uint16_t>(Host + 0x02, static_cast<uint16_t>((uint16_t)(MsgLen + 1u)));
+    WriteLe<uint64_t>(Host + 0x08, static_cast<uint64_t>(BufUc + 0x10ULL));
     if (MsgLen > 0) {
         memcpy(Host + 0x10, RawMsg.data(), MsgLen);
     }

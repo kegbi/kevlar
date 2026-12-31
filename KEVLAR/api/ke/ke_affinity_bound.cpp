@@ -78,10 +78,10 @@ void ApplyCpuIndexToSingleEngine(uc_engine* TargetUc, uint32_t CpuIdx) {
         if (auto* KpcrHost = (uint8_t*)UnicornMem::UcToHost(GsBase)) {
             KpcrHost[0x52] = (uint8_t)CpuIdx;
             KpcrHost[0x184] = (uint8_t)CpuIdx;
-            *(uint32_t*)(KpcrHost + 0x1A4) = CpuIdx;
-            *(uint64_t*)(KpcrHost + 0x248) = (1ULL << (CpuIdx & 63u));
+            WriteLe<uint32_t>(KpcrHost + 0x1A4, static_cast<uint32_t>(CpuIdx));
+            WriteLe<uint64_t>(KpcrHost + 0x248, static_cast<uint64_t>((1ULL << (CpuIdx & 63u))));
             KpcrHost[0x251] = (uint8_t)(CpuIdx & 63u);
-            *(uint32_t*)(KpcrHost + 0x254) = CpuIdx;
+            WriteLe<uint32_t>(KpcrHost + 0x254, static_cast<uint32_t>(CpuIdx));
         }
     }
     UnicornEmu::SetEngineMsrValue(TargetUc, 0xC0000103u, (uint64_t)CpuIdx);

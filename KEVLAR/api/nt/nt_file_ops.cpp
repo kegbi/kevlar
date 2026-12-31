@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "nt_file.h"
 #include "core/io/io_manager.h"
 #include "core/registry/virtual_fs.h"
@@ -258,8 +259,8 @@ NTSTATUS h_NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutin
             uint32_t CurOff = 0;
             while (CurOff + NameOff <= TotalAvail) {
                 const uint8_t* Ent = Base + CurOff;
-                uint32_t NextOff = *(const uint32_t*)(Ent + 0x00);
-                uint32_t FnLen = *(const uint32_t*)(Ent + NameLenOff);
+                uint32_t NextOff = ReadLe<uint32_t>(Ent + 0x00);
+                uint32_t FnLen = ReadLe<uint32_t>(Ent + NameLenOff);
                 if (CurOff + NameOff + FnLen > TotalAvail)
                     break;
                 uint32_t EntSize = (NextOff != 0 && CurOff + NextOff <= TotalAvail)
@@ -274,9 +275,9 @@ NTSTATUS h_NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutin
                 if (Keep && Compact.size() + EntSize <= Length) {
                     uint32_t OutOff = (uint32_t)Compact.size();
                     Compact.insert(Compact.end(), Ent, Ent + EntSize);
-                    *(uint32_t*)(Compact.data() + OutOff) = 0;
+                    WriteLe<uint32_t>(Compact.data() + OutOff, static_cast<uint32_t>(0));
                     if (HasPrev) {
-                        *(uint32_t*)(Compact.data() + PrevKeptOff) = OutOff - PrevKeptOff;
+                        WriteLe<uint32_t>(Compact.data() + PrevKeptOff, static_cast<uint32_t>(OutOff - PrevKeptOff));
                     }
                     PrevKeptOff = OutOff;
                     HasPrev = true;

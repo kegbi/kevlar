@@ -125,6 +125,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="core\exec\unicorn_engine.cpp" />
+    <ClCompile Include="core\exec\unicorn_engine_cpu_setup.cpp" />
     <ClCompile Include="core\exec\unicorn_engine_util.cpp" />
     <ClCompile Include="core\exec\emulation_loop.cpp">
       <ExceptionHandling>Async</ExceptionHandling>
@@ -289,6 +290,7 @@
     <ClCompile Include="api\rtl\rtl_ver_crt.cpp" />
     <ClCompile Include="api\rtl\rtl_generic_ext.cpp" />
     <ClCompile Include="api\rtl\crt_string.cpp" />
+    <ClCompile Include="api\rtl\crt_string_ops.cpp" />
     <ClCompile Include="api\wdf\wdf_loader.cpp" />
     <ClCompile Include="api\wdf\wdf_core.cpp" />
     <ClCompile Include="api\wdf\wdf_device.cpp" />
@@ -425,6 +427,11 @@
     <ClInclude Include="include\common.h" />
     <ClInclude Include="include\kevlar_pch.h" />
     <ClInclude Include="include\nt_define.h" />
+    <ClInclude Include="include\ntstatus\nt_status_base.h" />
+    <ClInclude Include="include\ntstatus\nt_status_subsystem_a.h" />
+    <ClInclude Include="include\ntstatus\nt_status_subsystem_b.h" />
+    <ClInclude Include="include\ntstatus\nt_status_warnings.h" />
+    <ClInclude Include="include\unaligned_io.h" />
     <ClInclude Include="include\ntoskrnl_struct.h" />
     <ClInclude Include="include\utils.h" />
     <ClInclude Include="host\config\config.h" />

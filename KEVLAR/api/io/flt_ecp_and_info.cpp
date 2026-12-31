@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "flt_ecp_and_info.h"
 #include "flt_internal.h"
 #include "host/providers/provider.h"
@@ -151,28 +152,28 @@ NTSTATUS h_FltBuildDefaultSecurityDescriptor(PSECURITY_DESCRIPTOR* SecurityDescr
 
     uint8_t SdBuf[kTotalSize] = {};
     SdBuf[0] = 1; // SECURITY_DESCRIPTOR_REVISION
-    *(uint16_t*)(SdBuf + 2) = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT
-    *(uint32_t*)(SdBuf + 4) = kOwnerOff;
-    *(uint32_t*)(SdBuf + 8) = kGroupOff;
-    *(uint32_t*)(SdBuf + 16) = kDaclOff;
+    WriteLe<uint16_t>(SdBuf + 2, static_cast<uint16_t>(0x8004u)); // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    WriteLe<uint32_t>(SdBuf + 4, static_cast<uint32_t>(kOwnerOff));
+    WriteLe<uint32_t>(SdBuf + 8, static_cast<uint32_t>(kGroupOff));
+    WriteLe<uint32_t>(SdBuf + 16, static_cast<uint32_t>(kDaclOff));
 
     uint8_t* Dacl = SdBuf + kDaclOff;
     Dacl[0] = 2; // ACL_REVISION
-    *(uint16_t*)(Dacl + 2) = (uint16_t)kDaclSize;
-    *(uint16_t*)(Dacl + 4) = 2; // AceCount
+    WriteLe<uint16_t>(Dacl + 2, static_cast<uint16_t>((uint16_t)kDaclSize));
+    WriteLe<uint16_t>(Dacl + 4, static_cast<uint16_t>(2)); // AceCount
 
     // ACE 0: ACCESS_ALLOWED_ACE for S-1-5-18
     uint8_t* Ace0 = Dacl + 8;
     Ace0[0] = 0; // ACCESS_ALLOWED_ACE_TYPE
-    *(uint16_t*)(Ace0 + 2) = 20;
-    *(uint32_t*)(Ace0 + 4) = Mask;
+    WriteLe<uint16_t>(Ace0 + 2, static_cast<uint16_t>(20));
+    WriteLe<uint32_t>(Ace0 + 4, static_cast<uint32_t>(Mask));
     memcpy(Ace0 + 8, kSystemSid, sizeof(kSystemSid));
 
     // ACE 1: ACCESS_ALLOWED_ACE for S-1-5-32-544
     uint8_t* Ace1 = Ace0 + 20;
     Ace1[0] = 0; // ACCESS_ALLOWED_ACE_TYPE
-    *(uint16_t*)(Ace1 + 2) = 24;
-    *(uint32_t*)(Ace1 + 4) = Mask;
+    WriteLe<uint16_t>(Ace1 + 2, static_cast<uint16_t>(24));
+    WriteLe<uint32_t>(Ace1 + 4, static_cast<uint32_t>(Mask));
     memcpy(Ace1 + 8, kAdminsSid, sizeof(kAdminsSid));
 
     memcpy(SdBuf + kOwnerOff, kSystemSid, sizeof(kSystemSid));

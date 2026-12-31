@@ -252,8 +252,8 @@ NTSTATUS h_ObQueryNameString(PVOID Object, PVOID ObjectNameInfo, ULONG Length, P
 
     if (ResolvedName.empty() && !IsSyntheticProcessAddress(ObjVal) && !IsSyntheticThreadAddress(ObjVal)) {
         if (const auto* HostBytes = (const uint8_t*)UnicornMem::UcToHost(ObjVal)) {
-            const int16_t Type = *(const int16_t*)(HostBytes + 0);
-            const uint16_t Size = *(const uint16_t*)(HostBytes + 2);
+            const int16_t Type = ReadLe<int16_t>(HostBytes + 0);
+            const uint16_t Size = ReadLe<uint16_t>(HostBytes + 2);
             if (ObjVal == DRIVER_OBJ_BASE_UC || (Type == 4 && Size >= sizeof(_DRIVER_OBJECT))) {
                 const auto* Drv = (const _DRIVER_OBJECT*)HostBytes;
                 ResolvedName = ResolveGuestUnicodeString(Drv->DriverName);
@@ -529,7 +529,7 @@ NTSTATUS h_ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK DesiredAccess, _
                 for (uint64_t Off = 0; Off + 7ULL <= 0x30ULL; ++Off) {
                     const uint8_t* P = NtosHost + Rva + Off;
                     if (P[0] == 0x0Fu && P[1] == 0xB6u && P[2] == 0x0Du) {
-                        const int32_t Disp = *(const int32_t*)(P + 3);
+                        const int32_t Disp = ReadLe<int32_t>(P + 3);
                         const int64_t Target = (int64_t)(Rva + Off + 7ULL) + (int64_t)Disp;
                         if (Target > 0 && (uint64_t)Target < Mod.Size) {
                             sObHeaderCookie = NtosHost[Target];
@@ -608,7 +608,7 @@ NTSTATUS h_ObGetObjectSecurity(PVOID Object, PVOID* SecurityDescriptor, PBOOLEAN
     if (auto* SdBytes = (uint8_t*)UnicornMem::UcToHost(SdUc)) {
         memset(SdBytes, 0, 0x40);
         SdBytes[0] = 1; // SECURITY_DESCRIPTOR_REVISION
-        *(uint16_t*)(SdBytes + 2) = 0x8004u; // SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL = allow all)
+        WriteLe<uint16_t>(SdBytes + 2, static_cast<uint16_t>(0x8004u)); // SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL = allow all)
     }
     *HostSdOut = (PVOID)SdUc;
     *HostAllocOut = TRUE;

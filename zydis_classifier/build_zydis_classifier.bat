@@ -24,7 +24,7 @@ if errorlevel 1 exit /b %errorlevel%
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 
 set "OBJ_FILE=%TEMP%\zydis_vm_classifier_%RANDOM%.obj"
-cl.exe /nologo /std:c++20 /O2 /EHsc /I "%VCPKG_INST%\include" "%ROOT%\main.cpp" ^
+cl.exe /nologo /std:c++20 /O2 /EHsc /I "%VCPKG_INST%\include" /I "%KEVLAR_ROOT%\libs" "%ROOT%\main.cpp" ^
     /Fe:"%OUT_DIR%\zydis_vm_classifier.exe" ^
     /Fo:"%OBJ_FILE%" ^
     /link /LIBPATH:"%VCPKG_INST%\lib" Zydis.lib Zycore.lib

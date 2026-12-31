@@ -68,7 +68,7 @@ void h_KeInitializeEvent(_KEVENT* Event, _EVENT_TYPE Type, BOOLEAN State) {
         HostEvent->Header.WaitListHead.Flink = (PLIST_ENTRY)WlhUcAddr;
         HostEvent->Header.WaitListHead.Blink = (PLIST_ENTRY)WlhUcAddr;
         HostEvent->Header.Type = Type;
-        *(WORD*)((char*)&HostEvent->Header.Lock + 1) = 0x600;
+        WriteLe<WORD>((char*)&HostEvent->Header.Lock + 1, static_cast<WORD>(0x600));
     }
 
     HANDLE hEvent = CreateEventW(NULL, (Type == 0) ? TRUE : FALSE, State ? TRUE : FALSE, NULL);

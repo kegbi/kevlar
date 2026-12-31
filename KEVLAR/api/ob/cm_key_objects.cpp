@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "cm_callback.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
@@ -94,8 +95,8 @@ uint64_t GetOrCreateKeyObject(HANDLE KeyHandle, const std::wstring& NtPath) {
         return 0;
     }
     memset(BodyHost, 0, kCmKeyBodySize);
-    *(uint32_t*)(BodyHost + 0x00) = 0x6B793032u; // '20yk' (_CM_KEY_BODY Type marker)
-    *(uint64_t*)(BodyHost + 0x08) = (uint64_t)(uintptr_t)KeyHandle;
+    WriteLe<uint32_t>(BodyHost + 0x00, static_cast<uint32_t>(0x6B793032u)); // '20yk' (_CM_KEY_BODY Type marker)
+    WriteLe<uint64_t>(BodyHost + 0x08, static_cast<uint64_t>((uint64_t)(uintptr_t)KeyHandle));
 
     bool Duplicate = false;
     uint64_t WinnerUc = KeyObjUc;

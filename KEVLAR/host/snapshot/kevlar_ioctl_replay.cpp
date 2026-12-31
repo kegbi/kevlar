@@ -1,3 +1,4 @@
+#include "include/unaligned_io.h"
 #include "host/config/kevlar_snapshot.h"
 #include "host/snapshot/kevlar_snapshot_internal.h"
 #include "host/config/config.h"
@@ -58,7 +59,7 @@ void EnsureNtoskrnlRuntimeGlobals(uc_engine* Uc) {
             const uint8_t* P = Img + PsExRva + Off;
             if (P[0] == 0x48 && P[1] == 0x8B && P[2] == 0x05 &&
                 P[7] == 0x48 && P[8] == 0x8B && P[9] == 0x58 && P[10] == 0x78) {
-                int32_t Disp32 = *(const int32_t*)(P + 3);
+                int32_t Disp32 = ReadLe<int32_t>(P + 3);
                 int64_t GlobalsSigned = (int64_t)PsExRva + (int64_t)Off + 7 + (int64_t)Disp32;
                 if (GlobalsSigned > 0 && (uint64_t)GlobalsSigned + 8 <= Mod.Size) {
                     uint64_t GlobalsRva = (uint64_t)GlobalsSigned;
