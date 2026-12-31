@@ -100,7 +100,7 @@ void UnicornEmu::BuildSentinelIat(PEFile* Module, uint64_t TargetBaseUc) {
 
     const size_t MaxDescsByDir = ImportDir->Size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
     auto ImportDesc = (PIMAGE_IMPORT_DESCRIPTOR)(UcHostBase + ImportDir->VirtualAddress);
-    auto Ntdll = LoadLibraryA("ntdll.dll");
+    auto Ntdll = GetModuleHandleA("ntdll.dll");
 
     int CountProvider = 0;
     int CountPassthrough = 0;
@@ -382,10 +382,6 @@ uint64_t UnicornEmu::MapSystemModule(PEFile* Module, const char* Name) {
         return 0;
 
     UnicornMem::TrackExistingOwned(UcBase, ModHostCopy, AlignedSize, Name);
-
-    uc_hook Hh;
-    uc_hook_add(PrimaryEngine, &Hh, UC_HOOK_CODE, (void*)Hooks::OnSysModExec, nullptr,
-        UcBase, UcBase + AlignedSize - 1);
 
     SysModInfo Info;
     Info.UcBase = UcBase;

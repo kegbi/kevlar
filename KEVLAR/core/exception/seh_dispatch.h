@@ -103,6 +103,10 @@ bool IsPendingFilterDispatch();
 struct ScopedNestedContext {
     ScopedNestedContext();
     ~ScopedNestedContext();
+    ScopedNestedContext(const ScopedNestedContext&) = delete;
+    ScopedNestedContext& operator=(const ScopedNestedContext&) = delete;
+    ScopedNestedContext(ScopedNestedContext&&) = delete;
+    ScopedNestedContext& operator=(ScopedNestedContext&&) = delete;
 private:
     void* Saved = nullptr;
 };

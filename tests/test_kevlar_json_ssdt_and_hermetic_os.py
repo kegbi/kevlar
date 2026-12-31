@@ -307,7 +307,9 @@ class TestKevlarJsonSsdtAndHermeticOs(KevlarTestBase):
         underflow_raw = ((-0x300000 << 4) | 0) & 0xFFFFFFFF
         self.assertIsNone(_decode_x64_ssdt_entry(table_rva, underflow_raw, mod_size))
 
-        hooks_src = (KEVLAR_ROOT / "KEVLAR" / "core" / "exec" / "unicorn_hooks.cpp").read_text(encoding="utf-8")
+        hooks_src = (
+            (KEVLAR_ROOT / "KEVLAR" / "core" / "exec" / "unicorn_hooks_sysmod.cpp").read_text(encoding="utf-8")
+        )
         self.assertIn("DecodeX64SsdtEntry", hooks_src)
         self.assertIn("const int32_t* Tbl", hooks_src)
         self.assertNotIn("const uint32_t* Tbl", hooks_src)

@@ -53,7 +53,6 @@ namespace ntoskrnl_export {
     }
 
     void InitializePsLoadedModuleList() {
-        PsLoadedModuleList = Environment::PsLoadedModuleList;
     }
 
     void InitializeRuntimeValues() {
@@ -267,7 +266,7 @@ namespace ntoskrnl_export {
         Provider::AddDataImpl("KdEnteredDebugger", &KdEnteredDebugger, sizeof(KdEnteredDebugger));
         Provider::AddDataImpl("PsInitialSystemProcess", &PsInitialSystemProcess, sizeof(PsInitialSystemProcess));
         {
-            uint64_t SentUc = (uint64_t)PsLoadedModuleList;
+            uint64_t SentUc = (uint64_t)Environment::PsLoadedModuleList;
             if (!SentUc) {
                 SentUc = UnicornMem::AllocateVariable(
                     UnicornEmu::PrimaryEngine, sizeof(LIST_ENTRY), "PsLoadedModuleList.Head");
@@ -276,7 +275,6 @@ namespace ntoskrnl_export {
                     SentHost->Blink = (LIST_ENTRY*)SentUc;
                 }
                 Environment::PsLoadedModuleList = (PKLDR_DATA_TABLE_ENTRY)SentUc;
-                PsLoadedModuleList = Environment::PsLoadedModuleList;
             }
             if (SentUc) {
                 std::unique_lock<std::shared_mutex> PGuard(Provider::ProviderLock);

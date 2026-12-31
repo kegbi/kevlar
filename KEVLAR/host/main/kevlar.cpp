@@ -52,11 +52,31 @@ __forceinline void InitExeDir() {
         KevlarGlobal::ExeDir = ".\\";
 }
 
+static void WriteStderrRaw(const char* Msg, size_t Len) {
+    HANDLE H = GetStdHandle(STD_ERROR_HANDLE);
+    if (H && H != INVALID_HANDLE_VALUE && Msg && Len > 0) {
+        DWORD Written = 0;
+        WriteFile(H, Msg, (DWORD)Len, &Written, nullptr);
+    }
+}
+
+struct KevlarSessionGuard {
+    bool Active = false;
+    ~KevlarSessionGuard() {
+        if (Active) {
+            HashFastpath::LogStats();
+            HashFastpath::Reset();
+            UnicornEmu::Shutdown();
+            UnicornEmu::CloseModReadLog();
+        }
+    }
+};
+
 int main(int Argc, char* Argv[]) {
     std::set_terminate([]() {
-        Logger::Log("{RED}=== std::terminate() called === (thread %u){RESET}\n", GetCurrentThreadId());
-        fflush(stdout);
-        fflush(stderr);
+        char Buf[128] = {};
+        int N = snprintf(Buf, sizeof(Buf), "=== std::terminate() called === (thread %lu)\n", (unsigned long)GetCurrentThreadId());
+        if (N > 0) WriteStderrRaw(Buf, (size_t)N);
         abort();
     });
 
@@ -65,30 +85,38 @@ int main(int Argc, char* Argv[]) {
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ExInfo) -> LONG {
         auto Rec = ExInfo->ExceptionRecord;
         auto Ctx = ExInfo->ContextRecord;
-        Logger::Log("{RED}=== KEVLAR HOST CRASH === (thread %u){RESET}\n", GetCurrentThreadId());
-        Logger::Log("{RED}Exception 0x%08x at RIP=0x%llx{RESET}\n", Rec->ExceptionCode, Ctx->Rip);
+        char Buf[1024] = {};
+        int Pos = snprintf(Buf, sizeof(Buf),
+            "=== KEVLAR HOST CRASH === (thread %lu)\n"
+            "Exception 0x%08lx at RIP=0x%llx\n",
+            (unsigned long)GetCurrentThreadId(),
+            (unsigned long)Rec->ExceptionCode,
+            (unsigned long long)Ctx->Rip);
         HMODULE HMod = nullptr;
-        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)Ctx->Rip, &HMod);
-        if (HMod) {
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)Ctx->Rip, &HMod) && HMod && Pos > 0 && Pos < (int)sizeof(Buf)) {
             char ModName[MAX_PATH] = {};
             GetModuleFileNameA(HMod, ModName, MAX_PATH);
-            Logger::Log("{RED}Module: %s + 0x%llx{RESET}\n", ModName, Ctx->Rip - (uint64_t)HMod);
+            Pos += snprintf(Buf + Pos, sizeof(Buf) - (size_t)Pos, "Module: %s + 0x%llx\n",
+                ModName, (unsigned long long)(Ctx->Rip - (uint64_t)HMod));
         }
-        Logger::Log("{RED}RAX=0x%llx RBX=0x%llx RCX=0x%llx RDX=0x%llx{RESET}\n",
-            Ctx->Rax, Ctx->Rbx, Ctx->Rcx, Ctx->Rdx);
-        Logger::Log("{RED}RSI=0x%llx RDI=0x%llx RSP=0x%llx RBP=0x%llx{RESET}\n",
-            Ctx->Rsi, Ctx->Rdi, Ctx->Rsp, Ctx->Rbp);
-        Logger::Log("{RED}R8=0x%llx R9=0x%llx R10=0x%llx R11=0x%llx{RESET}\n",
-            Ctx->R8, Ctx->R9, Ctx->R10, Ctx->R11);
-        Logger::Log("{RED}R12=0x%llx R13=0x%llx R14=0x%llx R15=0x%llx{RESET}\n",
-            Ctx->R12, Ctx->R13, Ctx->R14, Ctx->R15);
-        if (Rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Rec->NumberParameters >= 2) {
-            Logger::Log("{RED}Access violation: %s address 0x%llx{RESET}\n",
+        if (Pos > 0 && Pos < (int)sizeof(Buf)) {
+            Pos += snprintf(Buf + Pos, sizeof(Buf) - (size_t)Pos,
+                "RAX=0x%llx RBX=0x%llx RCX=0x%llx RDX=0x%llx\n"
+                "RSI=0x%llx RDI=0x%llx RSP=0x%llx RBP=0x%llx\n"
+                "R8=0x%llx R9=0x%llx R10=0x%llx R11=0x%llx\n"
+                "R12=0x%llx R13=0x%llx R14=0x%llx R15=0x%llx\n",
+                (unsigned long long)Ctx->Rax, (unsigned long long)Ctx->Rbx, (unsigned long long)Ctx->Rcx, (unsigned long long)Ctx->Rdx,
+                (unsigned long long)Ctx->Rsi, (unsigned long long)Ctx->Rdi, (unsigned long long)Ctx->Rsp, (unsigned long long)Ctx->Rbp,
+                (unsigned long long)Ctx->R8,  (unsigned long long)Ctx->R9,  (unsigned long long)Ctx->R10, (unsigned long long)Ctx->R11,
+                (unsigned long long)Ctx->R12, (unsigned long long)Ctx->R13, (unsigned long long)Ctx->R14, (unsigned long long)Ctx->R15);
+        }
+        if (Rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Rec->NumberParameters >= 2 && Pos > 0 && Pos < (int)sizeof(Buf)) {
+            Pos += snprintf(Buf + Pos, sizeof(Buf) - (size_t)Pos,
+                "Access violation: %s address 0x%llx\n",
                 Rec->ExceptionInformation[0] == 0 ? "read" : "write",
-                Rec->ExceptionInformation[1]);
+                (unsigned long long)Rec->ExceptionInformation[1]);
         }
-        fflush(stdout);
-        fflush(stderr);
+        if (Pos > 0) WriteStderrRaw(Buf, (size_t)((Pos < (int)sizeof(Buf)) ? Pos : (int)sizeof(Buf) - 1));
         return EXCEPTION_EXECUTE_HANDLER;
     });
     InitExeDir();
@@ -186,28 +214,36 @@ int main(int Argc, char* Argv[]) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     Logger::Log("{GRN}Process priority: HIGH, Thread priority: HIGHEST{RESET}\n");
 
-    Logger::Log("{GRY}Loading NTDLL Symbol (offline=%d)...{RESET}\n", KevlarGlobal::OfflineMode ? 1 : 0);
-    symparser::download_symbols(GetHostSystem32FilePath("ntdll.dll").c_str());
+    if (!KevlarGlobal::OfflineMode) {
+        Logger::Log("{GRY}Loading NTDLL Symbol (offline=0)...{RESET}\n");
+        symparser::download_symbols(GetHostSystem32FilePath("ntdll.dll").c_str());
 
-    Logger::Log("{GRY}Loading NTOSKRNL Symbol (offline=%d)...{RESET}\n", KevlarGlobal::OfflineMode ? 1 : 0);
-    symparser::download_symbols(GetHostSystem32FilePath("ntoskrnl.exe").c_str());
+        Logger::Log("{GRY}Loading NTOSKRNL Symbol (offline=0)...{RESET}\n");
+        symparser::download_symbols(GetHostSystem32FilePath("ntoskrnl.exe").c_str());
 
-    Logger::Log("{GRN}Symbols ready{RESET}\n");
+        Logger::Log("{GRN}Symbols ready{RESET}\n");
+    } else {
+        Logger::Log("{GRY}Offline mode: skipping eager symbol preload (offline=1){RESET}\n");
+    }
 
     if (!UnicornEmu::Initialize()) {
         Logger::Log("{RED}Failed to initialize Unicorn engine{RESET}\n");
         return 1;
     }
+    KevlarSessionGuard SessionGuard{true};
 
     Logger::Log("{GRN}Initialized.{RESET}");
 
     Environment::InitializeSystemModules();
+    UnicornEmu::InstallSysModExecHook(UnicornEmu::PrimaryEngine);
     UnicornEmu::RefreshIdtForNtoskrnl();
     ntoskrnl_provider::Initialize();
     ntoskrnl_export::Initialize();
 
     UnicornEmu::PatchSystemModuleExports();
-    UnicornEmu::BuildSysModFuncCache();
+    if (UnicornEmu::DiagnosticHooksEnabled) {
+        UnicornEmu::BuildSysModFuncCache();
+    }
 
     Logger::Log("{CYN}Loading driver module{RESET}\n");
 
@@ -368,18 +404,25 @@ int main(int Argc, char* Argv[]) {
     QueryPerformanceFrequency(&RunFreq);
     QueryPerformanceCounter(&RunStart);
 
-    static std::atomic<bool> WatchdogActive{true};
+    struct WatchdogCtx {
+        std::atomic<bool> Active{true};
+        HANDLE StopEvent = nullptr;
+    };
+    WatchdogCtx WdCtx;
     HANDLE WatchdogThread = nullptr;
     if (KevlarGlobal::MaxSeconds > 0) {
-        WatchdogActive.store(true, std::memory_order_release);
-        WatchdogThread = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        WdCtx.StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        WatchdogThread = CreateThread(nullptr, 0, [](LPVOID Param) -> DWORD {
+            auto* Ctx = (WatchdogCtx*)Param;
             LARGE_INTEGER F, S, N;
             QueryPerformanceFrequency(&F);
             QueryPerformanceCounter(&S);
             int64_t PauseBase = GetTotalHostPauseQpcTicks();
-            while (WatchdogActive.load(std::memory_order_acquire)) {
-                Sleep(100);
-                if (!WatchdogActive.load(std::memory_order_acquire)) break;
+            while (Ctx->Active.load(std::memory_order_acquire)) {
+                if (Ctx->StopEvent && WaitForSingleObject(Ctx->StopEvent, 100) == WAIT_OBJECT_0)
+                    break;
+                if (!Ctx->StopEvent) Sleep(100);
+                if (!Ctx->Active.load(std::memory_order_acquire)) break;
                 QueryPerformanceCounter(&N);
                 int64_t PauseDelta = GetTotalHostPauseQpcTicks() - PauseBase;
                 if (PauseDelta < 0) PauseDelta = 0;
@@ -391,21 +434,23 @@ int main(int Argc, char* Argv[]) {
                     KevlarGlobal::SetStopReason("max_seconds");
                     {
                         std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
-                        for (auto& [Id, Ctx] : UnicornThread::ThreadMap) {
-                            if (Ctx && Ctx->Running && Ctx->Engine) uc_emu_stop(Ctx->Engine);
+                        for (auto& [Id, ThCtx] : UnicornThread::ThreadMap) {
+                            if (ThCtx && ThCtx->Running && ThCtx->Engine) uc_emu_stop(ThCtx->Engine);
                         }
                     }
                     UnicornEmu::StopAllActiveTransientEngines();
                     if (UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
-                    for (int WaitIdx = 0; WaitIdx < 20 && WatchdogActive.load(std::memory_order_acquire); ++WaitIdx) {
-                        Sleep(10);
+                    for (int WaitIdx = 0; WaitIdx < 20 && Ctx->Active.load(std::memory_order_acquire); ++WaitIdx) {
+                        if (Ctx->StopEvent && WaitForSingleObject(Ctx->StopEvent, 10) == WAIT_OBJECT_0)
+                            break;
+                        if (!Ctx->StopEvent) Sleep(10);
                     }
-                    if (WatchdogActive.load(std::memory_order_acquire) && UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
+                    if (Ctx->Active.load(std::memory_order_acquire) && UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
                     break;
                 }
             }
             return 0;
-        }, nullptr, 0, nullptr);
+        }, &WdCtx, 0, nullptr);
     }
 
     if (!KevlarGlobal::SaveSnapshotOnSymlinkDir.empty()) {
@@ -537,6 +582,11 @@ int main(int Argc, char* Argv[]) {
                 }
             }
 
+            if (!EverHadThreads && !AnyRunning && !KeHasActiveVirtualTimers() && !KeHasQueuedOrRunningDpcs()) {
+                Logger::Log("{CYN}No worker threads, timers, or DPCs active; finishing wait loop{RESET}\n");
+                break;
+            }
+
             if (!EverHadThreads && Elapsed >= (KevlarGlobal::BatchMode ? 0.05 : 0.3)) {
                 Logger::Log("{CYN}No worker threads spawned; finishing wait loop{RESET}\n");
                 break;
@@ -625,10 +675,16 @@ int main(int Argc, char* Argv[]) {
         }
     }
 
-    WatchdogActive.store(false, std::memory_order_release);
+    WdCtx.Active.store(false, std::memory_order_release);
+    if (WdCtx.StopEvent) SetEvent(WdCtx.StopEvent);
     if (WatchdogThread) {
         WaitForSingleObject(WatchdogThread, 1000);
         CloseHandle(WatchdogThread);
+        WatchdogThread = nullptr;
+    }
+    if (WdCtx.StopEvent) {
+        CloseHandle(WdCtx.StopEvent);
+        WdCtx.StopEvent = nullptr;
     }
 
     {
@@ -706,6 +762,7 @@ int main(int Argc, char* Argv[]) {
             FinalStopReason.c_str(), KevlarTelemetry::GetElapsedSeconds(), ExitCode);
     }
 
+    SessionGuard.Active = false;
     HashFastpath::LogStats();
     HashFastpath::Reset();
     UnicornEmu::Shutdown();

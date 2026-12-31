@@ -102,6 +102,44 @@ State& Get() {
     return Instance;
 }
 
+void Reset() {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.DriverPath.clear();
+    S.StopReason = "completed";
+    S.DriverBase = 0;
+    S.DriverEntryRva = 0;
+    S.DriverEntryStatus = 0;
+    S.TotalBlocks.store(0, std::memory_order_relaxed);
+    S.TotalInsns.store(0, std::memory_order_relaxed);
+    S.DriverEntryCompleted = false;
+    S.DriverUnloadExecuted = false;
+    S.HasFinalRegs = false;
+    S.DriverUnloadAddr = 0;
+    S.ElapsedSeconds = 0.0;
+    S.SehCount = 0;
+    S.AtomicSehCount.store(0, std::memory_order_relaxed);
+    S.HostStepSimdCount.store(0, std::memory_order_relaxed);
+    S.CpuidProbeCount.store(0, std::memory_order_relaxed);
+    S.RdmsrProbeCount.store(0, std::memory_order_relaxed);
+    S.ResolvedApis.clear();
+    S.UnimplementedStubs.clear();
+    S.CpuidProbes.clear();
+    S.RdmsrProbes.clear();
+    S.Devices.clear();
+    S.FltFilters.clear();
+    S.ObCallbacks.clear();
+    S.MajorFunctions.fill(0);
+    S.Callbacks.clear();
+    S.VfsPaths.clear();
+    S.VregPaths.clear();
+    S.IoctlReplays.clear();
+    S.BbRing.clear();
+    S.BbRingWriteIdx = 0;
+    S.FinalRegs.fill(0);
+    S.KstructAccesses.clear();
+}
+
 std::string WideToUtf8(const std::wstring& W) {
     if (W.empty()) return {};
     int Len = WideCharToMultiByte(CP_UTF8, 0, W.c_str(), (int)W.size(), nullptr, 0, nullptr, nullptr);

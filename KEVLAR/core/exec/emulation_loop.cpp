@@ -1,5 +1,6 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/x64_regs.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
 #include "core/exec/instruction_emulator.h"
@@ -235,13 +236,15 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
         R.HostCrash = true;
         if (!R.ExceptionCode) R.ExceptionCode = GetExceptionCode();
         uc_reg_read(Uc, UC_X86_REG_RIP, &R.CrashRip);
-        uc_reg_read(Uc, UC_X86_REG_RSP, &R.CrashRsp);
-        uc_reg_read(Uc, UC_X86_REG_RAX, &R.CrashRax);
-        uc_reg_read(Uc, UC_X86_REG_RCX, &R.CrashRcx);
-        uc_reg_read(Uc, UC_X86_REG_RDX, &R.CrashRdx);
-        uc_reg_read(Uc, UC_X86_REG_R8, &R.CrashR8);
-        uc_reg_read(Uc, UC_X86_REG_R9, &R.CrashR9);
-        uc_reg_read(Uc, UC_X86_REG_RBX, &R.CrashRbx);
+        UnicornRegs::GprSnapshot CrashGprs{};
+        UnicornRegs::ReadGprs(Uc, CrashGprs);
+        R.CrashRax = CrashGprs.Val[0];
+        R.CrashRbx = CrashGprs.Val[1];
+        R.CrashRcx = CrashGprs.Val[2];
+        R.CrashRdx = CrashGprs.Val[3];
+        R.CrashRsp = CrashGprs.Val[7];
+        R.CrashR8  = CrashGprs.Val[8];
+        R.CrashR9  = CrashGprs.Val[9];
         R.Ok = false;
     }
 
@@ -269,25 +272,25 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
     Logger::Log("{CYN}%s at 0x%llx (until 0x%llx){RESET}\n", ModeLabel, EntryPoint, SENTINEL_RET_ADDR);
 
     UnicornEmu::LastObservedRip.store(EntryPoint, std::memory_order_relaxed);
-    uc_hook HeartbeatBlockHook = 0;
-    if (!KevlarGlobal::BatchMode && KevlarGlobal::FastTcgMode) {
-        static auto OnHeartbeatBlock = [](uc_engine*, uint64_t Addr, uint32_t, void*) {
-            UnicornEmu::LastObservedRip.store(Addr, std::memory_order_relaxed);
-        };
-        using HbBlockFn = void(*)(uc_engine*, uint64_t, uint32_t, void*);
-        static HbBlockFn HbBlockPtr = OnHeartbeatBlock;
-        uc_hook_add(Uc, &HeartbeatBlockHook, UC_HOOK_BLOCK, (void*)HbBlockPtr, nullptr, 1, 0);
-    }
 
-    static std::atomic<bool> HeartbeatRunning{true};
-    HeartbeatRunning.store(true, std::memory_order_release);
-    HANDLE HeartbeatThread = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+    struct HeartbeatCtx {
+        std::atomic<bool> Running{true};
+        HANDLE StopEvent = nullptr;
+    };
+    auto* HbCtx = new HeartbeatCtx();
+    HbCtx->StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE HeartbeatThread = CreateThread(nullptr, 0, [](LPVOID Param) -> DWORD {
+        auto* Ctx = (HeartbeatCtx*)Param;
         LARGE_INTEGER Freq, Start;
         QueryPerformanceFrequency(&Freq);
         QueryPerformanceCounter(&Start);
-        while (HeartbeatRunning.load(std::memory_order_acquire)) {
-            Sleep(5000);
-            if (!HeartbeatRunning.load(std::memory_order_acquire)) break;
+        while (Ctx->Running.load(std::memory_order_acquire)) {
+            if (Ctx->StopEvent && WaitForSingleObject(Ctx->StopEvent, 5000) == WAIT_OBJECT_0)
+                break;
+            if (!Ctx->StopEvent) {
+                Sleep(5000);
+            }
+            if (!Ctx->Running.load(std::memory_order_acquire)) break;
             UnicornEmu::UpdateKusdTimeValues();
             uint64_t Rip = UnicornEmu::LastObservedRip.load(std::memory_order_relaxed);
             LARGE_INTEGER Now;
@@ -309,7 +312,23 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
             }
         }
         return 0;
-    }, nullptr, 0, nullptr);
+    }, HbCtx, 0, nullptr);
+
+    auto StopHeartbeat = [&]() {
+        HbCtx->Running.store(false, std::memory_order_release);
+        if (HbCtx->StopEvent) SetEvent(HbCtx->StopEvent);
+        if (HeartbeatThread) {
+            WaitForSingleObject(HeartbeatThread, 1000);
+            CloseHandle(HeartbeatThread);
+            HeartbeatThread = nullptr;
+        }
+        if (HbCtx->StopEvent) {
+            CloseHandle(HbCtx->StopEvent);
+            HbCtx->StopEvent = nullptr;
+        }
+        delete HbCtx;
+        HbCtx = nullptr;
+    };
 
     struct ScopedPrimaryTid {
         uc_engine* Target;
@@ -325,10 +344,7 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
 
     if (KevlarGlobal::GdbPort > 0) {
         if (!GdbStub::Start(Uc, KevlarGlobal::GdbPort, EntryPoint)) {
-            HeartbeatRunning.store(false, std::memory_order_release);
-            WaitForSingleObject(HeartbeatThread, 1000);
-            CloseHandle(HeartbeatThread);
-            if (HeartbeatBlockHook) uc_hook_del(Uc, HeartbeatBlockHook);
+            StopHeartbeat();
             KevlarGlobal::SetStopReason("gdb_start_failed");
             return false;
         }
@@ -342,12 +358,7 @@ static bool RunEmulationWithHeartbeat(uc_engine* Uc, uint64_t EntryPoint, const 
 
     auto LoopResult = RunEmulationLoop(Uc, EntryPoint);
     UnicornEmu::FlushBatchTelemetry();
-    HeartbeatRunning.store(false, std::memory_order_release);
-    WaitForSingleObject(HeartbeatThread, 1000);
-    CloseHandle(HeartbeatThread);
-    if (HeartbeatBlockHook) {
-        uc_hook_del(Uc, HeartbeatBlockHook);
-    }
+    StopHeartbeat();
     RecordFinalUcRegs(Uc);
 
     if (LoopResult.HostCrash) {
@@ -509,10 +520,11 @@ bool UnicornEmu::StartEmulation(uc_engine* Uc, uint64_t EntryPoint) {
             auto& S = SysModRing[I % SYSMOD_RING_SIZE];
             uint64_t CallerRva = (S.CallerRip >= DRIVER_BASE_UC && S.CallerRip < DRIVER_BASE_UC + 0x10000000ULL)
                 ? S.CallerRip - DRIVER_BASE_UC : 0;
+            const char* FnName = S.FuncName ? S.FuncName : "";
             if (CallerRva)
-                Logger::Log("{GRY}  [%d] %s -> 0x%llx  caller=drv+0x%llx{RESET}\n", I, S.FuncName, S.RetVal, CallerRva);
+                Logger::Log("{GRY}  [%d] %s -> 0x%llx  caller=drv+0x%llx{RESET}\n", I, FnName, S.RetVal, CallerRva);
             else
-                Logger::Log("{GRY}  [%d] %s -> 0x%llx  caller=0x%llx{RESET}\n", I, S.FuncName, S.RetVal, S.CallerRip);
+                Logger::Log("{GRY}  [%d] %s -> 0x%llx  caller=0x%llx{RESET}\n", I, FnName, S.RetVal, S.CallerRip);
         }
     }
 

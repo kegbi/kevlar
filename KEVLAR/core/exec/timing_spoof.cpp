@@ -324,11 +324,16 @@ uint64_t GetVirtualTscBaseAt(int64_t NowQpc) {
 
 DWORD WINAPI KusdUpdaterThread(LPVOID Param) {
     (void)Param;
-    while (KusdThreadRunning) {
+    while (KusdThreadRunning.load(std::memory_order_acquire)) {
         if (!IsHostPauseActive() && !GdbStub::IsPaused()) {
             UnicornEmu::UpdateKusdTimeValues();
         }
-        Sleep(1);
+        if (KusdStopEvent) {
+            if (WaitForSingleObject(KusdStopEvent, 15) == WAIT_OBJECT_0)
+                break;
+        } else {
+            Sleep(15);
+        }
     }
     return 0;
 }

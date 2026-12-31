@@ -128,9 +128,8 @@ static ThreadLogFile* GetOrCreateThreadLogLocked(DWORD Tid) {
     ThreadLogFile Entry;
     Entry.Index = gNextThreadIndex++;
 
-    char ThreadPath[MAX_PATH] = {};
-    snprintf(ThreadPath, sizeof(ThreadPath), "%s\\thread%u.txt", gPerThreadFolder.c_str(), Entry.Index);
-    fopen_s(&Entry.File, ThreadPath, "a");
+    std::string ThreadPath = gPerThreadFolder + "\\thread" + std::to_string(Entry.Index) + ".txt";
+    fopen_s(&Entry.File, ThreadPath.c_str(), "a");
 
     if (Entry.File) {
         setvbuf(Entry.File, nullptr, _IOFBF, 65536);
@@ -292,12 +291,22 @@ static void EmitFormattedLog(bool hasColor, WORD colorAttr, const char* msg, siz
         if (strippedRed) hasRed = true;
     }
 
-    const ULONGLONG nowTick = GetTickCount64();
-    const bool periodicFlush = (++gLinesSinceFlush >= 64u) || (nowTick - gLastFlushTick >= 250ULL);
+    bool periodicFlush = false;
+    if (++gLinesSinceFlush >= 64u) {
+        periodicFlush = true;
+    } else if (hasRed) {
+        periodicFlush = true;
+    } else if ((gLinesSinceFlush & 15u) == 0u) {
+        const ULONGLONG nowTick = GetTickCount64();
+        if (nowTick - gLastFlushTick >= 250ULL) {
+            periodicFlush = true;
+            gLastFlushTick = nowTick;
+        }
+    }
     const bool forceFlush = hasRed || periodicFlush;
     if (forceFlush) {
         gLinesSinceFlush = 0;
-        gLastFlushTick = nowTick;
+        if (hasRed || gLastFlushTick == 0) gLastFlushTick = GetTickCount64();
     }
 
     if (gConsoleIsTty) {

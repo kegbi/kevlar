@@ -14,9 +14,67 @@
 #include <malloc.h>
 
 namespace {
+struct PooledCallbackEngine {
+    uc_engine* Uc = nullptr;
+    void* StackHost = nullptr;
+    uint8_t* CallKpcr = nullptr;
+    uint64_t StackBaseUc = 0;
+    uint64_t CallKpcrUc = 0;
+    uint64_t AlignedStackSize = 0;
+    uint64_t EraseEpoch = 0;
+    size_t SyncedRegions = 0;
+    uint64_t ProtEpoch = 0;
+    uint64_t Cr3Epoch = 0;
+};
+constexpr size_t kMaxPooledCallbackEngines = 4;
 std::mutex gTransientEnginesMu;
 std::unordered_map<uc_engine*, DWORD> gActiveTransientEngines;
+std::vector<PooledCallbackEngine> gPooledCallbackEngines;
+
+void DestroyPooledEngine(PooledCallbackEngine& P) {
+    if (P.Uc) {
+        GdbStub::DetachEngine(P.Uc);
+        UnicornEmu::ClearEngineIrql(P.Uc);
+        UnicornEmu::ClearEngineMsrs(P.Uc);
+        GuestPageTables::InvalidateEngineSelfRefMappings(P.Uc, false);
+        ProcessVmManager::DetachEngine(P.Uc);
+        std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+        uc_close(P.Uc);
+        P.Uc = nullptr;
+    }
+    if (P.StackBaseUc || P.CallKpcrUc) {
+        std::unique_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
+        UnicornEmu::MappedRegions.erase(
+            std::remove_if(UnicornEmu::MappedRegions.begin(), UnicornEmu::MappedRegions.end(),
+                [&](const MemoryRegion& R) {
+                    return R.UcBase == P.StackBaseUc || R.UcBase == P.CallKpcrUc;
+                }),
+            UnicornEmu::MappedRegions.end());
+        UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+    }
+    if (P.StackBaseUc) UnicornMem::Untrack(P.StackBaseUc);
+    if (P.CallKpcrUc) UnicornMem::Untrack(P.CallKpcrUc);
+    if (P.StackHost) {
+        UnicornMem::QuarantineHostBuffer(nullptr, P.StackHost, P.AlignedStackSize);
+        P.StackHost = nullptr;
+    }
+    if (P.CallKpcr) {
+        UnicornMem::QuarantineHostBuffer(nullptr, P.CallKpcr, 0x10000);
+        P.CallKpcr = nullptr;
+    }
+}
 } // namespace
+
+void UnicornEmu::DrainTransientEnginePool() {
+    std::vector<PooledCallbackEngine> ToDestroy;
+    {
+        std::lock_guard<std::mutex> G(gTransientEnginesMu);
+        ToDestroy.swap(gPooledCallbackEngines);
+    }
+    for (auto& P : ToDestroy) {
+        DestroyPooledEngine(P);
+    }
+}
 
 void UnicornEmu::StopAllActiveTransientEngines() {
     std::lock_guard<std::mutex> G(gTransientEnginesMu);
@@ -135,15 +193,70 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     uint64_t CallerEthreadUc = UnicornThread::GetCurrentEthreadUc();
     AlignedStackSize = ((StackSize < 0x10000ULL ? 0x10000ULL : StackSize) + 0xFFFULL) & ~0xFFFULL;
 
-    StackHost = _aligned_malloc((size_t)AlignedStackSize, 0x1000);
-    CallKpcr = (uint8_t*)_aligned_malloc(0x10000, 0x1000);
-    if (!StackHost || !CallKpcr) {
-        if (StackHost) { _aligned_free(StackHost); StackHost = nullptr; }
-        if (CallKpcr) { _aligned_free(CallKpcr); CallKpcr = nullptr; }
-        return;
+    PooledCallbackEngine Reused{};
+    if (!GdbStub::IsActive() && AlignedStackSize == 0x40000ULL) {
+        std::lock_guard<std::mutex> G(gTransientEnginesMu);
+        const uint64_t CurErase = RegionsEraseEpoch.load(std::memory_order_acquire);
+        while (!gPooledCallbackEngines.empty()) {
+            PooledCallbackEngine Cand = gPooledCallbackEngines.back();
+            gPooledCallbackEngines.pop_back();
+            if (Cand.Uc && Cand.EraseEpoch == CurErase && Cand.AlignedStackSize == AlignedStackSize) {
+                Reused = Cand;
+                break;
+            }
+            // Release lock before destroying stale engine.
+            gTransientEnginesMu.unlock();
+            DestroyPooledEngine(Cand);
+            gTransientEnginesMu.lock();
+        }
     }
-    memset(StackHost, 0, (size_t)AlignedStackSize);
-    memset(CallKpcr, 0, 0x10000);
+
+    if (Reused.Uc) {
+        CallUc = Reused.Uc;
+        StackHost = Reused.StackHost;
+        CallKpcr = Reused.CallKpcr;
+        StackBaseUc = Reused.StackBaseUc;
+        CallKpcrUc = Reused.CallKpcrUc;
+        memset(StackHost, 0, (size_t)AlignedStackSize);
+        memset(CallKpcr, 0, 0x10000);
+        // Sync any newly appended MappedRegions since last use.
+        {
+            std::shared_lock<std::shared_mutex> RegGuard(RegionsLock);
+            for (size_t I = Reused.SyncedRegions; I < MappedRegions.size(); ++I) {
+                const auto& Region = MappedRegions[I];
+                if (Region.UcBase == StackBaseUc || Region.UcBase == CallKpcrUc || !Region.HostPtr)
+                    continue;
+                std::lock_guard<std::mutex> MapGuard(UcMapLock);
+                uc_mem_map_ptr(CallUc, Region.UcBase, Region.Size, Region.Perms, Region.HostPtr);
+                UnicornMem::ApplyProtectionOverridesToNewEngine(CallUc, Region.UcBase, Region.Size);
+            }
+        }
+        // Reset GPRs/XMMs cleanly before reuse.
+        uint64_t Zero = 0;
+        static constexpr int kZeroGprs[16] = {
+            UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+            UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_RBP, UC_X86_REG_R8,
+            UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11, UC_X86_REG_R12,
+            UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15, UC_X86_REG_DR7
+        };
+        void* ZeroVals[16];
+        for (int I = 0; I < 16; ++I) ZeroVals[I] = &Zero;
+        uc_reg_write_batch(CallUc, const_cast<int*>(kZeroGprs), ZeroVals, 16);
+        uint64_t Zmm[2] = { 0, 0 };
+        for (int X = UC_X86_REG_XMM0; X <= UC_X86_REG_XMM15; ++X) {
+            uc_reg_write(CallUc, X, Zmm);
+        }
+    } else {
+        StackHost = _aligned_malloc((size_t)AlignedStackSize, 0x1000);
+        CallKpcr = (uint8_t*)_aligned_malloc(0x10000, 0x1000);
+        if (!StackHost || !CallKpcr) {
+            if (StackHost) { _aligned_free(StackHost); StackHost = nullptr; }
+            if (CallKpcr) { _aligned_free(CallKpcr); CallKpcr = nullptr; }
+            return;
+        }
+        memset(StackHost, 0, (size_t)AlignedStackSize);
+        memset(CallKpcr, 0, 0x10000);
+    }
 
     if (const void* SrcKpcr = UnicornMem::UcToHost(CallerGsBase)) {
         memcpy(CallKpcr, SrcKpcr, 0x10000);
@@ -155,7 +268,7 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
         memcpy(CallKpcr + 0x180, &FakeCPU, KprcbCopySize);
     }
 
-    {
+    if (!Reused.Uc) {
         std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
         StackBaseUc = UnicornThread::NextStackAddr;
         UnicornThread::NextStackAddr += AlignedStackSize + 0x1000ULL;
@@ -181,32 +294,35 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
     CallKpcr[0x251] = (uint8_t)EffectiveCpu;
     *(uint32_t*)(CallKpcr + 0x254) = EffectiveCpu;
 
-    UnicornMem::TrackExisting(StackBaseUc, StackHost, AlignedStackSize, "CallStack");
-    UnicornMem::TrackExisting(CallKpcrUc, CallKpcr, 0x10000, "CallKPCR");
-    {
-        std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
-        MappedRegions.push_back({ StackBaseUc, AlignedStackSize, StackHost, "CallStack", UC_PROT_ALL });
-        MappedRegions.push_back({ CallKpcrUc, 0x10000, CallKpcr, "CallKPCR", UC_PROT_ALL });
-    }
-
-    CallUc = CreateEngine(kTransientTcgBufferSize);
-    if (!CallUc) {
+    if (!Reused.Uc) {
+        UnicornMem::TrackExisting(StackBaseUc, StackHost, AlignedStackSize, "CallStack");
+        UnicornMem::TrackExisting(CallKpcrUc, CallKpcr, 0x10000, "CallKPCR");
         {
             std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
-            MappedRegions.erase(
-                std::remove_if(MappedRegions.begin(), MappedRegions.end(),
-                    [&](const MemoryRegion& R) {
-                        return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
-                    }),
-                MappedRegions.end());
+            MappedRegions.push_back({ StackBaseUc, AlignedStackSize, StackHost, "CallStack", UC_PROT_ALL });
+            MappedRegions.push_back({ CallKpcrUc, 0x10000, CallKpcr, "CallKPCR", UC_PROT_ALL });
         }
-        UnicornMem::Untrack(StackBaseUc);
-        UnicornMem::Untrack(CallKpcrUc);
-        UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
-        UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
-        StackHost = nullptr;
-        CallKpcr = nullptr;
-        return;
+
+        CallUc = CreateEngine(kTransientTcgBufferSize);
+        if (!CallUc) {
+            {
+                std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
+                MappedRegions.erase(
+                    std::remove_if(MappedRegions.begin(), MappedRegions.end(),
+                        [&](const MemoryRegion& R) {
+                            return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
+                        }),
+                    MappedRegions.end());
+                RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+            }
+            UnicornMem::Untrack(StackBaseUc);
+            UnicornMem::Untrack(CallKpcrUc);
+            UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
+            UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+            StackHost = nullptr;
+            CallKpcr = nullptr;
+            return;
+        }
     }
 
     uc_reg_write(CallUc, UC_X86_REG_GS_BASE, &CallKpcrUc);
@@ -429,30 +545,59 @@ UnicornEmu::GuestCallbackSession::~GuestCallbackSession() {
     ClearEngineMsrs(CallUc);
     GuestPageTables::InvalidateEngineSelfRefMappings(CallUc, false);
     ProcessVmManager::DetachEngine(CallUc);
-    {
-        std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
-        MappedRegions.erase(
-            std::remove_if(MappedRegions.begin(), MappedRegions.end(),
-                [&](const MemoryRegion& R) {
-                    return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
-                }),
-            MappedRegions.end());
+
+    bool Pooled = false;
+    if (!KevlarGlobal::StopRequested &&
+        !UnicornThread::IsCurrentForceAborted() &&
+        !GdbStub::IsActive() &&
+        AlignedStackSize == 0x40000ULL) {
+        PooledCallbackEngine Slot;
+        Slot.Uc = CallUc;
+        Slot.StackHost = StackHost;
+        Slot.CallKpcr = CallKpcr;
+        Slot.StackBaseUc = StackBaseUc;
+        Slot.CallKpcrUc = CallKpcrUc;
+        Slot.AlignedStackSize = AlignedStackSize;
+        Slot.EraseEpoch = RegionsEraseEpoch.load(std::memory_order_acquire);
+        {
+            std::shared_lock<std::shared_mutex> RegGuard(RegionsLock);
+            Slot.SyncedRegions = MappedRegions.size();
+        }
+        Slot.ProtEpoch = SeenProtEpoch;
+        Slot.Cr3Epoch = SeenCr3Epoch;
+        std::lock_guard<std::mutex> G(gTransientEnginesMu);
+        if (gPooledCallbackEngines.size() < kMaxPooledCallbackEngines) {
+            gPooledCallbackEngines.push_back(Slot);
+            Pooled = true;
+        }
     }
-    UnicornMem::Untrack(StackBaseUc);
-    UnicornMem::Untrack(CallKpcrUc);
-    {
-        std::lock_guard<std::mutex> MapGuard(UcMapLock);
-        uc_close(CallUc);
+    if (!Pooled) {
+        {
+            std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
+            MappedRegions.erase(
+                std::remove_if(MappedRegions.begin(), MappedRegions.end(),
+                    [&](const MemoryRegion& R) {
+                        return R.UcBase == StackBaseUc || R.UcBase == CallKpcrUc;
+                    }),
+                MappedRegions.end());
+            RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+        }
+        UnicornMem::Untrack(StackBaseUc);
+        UnicornMem::Untrack(CallKpcrUc);
+        {
+            std::lock_guard<std::mutex> MapGuard(UcMapLock);
+            uc_close(CallUc);
+        }
+        if (StackHost) {
+            UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
+        }
+        if (CallKpcr) {
+            UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
+        }
     }
     CallUc = nullptr;
-    if (StackHost) {
-        UnicornMem::QuarantineHostBuffer(nullptr, StackHost, AlignedStackSize);
-        StackHost = nullptr;
-    }
-    if (CallKpcr) {
-        UnicornMem::QuarantineHostBuffer(nullptr, CallKpcr, 0x10000);
-        CallKpcr = nullptr;
-    }
+    StackHost = nullptr;
+    CallKpcr = nullptr;
 }
 
 bool UnicornEmu::InvokeGuestFunction(

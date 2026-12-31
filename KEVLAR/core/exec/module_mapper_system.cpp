@@ -33,16 +33,15 @@ uint64_t UnicornEmu::MapStubModule(const char* Name, uint64_t ClaimedImageSize) 
         EffectiveSpan = 0x2000000ULL;
     uint64_t StubSize = EffectiveSpan;
 
-    void* HostBuf = _aligned_malloc((size_t)StubSize, 0x1000);
+    void* HostBuf = VirtualAlloc(nullptr, (SIZE_T)StubSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!HostBuf) {
         Logger::Log("{RED}MapStubModule '%s' alloc failed{RESET}\n", Name);
         return 0;
     }
-    memset(HostBuf, 0, (size_t)StubSize);
 
-    uint64_t UcBase = NextSysModAddr;
-    NextSysModAddr += EffectiveSpan + 0x10000ULL;
-    NextSysModAddr = (NextSysModAddr + 0xFFFFULL) & ~0xFFFFULL;
+    uint64_t UcBase = NextStubModAddr;
+    NextStubModAddr += EffectiveSpan + 0x10000ULL;
+    NextStubModAddr = (NextStubModAddr + 0xFFFFULL) & ~0xFFFFULL;
 
     auto DosHeader = (PIMAGE_DOS_HEADER)HostBuf;
     DosHeader->e_magic = IMAGE_DOS_SIGNATURE;
@@ -86,7 +85,7 @@ uint64_t UnicornEmu::MapStubModule(const char* Name, uint64_t ClaimedImageSize) 
     uc_err Err = uc_mem_map_ptr(PrimaryEngine, UcBase, StubSize, UC_PROT_ALL, HostBuf);
     if (Err != UC_ERR_OK) {
         Logger::Log("{RED}MapStubModule '%s' uc_mem_map_ptr failed: %s{RESET}\n", Name, uc_strerror(Err));
-        _aligned_free(HostBuf);
+        VirtualFree(HostBuf, 0, MEM_RELEASE);
         return 0;
     }
 
@@ -95,7 +94,7 @@ uint64_t UnicornEmu::MapStubModule(const char* Name, uint64_t ClaimedImageSize) 
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.push_back({ UcBase, StubSize, HostBuf, StubName, UC_PROT_ALL });
     }
-    UnicornMem::TrackExistingOwned(UcBase, HostBuf, StubSize, StubName.c_str());
+    UnicornMem::TrackExistingOwnedVirtualAlloc(UcBase, HostBuf, StubSize, StubName.c_str());
 
     return UcBase;
 }
@@ -314,9 +313,11 @@ uint64_t UnicornEmu::MapKuserSharedData() {
             OsVer.Major, OsVer.Minor, OsVer.Build, OsVer.ProductType, (unsigned)OsVer.SuiteMask,
             ProcCount, PhysPages, Cookie, 0x200000u);
 
-        KusdThreadRunning = true;
+        if (!KusdStopEvent) KusdStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        else ResetEvent(KusdStopEvent);
+        KusdThreadRunning.store(true, std::memory_order_release);
         KusdThread = CreateThread(nullptr, 0, KusdUpdaterThread, KusdBlock, 0, nullptr);
-        SetThreadPriority(KusdThread, THREAD_PRIORITY_HIGHEST);
+        if (KusdThread) SetThreadPriority(KusdThread, THREAD_PRIORITY_HIGHEST);
     }
 
     MapRegionPtr(PrimaryEngine, KUSD_USER_BASE_UC, 0x1000, UC_PROT_READ, KusdBlock, "KUSER_SHARED_DATA_USER");
@@ -838,7 +839,6 @@ void UnicornEmu::BuildSysModFuncCache() {
     }
     SysModFuncCache.reserve(TotalExports);
     HMODULE NtdllMod = GetModuleHandleA("ntdll.dll");
-    if (!NtdllMod) NtdllMod = LoadLibraryA("ntdll.dll");
     std::vector<std::pair<std::string, PVOID>> NewPassthroughs;
     {
         std::shared_lock<std::shared_mutex> PGuard(Provider::ProviderLock);

@@ -928,7 +928,6 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
 
     CleanupReplay();
     KevlarGlobal::StopRequested = true;
-    Sleep(150);
     return true;
 }
 

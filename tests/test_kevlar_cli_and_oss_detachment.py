@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
@@ -37,7 +38,11 @@ def _copy_kevlar_bundle(exe_path: Path, dst_dir: Path) -> Path:
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in exe_path.parent.iterdir():
         if item.is_file() and item.suffix.lower() in {".exe", ".dll"}:
-            shutil.copy2(item, dst_dir / item.name)
+            dst = dst_dir / item.name
+            try:
+                os.link(item, dst)
+            except OSError:
+                shutil.copy2(item, dst)
     return dst_dir / exe_path.name
 
 

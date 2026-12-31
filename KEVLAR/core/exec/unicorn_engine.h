@@ -9,7 +9,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <windows.h>
-#include <Zydis/Zydis.h>
 
 #define DRIVER_BASE_UC        0xFFFFF80100000000ULL
 #define SENTINEL_BASE_UC      0xFFFF800000000000ULL
@@ -89,6 +88,7 @@ namespace UnicornEmu {
 extern uc_engine* PrimaryEngine;
 extern uint64_t NextSentinelAddr;
 extern uint64_t NextSysModAddr;
+extern uint64_t NextStubModAddr;
 extern std::unordered_map<uint64_t, StubEntry> SentinelMap;
 extern std::unordered_map<SentinelReuseKey, uint64_t, SentinelReuseKeyHash> SentinelByKey;
 extern std::vector<MemoryRegion> MappedRegions;
@@ -118,9 +118,9 @@ extern std::mutex SysModFuncCacheLock;
 void BuildSysModFuncCache();
 extern std::shared_mutex EngineLock;
 extern std::shared_mutex RegionsLock;
+extern std::atomic<uint64_t> RegionsEraseEpoch;
 extern uint64_t VirtualTsc;
 extern uint64_t TscIncrement;
-extern ZydisDecoder Decoder;
 
 extern std::atomic<int64_t> HookTimeAccumulated;
 extern int64_t EmulationStartQpc;
@@ -131,11 +131,11 @@ extern std::mutex UcMapLock;
 
 void InitTimingSpoofing();
 
-inline constexpr uint32_t kTransientTcgBufferSize = 16u * 1024u * 1024u;
+inline constexpr uint32_t kTransientTcgBufferSize = 8u * 1024u * 1024u;
 
 bool Initialize();
 void Shutdown();
-uc_engine* CreateEngine(uint32_t TcgBufferSizeBytes = 128u * 1024u * 1024u);
+uc_engine* CreateEngine(uint32_t TcgBufferSizeBytes = 32u * 1024u * 1024u);
 void SetupHooks(uc_engine* Uc);
 void SetupGdt(uc_engine* Uc);
 void SetupIdt(uc_engine* Uc);
@@ -154,6 +154,7 @@ uint64_t MapRegion(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, uint32_t Perms
 uint64_t MapRegionPtr(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, uint32_t Perms, void* HostPtr, const char* Name);
 uint64_t MapDriverImage(PEFile* Driver, uint64_t DesiredBase);
 uint64_t MapSystemModule(PEFile* Module, const char* Name);
+void InstallSysModExecHook(uc_engine* Uc = nullptr);
 uint64_t MapStubModule(const char* Name, uint64_t ClaimedImageSize);
 uint64_t MapKernelStructs();
 uint64_t MapKuserSharedData();
@@ -164,6 +165,7 @@ bool StartEmulation(uc_engine* Uc, uint64_t EntryPoint);
 bool ResumeEmulationFromSnapshot(uc_engine* Uc, uint64_t ResumeRip);
 void StopEmulation(uc_engine* Uc);
 void StopAllActiveTransientEngines();
+void DrainTransientEnginePool();
 void StopTransientEnginesForOsTid(DWORD OsTid);
 std::string DisassembleAt(uc_engine* Uc, uint64_t Addr);
 

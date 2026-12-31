@@ -673,24 +673,73 @@ errno_t h_wcsncpy_s(wchar_t* dest, rsize_t dest_size, const wchar_t* src, rsize_
     return ERANGE;
 }
 
+static size_t GuestRemainingBytes(const void* GuestPtr) {
+    constexpr size_t kFallbackCap = 64u * 1024u;
+    if (!GuestPtr) return 0;
+    uint64_t Va = (uint64_t)(uintptr_t)GuestPtr;
+    uint64_t Base = 0, Size = 0;
+    void* Host = nullptr;
+    if (UnicornMem::FindAllocation(Va, Base, Host, Size) && Host && Va >= Base && Va < Base + Size) {
+        return (size_t)((Base + Size) - Va);
+    }
+    return kFallbackCap;
+}
+
 wchar_t* h_wcscpy(wchar_t* dest, const wchar_t* src) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((wchar_t*)src) : nullptr;
-    if (HostDest && HostSrc) wcscpy(HostDest, HostSrc);
+    if (HostDest && HostSrc) {
+        const size_t MaxDest = GuestRemainingBytes(dest) / sizeof(wchar_t);
+        const size_t MaxSrc = GuestRemainingBytes(src) / sizeof(wchar_t);
+        const size_t Lim = (std::min)(MaxDest, MaxSrc);
+        if (Lim > 0) {
+            size_t I = 0;
+            for (; I + 1 < Lim && HostSrc[I] != L'\0'; ++I) {
+                HostDest[I] = HostSrc[I];
+            }
+            HostDest[I] = L'\0';
+        }
+    }
     return dest;
 }
 
 wchar_t* h_wcscat(wchar_t* dest, const wchar_t* src) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((wchar_t*)src) : nullptr;
-    if (HostDest && HostSrc) wcscat(HostDest, HostSrc);
+    if (HostDest && HostSrc) {
+        const size_t MaxDest = GuestRemainingBytes(dest) / sizeof(wchar_t);
+        const size_t MaxSrc = GuestRemainingBytes(src) / sizeof(wchar_t);
+        size_t DLen = 0;
+        while (DLen < MaxDest && HostDest[DLen] != L'\0') ++DLen;
+        if (DLen < MaxDest) {
+            const size_t Rem = MaxDest - DLen;
+            const size_t Lim = (std::min)(Rem, MaxSrc);
+            size_t I = 0;
+            for (; I + 1 < Lim && HostSrc[I] != L'\0'; ++I) {
+                HostDest[DLen + I] = HostSrc[I];
+            }
+            HostDest[DLen + I] = L'\0';
+        }
+    }
     return dest;
 }
 
 wchar_t* h_wcsncpy(wchar_t* dest, const wchar_t* src, size_t count) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((wchar_t*)src) : nullptr;
-    if (HostDest && HostSrc && count > 0) wcsncpy(HostDest, HostSrc, count);
+    if (HostDest && HostSrc && count > 0) {
+        const size_t MaxDest = GuestRemainingBytes(dest) / sizeof(wchar_t);
+        const size_t MaxSrc = GuestRemainingBytes(src) / sizeof(wchar_t);
+        const size_t SafeCount = (std::min)(count, MaxDest);
+        const size_t CopyLim = (std::min)(SafeCount, MaxSrc);
+        size_t I = 0;
+        for (; I < CopyLim && HostSrc[I] != L'\0'; ++I) {
+            HostDest[I] = HostSrc[I];
+        }
+        for (; I < SafeCount; ++I) {
+            HostDest[I] = L'\0';
+        }
+    }
     return dest;
 }
 
@@ -748,21 +797,53 @@ errno_t h_strncpy_s(char* dest, rsize_t dest_size, const char* src, rsize_t coun
 char* h_strcpy(char* dest, const char* src) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((char*)src) : nullptr;
-    if (HostDest && HostSrc) strcpy(HostDest, HostSrc);
+    if (HostDest && HostSrc) {
+        const size_t Lim = (std::min)(GuestRemainingBytes(dest), GuestRemainingBytes(src));
+        if (Lim > 0) {
+            size_t I = 0;
+            for (; I + 1 < Lim && HostSrc[I] != '\0'; ++I) {
+                HostDest[I] = HostSrc[I];
+            }
+            HostDest[I] = '\0';
+        }
+    }
     return dest;
 }
 
 char* h_strcat(char* dest, const char* src) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((char*)src) : nullptr;
-    if (HostDest && HostSrc) strcat(HostDest, HostSrc);
+    if (HostDest && HostSrc) {
+        const size_t MaxDest = GuestRemainingBytes(dest);
+        const size_t MaxSrc = GuestRemainingBytes(src);
+        size_t DLen = 0;
+        while (DLen < MaxDest && HostDest[DLen] != '\0') ++DLen;
+        if (DLen < MaxDest) {
+            const size_t Lim = (std::min)(MaxDest - DLen, MaxSrc);
+            size_t I = 0;
+            for (; I + 1 < Lim && HostSrc[I] != '\0'; ++I) {
+                HostDest[DLen + I] = HostSrc[I];
+            }
+            HostDest[DLen + I] = '\0';
+        }
+    }
     return dest;
 }
 
 char* h_strncpy(char* dest, const char* src, size_t count) {
     auto HostDest = dest ? UcPtr(dest) : nullptr;
     auto HostSrc = src ? UcPtr((char*)src) : nullptr;
-    if (HostDest && HostSrc && count > 0) strncpy(HostDest, HostSrc, count);
+    if (HostDest && HostSrc && count > 0) {
+        const size_t SafeCount = (std::min)(count, GuestRemainingBytes(dest));
+        const size_t CopyLim = (std::min)(SafeCount, GuestRemainingBytes(src));
+        size_t I = 0;
+        for (; I < CopyLim && HostSrc[I] != '\0'; ++I) {
+            HostDest[I] = HostSrc[I];
+        }
+        for (; I < SafeCount; ++I) {
+            HostDest[I] = '\0';
+        }
+    }
     return dest;
 }
 

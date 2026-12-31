@@ -45,7 +45,12 @@ namespace symparser {
 
     namespace detail {
         std::filesystem::path get_cache_folder() {
-            std::filesystem::path ret = g_cache_dir.empty() ? std::filesystem::path("pdb_cache\\") : std::filesystem::path(g_cache_dir);
+            std::string cacheDirCopy;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_sym_mutex);
+                cacheDirCopy = g_cache_dir;
+            }
+            std::filesystem::path ret = cacheDirCopy.empty() ? std::filesystem::path("pdb_cache\\") : std::filesystem::path(cacheDirCopy);
             std::error_code ec;
             if (!std::filesystem::exists(ret, ec))
                 std::filesystem::create_directories(ret, ec);
@@ -58,7 +63,7 @@ namespace symparser {
             return block_size >= 512u && block_size <= 65536u && (block_size & (block_size - 1u)) == 0u;
         }
 
-        std::vector<std::uint8_t> get_stream_directory(const uint8_t* pdb_raw, size_t pdb_size) noexcept {
+        std::vector<std::uint8_t> get_stream_directory(const uint8_t* pdb_raw, size_t pdb_size) {
             if (!pdb_raw || pdb_size < sizeof(structs::SuperBlock))
                 return {};
 
@@ -95,66 +100,57 @@ namespace symparser {
             return stream_dir;
         }
 
-        std::vector<std::vector<std::uint8_t>> get_streams(const uint8_t* pdb_raw, size_t pdb_size) noexcept {
-            if (!pdb_raw || pdb_size < sizeof(structs::SuperBlock))
-                return {};
-
-            const auto super = reinterpret_cast<const structs::SuperBlock*>(pdb_raw);
-            if (!super->is_magic_valid())
-                return {};
-
-            const uint32_t block_size = super->BlockSize;
-            if (!is_valid_msf_block_size(block_size))
-                return {};
-
-            auto stream_dir = get_stream_directory(pdb_raw, pdb_size);
+        std::vector<std::uint8_t> read_stream(
+            const uint8_t* pdb_raw,
+            size_t pdb_size,
+            const std::vector<std::uint8_t>& stream_dir,
+            uint32_t block_size,
+            uint32_t target_index)
+        {
             if (stream_dir.size() < sizeof(uint32_t))
                 return {};
-
             const auto* dir_words = reinterpret_cast<const uint32_t*>(stream_dir.data());
             const size_t total_words = stream_dir.size() / sizeof(uint32_t);
             const uint32_t stream_num = dir_words[0];
-            if (stream_num > 65536u || static_cast<size_t>(stream_num) > total_words - 1u)
+            if (stream_num > 65536u || static_cast<size_t>(stream_num) > total_words - 1u || target_index >= stream_num)
+                return {};
+
+            const uint32_t target_size = dir_words[1u + target_index];
+            if (target_size == 0u || target_size == 0xFFFFFFFFu || target_size > pdb_size)
                 return {};
 
             size_t word_cursor = 1u + static_cast<size_t>(stream_num);
-            std::vector<std::vector<std::uint8_t>> streams;
-            streams.reserve(stream_num);
-
-            for (uint32_t i = 0; i < stream_num; ++i) {
-                const uint32_t current_stream_size = dir_words[1u + i];
-                if (current_stream_size == 0u || current_stream_size == 0xFFFFFFFFu) {
-                    streams.emplace_back();
+            for (uint32_t i = 0; i < target_index; ++i) {
+                const uint32_t sz = dir_words[1u + i];
+                if (sz == 0u || sz == 0xFFFFFFFFu)
                     continue;
-                }
-                if (current_stream_size > pdb_size)
+                if (sz > pdb_size)
                     return {};
-
-                const uint64_t current_stream_block_count =
-                    (static_cast<uint64_t>(current_stream_size) + block_size - 1ULL) / block_size;
-                if (current_stream_block_count > total_words - word_cursor)
+                const uint64_t bc = (static_cast<uint64_t>(sz) + block_size - 1ULL) / block_size;
+                if (bc > total_words - word_cursor)
                     return {};
-
-                std::vector<std::uint8_t> current_stream;
-                current_stream.reserve(static_cast<size_t>(current_stream_block_count * block_size));
-
-                for (uint64_t j = 0; j < current_stream_block_count; ++j) {
-                    const uint32_t block_id = dir_words[word_cursor++];
-                    const uint64_t blk_offset = static_cast<uint64_t>(block_size) * static_cast<uint64_t>(block_id);
-                    if (blk_offset > pdb_size || block_size > pdb_size - blk_offset)
-                        return {};
-                    const uint8_t* block = pdb_raw + blk_offset;
-                    current_stream.insert(current_stream.end(), block, block + block_size);
-                }
-
-                current_stream.resize(current_stream_size);
-                streams.emplace_back(std::move(current_stream));
+                word_cursor += static_cast<size_t>(bc);
             }
 
-            return streams;
+            const uint64_t block_count = (static_cast<uint64_t>(target_size) + block_size - 1ULL) / block_size;
+            if (block_count > total_words - word_cursor)
+                return {};
+
+            std::vector<std::uint8_t> out;
+            out.reserve(static_cast<size_t>(block_count * block_size));
+            for (uint64_t j = 0; j < block_count; ++j) {
+                const uint32_t block_id = dir_words[word_cursor++];
+                const uint64_t blk_offset = static_cast<uint64_t>(block_size) * static_cast<uint64_t>(block_id);
+                if (blk_offset > pdb_size || block_size > pdb_size - blk_offset)
+                    return {};
+                const uint8_t* block = pdb_raw + blk_offset;
+                out.insert(out.end(), block, block + block_size);
+            }
+            out.resize(target_size);
+            return out;
         }
 
-        std::vector<sym_t> parse_symbols(const uint8_t* pdb_buffer, size_t pdb_size, const uint8_t* image_buffer, size_t image_size) noexcept {
+        std::vector<sym_t> parse_symbols(const uint8_t* pdb_buffer, size_t pdb_size, const uint8_t* image_buffer, size_t image_size) {
             if (!pdb_buffer || !image_buffer || image_size < sizeof(IMAGE_DOS_HEADER))
                 return {};
 
@@ -174,16 +170,27 @@ namespace symparser {
                 return {};
             const auto sections = reinterpret_cast<const IMAGE_SECTION_HEADER*>(image_buffer + sec_offset);
 
-            auto streams = get_streams(pdb_buffer, pdb_size);
-            if (streams.size() < 4 || streams[3].size() < sizeof(structs::DBIHeader))
+            if (pdb_size < sizeof(structs::SuperBlock))
+                return {};
+            const auto super = reinterpret_cast<const structs::SuperBlock*>(pdb_buffer);
+            if (!super->is_magic_valid() || !is_valid_msf_block_size(super->BlockSize))
+                return {};
+            const auto stream_dir = get_stream_directory(pdb_buffer, pdb_size);
+            if (stream_dir.size() < sizeof(uint32_t))
                 return {};
 
-            const auto dbi_header = reinterpret_cast<const structs::DBIHeader*>(streams[3].data());
+            const auto dbi_stream = read_stream(pdb_buffer, pdb_size, stream_dir, super->BlockSize, 3u);
+            if (dbi_stream.size() < sizeof(structs::DBIHeader))
+                return {};
+
+            const auto dbi_header = reinterpret_cast<const structs::DBIHeader*>(dbi_stream.data());
             const uint16_t symbols_id = dbi_header->SymRecordStream;
-            if (symbols_id == 0xFFFFu || streams.size() <= symbols_id)
+            if (symbols_id == 0xFFFFu)
                 return {};
 
-            const auto& raw_symbols = streams[symbols_id];
+            const auto raw_symbols = read_stream(pdb_buffer, pdb_size, stream_dir, super->BlockSize, symbols_id);
+            if (raw_symbols.empty())
+                return {};
             const uint8_t* it = raw_symbols.data();
             const uint8_t* const end = it + raw_symbols.size();
 

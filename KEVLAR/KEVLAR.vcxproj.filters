@@ -40,6 +40,9 @@
     <Filter Include="core\detection">
       <UniqueIdentifier>{a0000001-0000-0000-0000-00000000000b}</UniqueIdentifier>
     </Filter>
+    <Filter Include="core\runtime">
+      <UniqueIdentifier>{a0000001-0000-0000-0000-000000000010}</UniqueIdentifier>
+    </Filter>
     <Filter Include="api">
       <UniqueIdentifier>{b0000001-0000-0000-0000-000000000001}</UniqueIdentifier>
     </Filter>
@@ -156,6 +159,12 @@
     <ClCompile Include="core\exec\unicorn_hooks_install.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\unicorn_hooks_block.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
+    <ClCompile Include="core\exec\unicorn_hooks_sysmod.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exec\unicorn_hooks_diag_watch.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
@@ -218,6 +227,12 @@
     </ClCompile>
     <ClCompile Include="core\loader\os_layout.cpp">
       <Filter>core\loader</Filter>
+    </ClCompile>
+    <ClCompile Include="core\loader\nt_path_helpers.cpp">
+      <Filter>core\loader</Filter>
+    </ClCompile>
+    <ClCompile Include="core\runtime\subsystem_registry.cpp">
+      <Filter>core\runtime</Filter>
     </ClCompile>
     <ClCompile Include="core\memory\unicorn_memory.cpp">
       <Filter>core\memory</Filter>
@@ -283,6 +298,9 @@
       <Filter>api\ke</Filter>
     </ClCompile>
     <ClCompile Include="api\ke\ke_misc.cpp">
+      <Filter>api\ke</Filter>
+    </ClCompile>
+    <ClCompile Include="api\ke\ke_ipi_broadcast.cpp">
       <Filter>api\ke</Filter>
     </ClCompile>
     <ClCompile Include="api\ke\ke_cpu_pmu.cpp">
@@ -590,6 +608,9 @@
     <ClInclude Include="core\exec\unicorn_engine_internal.h">
       <Filter>core\exec</Filter>
     </ClInclude>
+    <ClInclude Include="core\exec\x64_regs.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
     <ClInclude Include="core\exec\instruction_emulator.h">
       <Filter>core\exec</Filter>
     </ClInclude>
@@ -637,6 +658,12 @@
     </ClInclude>
     <ClInclude Include="core\loader\os_layout.h">
       <Filter>core\loader</Filter>
+    </ClInclude>
+    <ClInclude Include="core\loader\nt_path_helpers.h">
+      <Filter>core\loader</Filter>
+    </ClInclude>
+    <ClInclude Include="core\runtime\subsystem_registry.h">
+      <Filter>core\runtime</Filter>
     </ClInclude>
     <ClInclude Include="core\memory\unicorn_memory.h">
       <Filter>core\memory</Filter>
@@ -885,6 +912,9 @@
       <Filter>api\net</Filter>
     </ClInclude>
     <ClInclude Include="include\common.h">
+      <Filter>include</Filter>
+    </ClInclude>
+    <ClInclude Include="include\kevlar_pch.h">
       <Filter>include</Filter>
     </ClInclude>
     <ClInclude Include="include\nt_define.h">

@@ -1,6 +1,7 @@
 """Subprocess run manager, path allowlist, log search, diff, and coverage helpers."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
@@ -42,12 +43,15 @@ def _parse_allowlist() -> list[Path]:
     return [Path(p).resolve() for p in parts]
 
 
-def _ensure_allowed(path: Path) -> Path:
+def _ensure_allowed(path: Path, extra_allowed: list[Path] | None = None) -> Path:
     resolved = path.resolve()
     allowlist = _parse_allowlist()
     if not allowlist:
         return resolved
-    for root in allowlist:
+    roots = list(allowlist)
+    if extra_allowed:
+        roots.extend(p.resolve() for p in extra_allowed)
+    for root in roots:
         try:
             resolved.relative_to(root)
             return resolved
@@ -75,6 +79,8 @@ class ManagedRun:
     meta: dict[str, Any] = field(default_factory=dict)
     _cached_summary: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     _summary_stat: tuple[int, int] | None = field(default=None, repr=False, compare=False)
+    _log_line_count: int = field(default=0, repr=False, compare=False)
+    _log_stat: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
     def poll_status(self) -> str:
         if self.proc is not None and self.exit_code is None:
@@ -134,9 +140,26 @@ class RunManager:
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._runs: dict[str, ManagedRun] = {}
+        atexit.register(self._cleanup_active_runs)
+
+    def _cleanup_active_runs(self) -> None:
+        with self._lock:
+            active = [r for r in self._runs.values() if r.proc is not None and r.exit_code is None]
+        for run in active:
+            try:
+                run.proc.terminate()  # type: ignore[union-attr]
+                run.proc.wait(timeout=2.0)  # type: ignore[union-attr]
+            except Exception:
+                try:
+                    run.proc.kill()  # type: ignore[union-attr]
+                except Exception:
+                    pass
+
+    def _check_path(self, raw_path: str | Path) -> Path:
+        return _ensure_allowed(Path(raw_path), extra_allowed=[self.runs_root])
 
     def inspect_driver(self, driver_path: str) -> dict[str, Any]:
-        path = _ensure_allowed(Path(driver_path))
+        path = self._check_path(driver_path)
         if not path.is_file():
             raise FileNotFoundError(f"Driver not found: {path}")
         return inspect_pe64(path)
@@ -156,6 +179,12 @@ class RunManager:
             cmd.append("--no-tpm")
         if opts.get("test_unload"):
             cmd.append("--test-unload")
+        if opts.get("fast_tcg"):
+            cmd.append("--fast-tcg")
+        if opts.get("host_step_simd"):
+            cmd.append("--host-step-simd")
+        if opts.get("stop_rva") is not None:
+            cmd.extend(["--stop-rva", str(opts["stop_rva"])])
         if opts.get("max_seconds") is not None:
             cmd.extend(["--max-seconds", str(int(opts["max_seconds"]))])
         if opts.get("max_insns") is not None:
@@ -165,6 +194,7 @@ class RunManager:
         for flag, key in (
             ("--profile", "profile"),
             ("--timing-model", "timing_model"),
+            ("--ci-config", "ci_config"),
             ("--replay-ioctl", "replay_ioctl"),
             ("--pdb-cache", "pdb_cache"),
             ("--save-snapshot", "save_snapshot"),
@@ -177,7 +207,8 @@ class RunManager:
         ):
             val = opts.get(key)
             if val:
-                cmd.extend([flag, str(val)])
+                checked = self._check_path(str(val))
+                cmd.extend([flag, str(checked)])
         if opts.get("resume_snapshot"):
             cmd.append("--resume-snapshot")
         for poke in opts.get("pokes") or []:
@@ -188,14 +219,13 @@ class RunManager:
 
     def run_driver(self, driver_path: str, wait: bool = True, timeout_sec: float = 120.0, **opts: Any) -> dict[str, Any]:
         exe = find_kevlar_exe()
-        driver = _ensure_allowed(Path(driver_path))
+        driver = self._check_path(driver_path)
         if not driver.is_file():
             raise FileNotFoundError(f"Driver not found: {driver}")
 
         run_id = uuid.uuid4().hex[:12]
         run_dir = self.runs_root / run_id
         out_dir = run_dir / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
         run = ManagedRun(
             run_id=run_id,
             driver_path=str(driver),
@@ -209,17 +239,18 @@ class RunManager:
             stderr_path=run_dir / "stderr.txt",
         )
         run.cmd = self._build_args(exe, driver, run, opts)
-        stdout_f = run.stdout_path.open("w", encoding="utf-8", errors="replace")
-        stderr_f = run.stderr_path.open("w", encoding="utf-8", errors="replace")
-        proc = subprocess.Popen(
-            run.cmd,
-            cwd=str(run_dir),
-            stdout=stdout_f,
-            stderr=stderr_f,
-            text=True,
-        )
-        stdout_f.close()
-        stderr_f.close()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with (
+            run.stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_f,
+            run.stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_f,
+        ):
+            proc = subprocess.Popen(
+                run.cmd,
+                cwd=str(run_dir),
+                stdout=stdout_f,
+                stderr=stderr_f,
+                text=True,
+            )
         run.proc = proc
 
         with self._lock:
@@ -270,8 +301,12 @@ class RunManager:
 
     def read_run_log(self, run_id: str, offset_lines: int = 0, max_lines: int = 200) -> dict[str, Any]:
         run = self._get(run_id)
-        if not run.log_path.is_file():
+        try:
+            st = run.log_path.stat()
+        except OSError:
             return {"run_id": run_id, "lines": [], "total_lines": 0, "exists": False}
+        stat_key = (st.st_mtime_ns, st.st_size)
+        have_cached_total = (run._log_stat == stat_key)
         start = max(0, int(offset_lines))
         limit = max(1, min(2000, int(max_lines)))
         end = start + limit
@@ -288,15 +323,23 @@ class RunManager:
                 total_lines += 1
                 last_ended_with_nl = raw_line.endswith(b"\n")
             if total_lines == end:
-                last_byte = b"\n" if last_ended_with_nl else b""
-                while True:
-                    chunk = f.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    total_lines += chunk.count(b"\n")
-                    last_byte = chunk[-1:]
-                if last_byte and last_byte != b"\n":
-                    total_lines += 1
+                if have_cached_total:
+                    total_lines = run._log_line_count
+                else:
+                    last_byte = b"\n" if last_ended_with_nl else b""
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total_lines += chunk.count(b"\n")
+                        last_byte = chunk[-1:]
+                    if last_byte and last_byte != b"\n":
+                        total_lines += 1
+                    run._log_stat = stat_key
+                    run._log_line_count = total_lines
+            elif not have_cached_total:
+                run._log_stat = stat_key
+                run._log_line_count = total_lines
         return {
             "run_id": run_id,
             "exists": True,
@@ -309,7 +352,10 @@ class RunManager:
         run = self._get(run_id)
         if not run.log_path.is_file():
             return {"run_id": run_id, "hits": [], "exists": False}
-        rx = re.compile(pattern, re.IGNORECASE)
+        try:
+            rx = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern: {exc}") from exc
         hits: list[dict[str, Any]] = []
         limit = max(1, min(500, int(max_hits)))
         with run.log_path.open("r", encoding="utf-8", errors="replace") as f:
@@ -354,10 +400,36 @@ class RunManager:
         with self._lock:
             ordered = sorted(self._runs.values(), key=lambda r: r.started_at, reverse=True)
             removed: list[str] = []
-            for run in ordered[keep:]:
+            active_dirs: set[Path] = set()
+            kept_dirs: set[Path] = set()
+            for idx, run in enumerate(ordered):
+                resolved_dir = run.run_dir.resolve()
                 if run.poll_status() == "running":
+                    active_dirs.add(resolved_dir)
+                    kept_dirs.add(resolved_dir)
+                    continue
+                if idx < keep:
+                    kept_dirs.add(resolved_dir)
                     continue
                 shutil.rmtree(run.run_dir, ignore_errors=True)
                 self._runs.pop(run.run_id, None)
                 removed.append(run.run_id)
+            if self.runs_root.is_dir():
+                disk_candidates: list[tuple[float, Path]] = []
+                for child in self.runs_root.iterdir():
+                    if not child.is_dir():
+                        continue
+                    c_res = child.resolve()
+                    if c_res in active_dirs or c_res in kept_dirs:
+                        continue
+                    try:
+                        mtime = child.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    disk_candidates.append((mtime, child))
+                disk_candidates.sort(key=lambda item: item[0], reverse=True)
+                allow_orphans = max(0, keep - len(kept_dirs))
+                for _, orphan in disk_candidates[allow_orphans:]:
+                    shutil.rmtree(orphan, ignore_errors=True)
+                    removed.append(orphan.name)
         return {"removed": removed, "removed_count": len(removed), "remaining": len(self._runs)}

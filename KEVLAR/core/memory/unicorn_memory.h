@@ -22,6 +22,7 @@ struct AllocInfo {
     std::string Name;
     bool OwnsHostPtr = false;
     bool PartOfSharedSlab = false;
+    bool IsVirtualAlloc = false;
 };
 
 extern uint64_t NextPoolAddr;
@@ -45,6 +46,7 @@ uint64_t HostToUc(void* HostPtr);
 bool IsTracked(uint64_t UcAddr);
 void TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name);
 void TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name);
+void TrackExistingOwnedVirtualAlloc(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name);
 void TrackExistingRegion(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name, uint32_t Perms);
 void TrackSnapshotSlab(uint64_t SlabBase, void* SlabHost, uint64_t SlabSize, uint32_t Perms,
     const std::vector<std::pair<uint64_t, uint64_t>>& SubAllocs);

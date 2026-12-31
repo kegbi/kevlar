@@ -347,13 +347,15 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
         }
 
         uint32_t FrameRva = (uint32_t)(WalkRip - UcBase);
-        Logger::Log("{GRY}  SEH walk[%d]: RIP=0x%llx RVA=0x%x RSP=0x%llx{RESET}\n",
-            Depth, WalkRip, FrameRva, WalkRsp);
+        if (UnicornEmu::DiagnosticHooksEnabled)
+            Logger::Log("{GRY}  SEH walk[%d]: RIP=0x%llx RVA=0x%x RSP=0x%llx{RESET}\n",
+                Depth, WalkRip, FrameRva, WalkRsp);
 
         RUNTIME_FUNCTION_ENTRY* RtFunc = FindRuntimeFunction(HostBase, ModSize, FrameRva);
         if (!RtFunc) {
-            Logger::Log("{YEL}  SEH walk[%d]: no RUNTIME_FUNCTION for RVA 0x%x (leaf frame){RESET}\n",
-                Depth, FrameRva);
+            if (UnicornEmu::DiagnosticHooksEnabled)
+                Logger::Log("{YEL}  SEH walk[%d]: no RUNTIME_FUNCTION for RVA 0x%x (leaf frame){RESET}\n",
+                    Depth, FrameRva);
 
             uint64_t RetAddr = 0;
             if (uc_mem_read(Uc, WalkRsp, &RetAddr, 8) != UC_ERR_OK) {
@@ -362,19 +364,22 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
             }
 
             if (SehDetail::IsValidCodeAddress(RetAddr)) {
-                Logger::Log("{GRY}  SEH walk[%d]: leaf -> return addr 0x%llx{RESET}\n", Depth, RetAddr);
+                if (UnicornEmu::DiagnosticHooksEnabled)
+                    Logger::Log("{GRY}  SEH walk[%d]: leaf -> return addr 0x%llx{RESET}\n", Depth, RetAddr);
                 WalkRip = RetAddr;
                 WalkRsp += 8;
                 continue;
             }
 
-            Logger::Log("{YEL}  SEH walk[%d]: [RSP]=0x%llx invalid, scanning stack for return address{RESET}\n",
-                Depth, RetAddr);
+            if (UnicornEmu::DiagnosticHooksEnabled)
+                Logger::Log("{YEL}  SEH walk[%d]: [RSP]=0x%llx invalid, scanning stack for return address{RESET}\n",
+                    Depth, RetAddr);
 
             uint64_t ScannedAddr = 0, ScannedRsp = 0;
             if (SehDetail::ScanStackForReturnAddress(Uc, WalkRsp, &ScannedAddr, &ScannedRsp)) {
-                Logger::Log("{GRN}  SEH walk[%d]: stack scan found 0x%llx at RSP+0x%llx{RESET}\n",
-                    Depth, ScannedAddr, (ScannedRsp - 8) - WalkRsp);
+                if (UnicornEmu::DiagnosticHooksEnabled)
+                    Logger::Log("{GRN}  SEH walk[%d]: stack scan found 0x%llx at RSP+0x%llx{RESET}\n",
+                        Depth, ScannedAddr, (ScannedRsp - 8) - WalkRsp);
                 WalkRip = ScannedAddr;
                 WalkRsp = ScannedRsp;
                 continue;
@@ -391,9 +396,10 @@ bool SehDispatch::DispatchException(uc_engine* Uc, uint32_t ExceptionCode, uint6
             Logger::Log("{RED}  SEH walk[%d]: invalid UNWIND_INFO at RVA 0x%x{RESET}\n", Depth, RtFunc->UnwindInfoAddress);
             return false;
         }
-        Logger::Log("{GRY}  SEH walk[%d]: raw RT Begin=0x%x End=0x%x UnwindRVA=0x%x VersionFlags=0x%02x ver=%u rawFlags=0x%x codes=%d{RESET}\n",
-            Depth, RtFunc->BeginAddress, RtFunc->EndAddress, RtFunc->UnwindInfoAddress,
-            RawUnwindInfo->VersionFlags, (unsigned)RawVersion, RawFlags, RawUnwindInfo->CountOfCodes);
+        if (UnicornEmu::DiagnosticHooksEnabled)
+            Logger::Log("{GRY}  SEH walk[%d]: raw RT Begin=0x%x End=0x%x UnwindRVA=0x%x VersionFlags=0x%02x ver=%u rawFlags=0x%x codes=%d{RESET}\n",
+                Depth, RtFunc->BeginAddress, RtFunc->EndAddress, RtFunc->UnwindInfoAddress,
+                RawUnwindInfo->VersionFlags, (unsigned)RawVersion, RawFlags, RawUnwindInfo->CountOfCodes);
 
         RUNTIME_FUNCTION_ENTRY* RawRtFunc = RtFunc;
         UNWIND_INFO_HEADER* UnwindInfo = nullptr;

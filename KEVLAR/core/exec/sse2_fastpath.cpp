@@ -1,5 +1,6 @@
 #include "core/exec/sse2_fastpath.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/unicorn_engine_internal.h"
 #include "core/memory/unicorn_memory.h"
 
 #include <Zydis/Zydis.h>

@@ -1,6 +1,7 @@
 #include "core/exec/instruction_emulator.h"
 #include "core/exec/insn_emulator_internal.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/unicorn_engine_internal.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/memory/guest_page_tables.h"
 #include "core/exception/seh_dispatch.h"
@@ -102,8 +103,7 @@ bool ValidateAndEnsureGuestRange(uc_engine* Uc, uint64_t Addr, size_t Size, bool
     }
 
     const uint32_t ReqPerm = IsWrite ? UC_PROT_WRITE : UC_PROT_READ;
-    if (!UnicornMem::HasProtectionOverrides() &&
-        !GuestPageTables::HasAnyCr3Overrides() &&
+    if (!GuestPageTables::HasAnyCr3Overrides() &&
         !GuestPageTables::IsSelfRefVa(Addr) &&
         !GuestPageTables::IsPfnDatabaseVa(Addr)) {
         uint64_t AllocBase = 0, AllocSize = 0;
@@ -113,6 +113,17 @@ bool ValidateAndEnsureGuestRange(uc_engine* Uc, uint64_t Addr, size_t Size, bool
             EndAddr < AllocBase + AllocSize &&
             !(Addr < GuestPageTables::kSelfRefWindowStart && EndAddr >= GuestPageTables::kSelfRefWindowStart) &&
             !(Addr < GuestPageTables::kPfnDatabaseBaseVa && EndAddr >= GuestPageTables::kPfnDatabaseBaseVa)) {
+            if (!UnicornMem::HasProtectionOverrides()) {
+                return true;
+            }
+            uint64_t FastPageStart = Addr & ~0xFFFULL;
+            uint64_t FastPageEnd = EndAddr & ~0xFFFULL;
+            for (uint64_t Page = FastPageStart; Page <= FastPageEnd; Page += 0x1000ULL) {
+                if ((UnicornMem::GetPageProtection(Page, UC_PROT_ALL) & ReqPerm) != ReqPerm) {
+                    OutFaultAddr = (Page == FastPageStart) ? Addr : Page;
+                    return false;
+                }
+            }
             return true;
         }
     }

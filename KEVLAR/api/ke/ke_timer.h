@@ -19,6 +19,7 @@ BOOLEAN KeSetTimerEx100Ns(_KTIMER* Timer, LARGE_INTEGER DueTime, int64_t Period1
 void KeDestroyTimerWin32Event(_KTIMER* Timer);
 BOOLEAN h_KeSetCoalescableTimer(_KTIMER* Timer, LARGE_INTEGER DueTime, ULONG Period, ULONG TolerableDelay, _KDPC* Dpc);
 bool KeHasActiveVirtualTimers();
+bool KeHasQueuedOrRunningDpcs();
 void KeNotifyTimerVirtualClockAdvanced();
 void KeDrainDueTimersOnClockAdvance(DWORD MaxWaitMs = 250);
 void KeDrainAllTimersAndDpcs(DWORD MaxWaitMs = 2000);

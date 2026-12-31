@@ -70,7 +70,6 @@ MONITOR uint32_t NtGlobalFlag = 0;
 MONITOR uint64_t POGOBuffer = 0;
 MONITOR uint64_t PsInitialSystemProcess = 0;
 MONITOR uint64_t PsJobType = 0;
-MONITOR PKLDR_DATA_TABLE_ENTRY PsLoadedModuleList = 0;
 MONITOR uint64_t PsLoadedModuleResource = 0x600000;
 MONITOR uint64_t PsPartitionType = 0;
 MONITOR _OBJECT_TYPE* PsProcessType = 0x0;

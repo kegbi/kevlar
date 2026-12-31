@@ -239,7 +239,7 @@ void UnicornEmu::ResolveDelayImports(PEFile* Module, uint64_t TargetBaseUc) {
         DelayDir.Size / sizeof(ImgDelayDescrRaw),
         (size_t)((ImgSize - DelayDir.VirtualAddress) / sizeof(ImgDelayDescrRaw)));
     const auto* Descs = (const ImgDelayDescrRaw*)(UcHostBase + DelayDir.VirtualAddress);
-    HMODULE Ntdll = LoadLibraryA("ntdll.dll");
+    HMODULE Ntdll = GetModuleHandleA("ntdll.dll");
 
     int ResolvedCount = 0;
     int UnimplCount = 0;
@@ -629,5 +629,6 @@ void UnicornEmu::CleanupLoadedModules() {
     gLowerModCache.clear();
     gLowerModCacheCount = 0;
     NextSysModAddr = SYSMOD_BASE_UC;
+    NextStubModAddr = SYSMOD_BASE_UC + 0x40000000ULL;
     PEFile::ClearLoadedModules();
 }

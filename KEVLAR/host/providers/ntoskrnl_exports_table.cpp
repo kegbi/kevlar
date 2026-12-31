@@ -38,6 +38,11 @@
 
 
 void ntoskrnl_provider::Initialize() {
+    {
+        std::unique_lock<std::shared_mutex> PGuard(Provider::ProviderLock);
+        Provider::function_providers.reserve(2048);
+        Provider::hook_return_widths.reserve(2048);
+    }
     ntoskrnl_provider::RegisterExtraStubs();
     Provider::AddFuncImpl("ExAcquireSpinLockShared", h_ExAcquireSpinLockShared);
     Provider::AddFuncImpl("ExReleaseSpinLockShared", h_ExReleaseSpinLockShared);

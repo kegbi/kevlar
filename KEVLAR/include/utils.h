@@ -3,28 +3,34 @@
 #include <string>
 
 FORCEINLINE std::wstring UtilWidestringFromString(const std::string& str) {
-    // gross but 3 lines
     std::wstring wret;
-    wret.assign(str.begin(), str.end());
+    wret.reserve(str.size());
+    for (unsigned char c : str) {
+        wret.push_back(static_cast<wchar_t>(c));
+    }
     return wret;
 }
 
 FORCEINLINE std::string UtilStringFromWidestring(const std::wstring& str) {
-    // gross but 3 lines
     std::string ret;
-    ret.assign(str.begin(), str.end());
+    ret.reserve(str.size());
+    for (wchar_t wc : str) {
+        ret.push_back(static_cast<char>(wc & 0xFFu));
+    }
     return ret;
 }
 
 FORCEINLINE VOID RtlInitUnicodeString(_Out_ PUNICODE_STRING DestinationString, _In_opt_ PCWSTR SourceString) {
     if (!DestinationString) return;
     if (SourceString) {
-        DestinationString->Length = (USHORT)(wcslen(SourceString) * sizeof(WCHAR));
-        DestinationString->MaximumLength = DestinationString->Length + sizeof(UNICODE_NULL);
+        size_t ByteLen = wcslen(SourceString) * sizeof(WCHAR);
+        if (ByteLen > 0xFFFEu) ByteLen = 0xFFFEu;
+        DestinationString->Length = (USHORT)ByteLen;
+        DestinationString->MaximumLength = (USHORT)(ByteLen + sizeof(UNICODE_NULL));
         DestinationString->Buffer = (PWCH)malloc(DestinationString->MaximumLength);
         if (DestinationString->Buffer) {
-            memset(DestinationString->Buffer, 0, DestinationString->MaximumLength);
-            memcpy(DestinationString->Buffer, SourceString, DestinationString->MaximumLength);
+            memcpy(DestinationString->Buffer, SourceString, ByteLen);
+            DestinationString->Buffer[ByteLen / sizeof(WCHAR)] = L'\0';
         }
     } else {
         DestinationString->Length = 0;
@@ -41,18 +47,6 @@ FORCEINLINE VOID RtlInitUnicodeString(_Out_ PUNICODE_STRING DestinationString, _
 #define IsListEmpty(ListHead) \
      ((ListHead)->Flink == (ListHead))
 
-
-
-#define RemoveHeadList(ListHead) \
-     (ListHead)->Flink;\
-     {RemoveEntryList((ListHead)->Flink)}
-
-
-#define RemoveTailList(ListHead) \
-     (ListHead)->Blink;\
-     {RemoveEntryList((ListHead)->Blink)}
-
-
 #define RemoveEntryList(Entry) {\
      PLIST_ENTRY _EX_Blink;\
      PLIST_ENTRY _EX_Flink;\
@@ -61,6 +55,18 @@ FORCEINLINE VOID RtlInitUnicodeString(_Out_ PUNICODE_STRING DestinationString, _
      _EX_Blink->Flink = _EX_Flink;\
      _EX_Flink->Blink = _EX_Blink;\
      }
+
+FORCEINLINE PLIST_ENTRY RemoveHeadList(_Inout_ PLIST_ENTRY ListHead) {
+    PLIST_ENTRY Entry = ListHead->Flink;
+    RemoveEntryList(Entry);
+    return Entry;
+}
+
+FORCEINLINE PLIST_ENTRY RemoveTailList(_Inout_ PLIST_ENTRY ListHead) {
+    PLIST_ENTRY Entry = ListHead->Blink;
+    RemoveEntryList(Entry);
+    return Entry;
+}
 
 
 

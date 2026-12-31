@@ -1,6 +1,8 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/timing_spoof.h"
+#include "core/exec/sse2_fastpath.h"
+#include "host/config/kevlar_telemetry.h"
 #include <Logger/Logger.h>
 #include "core/exec/instruction_emulator.h"
 #include "core/memory/unicorn_memory.h"
@@ -19,6 +21,7 @@
 #include "api/io/io_storage_ioctl.h"
 #include "core/io/io_manager.h"
 #include "core/registry/virtual_fs.h"
+#include "core/runtime/subsystem_registry.h"
 #include "api/io/flt_filter.h"
 #include "api/mm/mm_virtual.h"
 #include "api/ob/cm_callback.h"
@@ -47,6 +50,7 @@ namespace UnicornEmu {
     uc_engine* PrimaryEngine = nullptr;
     uint64_t NextSentinelAddr = SENTINEL_BASE_UC;
     uint64_t NextSysModAddr = SYSMOD_BASE_UC;
+    uint64_t NextStubModAddr = SYSMOD_BASE_UC + 0x40000000ULL;
     std::unordered_map<uint64_t, StubEntry> SentinelMap;
     std::unordered_map<SentinelReuseKey, uint64_t, SentinelReuseKeyHash> SentinelByKey;
     std::vector<MemoryRegion> MappedRegions;
@@ -55,6 +59,7 @@ namespace UnicornEmu {
     std::mutex SysModFuncCacheLock;
     std::shared_mutex EngineLock;
     std::shared_mutex RegionsLock;
+    std::atomic<uint64_t> RegionsEraseEpoch{ 1 };
     std::mutex UcMapLock;
     uint64_t VirtualTsc = 0;
     uint64_t TscIncrement = 50;
@@ -88,7 +93,8 @@ void* RegPathBlock = nullptr;
 void* KusdBlock = nullptr;
 void* HyperspaceBlock = nullptr;
 void* HypervisorSharedPageBlock = nullptr;
-volatile bool KusdThreadRunning = false;
+std::atomic<bool> KusdThreadRunning{false};
+HANDLE KusdStopEvent = nullptr;
 HANDLE KusdThread = nullptr;
 
 std::atomic<int> KusdReadCount{0};
@@ -108,6 +114,7 @@ std::atomic<int> CodeIntegrityLogIdx{0};
 std::atomic<int> CodeIntegrityReadCount{0};
 
 bool UnicornEmu::Initialize() {
+    KevlarGlobal::StopRequested = false;
     uc_err Err = uc_open(UC_ARCH_X86, UC_MODE_64, &PrimaryEngine);
     if (Err != UC_ERR_OK) {
         Logger::Log("{RED}uc_open failed: %s{RESET}\n", uc_strerror(Err));
@@ -121,7 +128,7 @@ bool UnicornEmu::Initialize() {
 
     uint32_t OldTcgBufSize = 0;
     uc_ctl_get_tcg_buffer_size(PrimaryEngine, &OldTcgBufSize);
-    const uint32_t MinTcgBufSize = 1024u * 1024u * 1024u;
+    const uint32_t MinTcgBufSize = 128u * 1024u * 1024u;
     uint32_t NewTcgBufSize = (OldTcgBufSize >= MinTcgBufSize) ? OldTcgBufSize : MinTcgBufSize;
     if (NewTcgBufSize != OldTcgBufSize) {
         Err = (uc_err)uc_ctl_set_tcg_buffer_size(PrimaryEngine, NewTcgBufSize);
@@ -194,7 +201,7 @@ bool UnicornEmu::Initialize() {
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.push_back({ STACK_BASE_UC, STACK_SIZE_UC, StackHost, "Stack", UC_PROT_ALL });
     }
-    UnicornMem::TrackExisting(STACK_BASE_UC, StackHost, STACK_SIZE_UC, "PrimaryStack");
+    UnicornMem::TrackExistingOwned(STACK_BASE_UC, StackHost, STACK_SIZE_UC, "PrimaryStack");
 
     // VirtualTsc initialized in InitTimingSpoofing()
 
@@ -226,6 +233,7 @@ void UnicornEmu::Shutdown() {
             UnicornThread::Terminate(Ctx, 0);
         }
     }
+    DrainTransientEnginePool();
     GdbStub::DetachEngine(PrimaryEngine);
     if (PrimaryEngine) {
         uc_close(PrimaryEngine);
@@ -272,11 +280,16 @@ void UnicornEmu::Shutdown() {
     }
 
     if (KusdBlock) {
-        KusdThreadRunning = false;
+        KusdThreadRunning.store(false, std::memory_order_release);
+        if (KusdStopEvent) SetEvent(KusdStopEvent);
         if (KusdThread) {
             WaitForSingleObject(KusdThread, 1000);
             CloseHandle(KusdThread);
             KusdThread = nullptr;
+        }
+        if (KusdStopEvent) {
+            CloseHandle(KusdStopEvent);
+            KusdStopEvent = nullptr;
         }
         _aligned_free(KusdBlock);
         KusdBlock = nullptr;
@@ -305,10 +318,26 @@ void UnicornEmu::Shutdown() {
         SentinelByKey.clear();
         NextSentinelAddr = SENTINEL_BASE_UC;
     }
-    MappedRegions.clear();
+    {
+        std::unique_lock<std::shared_mutex> RLock(RegionsLock);
+        MappedRegions.clear();
+        RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+    }
     ClearEngineIrql(nullptr);
     ClearEngineMsrs(nullptr);
     ResetPortIoState();
+    Sse2Fastpath::ResetCache();
+    GuestPageTables::ResetAll();
+    KusdReadCount.store(0, std::memory_order_relaxed);
+    KusdTimingLogCount.store(0, std::memory_order_relaxed);
+    SysModReadCount.store(0, std::memory_order_relaxed);
+    HypervisorSharedPageLogIdx.store(0, std::memory_order_relaxed);
+    HypervisorSharedPageReadCount.store(0, std::memory_order_relaxed);
+    BootEnvLogIdx.store(0, std::memory_order_relaxed);
+    BootEnvReadCount.store(0, std::memory_order_relaxed);
+    CodeIntegrityLogIdx.store(0, std::memory_order_relaxed);
+    CodeIntegrityReadCount.store(0, std::memory_order_relaxed);
+    KevlarTelemetry::Reset();
     UnicornMem::ReleaseAllOwnedBuffers();
     UnicornMem::ResetAllPageProtections();
     CleanupLoadedModules();
@@ -333,6 +362,7 @@ void UnicornEmu::Shutdown() {
     VirtualFs::ResetVfsHandles();
     MmResetPagableSectionState();
     ntoskrnl_provider::ResetProviderSubsystems();
+    SubsystemRegistry::ResetAll();
     CloseModReadLog();
 
     Logger::Log("{CYN}Unicorn engine shut down{RESET}\n");
@@ -343,13 +373,25 @@ namespace UnicornEmu { void ClearCr8HookSitesForEngine(uc_engine* Uc); }
 namespace {
 std::mutex gEngineIrqlLock;
 std::unordered_map<uc_engine*, uint8_t> gEngineIrqlMap;
+std::atomic<uint64_t> gEngineIrqlEpoch{ 1 };
+thread_local uc_engine* tCachedIrqlUc = nullptr;
+thread_local uint8_t tCachedIrqlVal = 0;
+thread_local uint64_t tCachedIrqlEpoch = 0;
 }
 
 uint8_t UnicornEmu::GetEngineIrql(uc_engine* Uc) {
     if (!Uc) Uc = PrimaryEngine;
+    const uint64_t Ep = gEngineIrqlEpoch.load(std::memory_order_acquire);
+    if (tCachedIrqlUc == Uc && tCachedIrqlEpoch == Ep) {
+        return tCachedIrqlVal;
+    }
     std::lock_guard<std::mutex> G(gEngineIrqlLock);
     auto It = gEngineIrqlMap.find(Uc);
-    return (It != gEngineIrqlMap.end()) ? (It->second & 0xFu) : 0u;
+    const uint8_t Val = (It != gEngineIrqlMap.end()) ? (It->second & 0xFu) : 0u;
+    tCachedIrqlUc = Uc;
+    tCachedIrqlVal = Val;
+    tCachedIrqlEpoch = Ep;
+    return Val;
 }
 
 void UnicornEmu::SetEngineIrql(uc_engine* Uc, uint8_t Irql) {
@@ -359,6 +401,10 @@ void UnicornEmu::SetEngineIrql(uc_engine* Uc, uint8_t Irql) {
         std::lock_guard<std::mutex> G(gEngineIrqlLock);
         gEngineIrqlMap[Uc] = Masked;
     }
+    const uint64_t Ep = gEngineIrqlEpoch.load(std::memory_order_acquire);
+    tCachedIrqlUc = Uc;
+    tCachedIrqlVal = Masked;
+    tCachedIrqlEpoch = Ep;
     if (Uc) {
         uint64_t Cr8 = Masked;
         uc_reg_write(Uc, UC_X86_REG_CR8, &Cr8);
@@ -374,9 +420,30 @@ void UnicornEmu::SetEngineIrql(uc_engine* Uc, uint8_t Irql) {
 void UnicornEmu::ClearEngineIrql(uc_engine* Uc) {
     ClearCr8HookSitesForEngine(Uc);
     ClearEngineKstructWatches(Uc);
-    std::lock_guard<std::mutex> G(gEngineIrqlLock);
-    if (!Uc) gEngineIrqlMap.clear();
-    else gEngineIrqlMap.erase(Uc);
+    {
+        std::lock_guard<std::mutex> G(gEngineIrqlLock);
+        if (!Uc) gEngineIrqlMap.clear();
+        else gEngineIrqlMap.erase(Uc);
+    }
+    gEngineIrqlEpoch.fetch_add(1, std::memory_order_release);
+}
+
+void UnicornEmu::InstallSysModExecHook(uc_engine* Uc) {
+    if (!Uc) Uc = PrimaryEngine;
+    if (!Uc || MappedSysMods.empty()) return;
+    uint64_t MinBase = UINT64_MAX;
+    uint64_t MaxEnd = 0;
+    for (const auto& Mod : MappedSysMods) {
+        if (Mod.UcBase < MinBase) MinBase = Mod.UcBase;
+        if (Mod.UcBase + Mod.Size > MaxEnd) MaxEnd = Mod.UcBase + Mod.Size;
+    }
+    if (MinBase >= MaxEnd) return;
+    uc_hook Hh = 0;
+    uc_err HookErr = uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)Hooks::OnSysModExec, nullptr, MinBase, MaxEnd - 1);
+    if (HookErr != UC_ERR_OK) {
+        Logger::Log("{RED}InstallSysModExecHook [0x%llx..0x%llx] failed: %s{RESET}\n",
+            MinBase, MaxEnd - 1, uc_strerror(HookErr));
+    }
 }
 
 uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
@@ -437,14 +504,7 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
     if (KevlarGlobal::GdbPort != 0 || GdbStub::IsActive()) {
         GdbStub::AttachEngine(Uc);
     }
-        for (auto& Mod : MappedSysMods) {
-            uc_err HookErr = uc_hook_add(Uc, &Hh, UC_HOOK_CODE, (void*)Hooks::OnSysModExec, nullptr,
-                Mod.UcBase, Mod.UcBase + Mod.Size - 1);
-            if (HookErr != UC_ERR_OK) {
-                Logger::Log("{RED}CreateEngine: OnSysModExec hook for '%s' failed: %s{RESET}\n",
-                    Mod.Name.c_str(), uc_strerror(HookErr));
-            }
-        }
+        InstallSysModExecHook(Uc);
 
         uc_err RdtscErr = uc_hook_add(Uc, &Hh, UC_HOOK_INSN, (void*)Hooks::OnRdtsc, nullptr, 1, 0, UC_X86_INS_RDTSC);
         if (RdtscErr != UC_ERR_OK) {

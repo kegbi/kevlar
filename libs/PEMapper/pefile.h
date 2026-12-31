@@ -3,8 +3,7 @@
 #include <cinttypes>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
-#include <ranges>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <windows.h>
@@ -41,11 +40,11 @@ private:
     }
 
     std::unordered_map<uint64_t, ImportData> imports_rvakey;
-    std::unordered_map<uint64_t, std::string> exports_rvakey;
+    mutable std::unordered_map<uint64_t, std::string> exports_rvakey;
 
     std::unordered_map<std::string, ImportData> imports_namekey;
-    std::unordered_map<std::string, uint64_t> exports_namekey;
-    std::unordered_map<std::string, std::string> forwarded_exports_namekey;
+    mutable std::unordered_map<std::string, uint64_t> exports_namekey;
+    mutable std::unordered_map<std::string, std::string> forwarded_exports_namekey;
 
     PIMAGE_DOS_HEADER pDosHeader = 0;
     PIMAGE_NT_HEADERS pNtHeaders = 0;
@@ -65,17 +64,24 @@ private:
     bool isExecutable = false;
     bool isManualMapped = true;
     bool importsParsed = false;
+    mutable bool exportsParsed = false;
+    mutable std::mutex exportMutex;
 
     bool MapFromFile(const std::string& path);
     void ParseHeader();
     void ParseSection();
     void ParseImport();
-    void ParseExport();
+    void ParseExport() const;
+    void EnsureExportsParsed() const;
 
     PEFile(std::string filename, std::string name, uintmax_t size);
 
 public:
     ~PEFile();
+    PEFile(const PEFile&) = delete;
+    PEFile& operator=(const PEFile&) = delete;
+    PEFile(PEFile&&) = delete;
+    PEFile& operator=(PEFile&&) = delete;
     std::string filename;
     std::string name;
 

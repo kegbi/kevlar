@@ -365,6 +365,11 @@ BOOLEAN h_KeRemoveQueueDpc(_KDPC* Dpc) {
     return TRUE;
 }
 
+bool KeHasQueuedOrRunningDpcs() {
+    std::lock_guard<std::mutex> G(gDpcQueueLock);
+    return gInFlightDpcCount > 0 || !gQueuedDpcSet.empty();
+}
+
 void h_KeSetImportanceDpc(_KDPC* Dpc, uint32_t Importance) {
     if (!Dpc) return;
     if (auto* HostDpc = UcPtr(Dpc)) {

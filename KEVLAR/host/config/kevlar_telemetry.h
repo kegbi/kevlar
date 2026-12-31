@@ -149,6 +149,7 @@ struct State {
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
 
 State& Get();
+void Reset();
 std::string WideToUtf8(const std::wstring& W);
 
 OsVersionConfig GetEffectiveOsVersion();

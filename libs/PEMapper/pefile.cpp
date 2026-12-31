@@ -1,12 +1,14 @@
 #include "pefile.h"
 #include <Logger/Logger.h>
-#include <SymParser\symparser.hpp>
+#include <SymParser/symparser.hpp>
 #include <algorithm>
 #include <cctype>
+#include <shared_mutex>
 #include <vector>
 
 namespace {
 std::string g_import_search_dir;
+std::shared_mutex g_mod_list_mutex;
 
 std::string GetSystem32FilePathLocal(const char* fileName) {
     char sysDir[MAX_PATH]{};
@@ -30,6 +32,7 @@ std::unordered_map<std::string, PEFile*> PEFile::moduleList_namekey;
 std::vector<PEFile*> PEFile::LoadedModuleArray;
 
 PEFile* PEFile::FindModule(uintptr_t ptr) {
+    std::shared_lock<std::shared_mutex> lock(g_mod_list_mutex);
     for (size_t i = 0; i < LoadedModuleArray.size(); i++) {
         uint64_t Base = LoadedModuleArray[i]->GetMappedImageBase();
         uint64_t Size = LoadedModuleArray[i]->GetVirtualSize();
@@ -43,6 +46,7 @@ PEFile* PEFile::FindModule(std::string name) {
     for (auto& c : name)
         c = (char)tolower((unsigned char)c);
 
+    std::shared_lock<std::shared_mutex> lock(g_mod_list_mutex);
     auto it = moduleList_namekey.find(name);
     if (it != moduleList_namekey.end()) {
         return it->second;
@@ -51,6 +55,7 @@ PEFile* PEFile::FindModule(std::string name) {
 }
 
 void PEFile::ClearLoadedModules() {
+    std::unique_lock<std::shared_mutex> lock(g_mod_list_mutex);
     for (PEFile* mod : LoadedModuleArray) {
         delete mod;
     }
@@ -91,22 +96,44 @@ PEFile::~PEFile() {
 }
 
 bool PEFile::MapFromFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
+    HANDLE hFile = CreateFileA(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
         return false;
     }
-    const std::streampos endPos = f.tellg();
-    if (endPos <= 0 || static_cast<uint64_t>(endPos) < sizeof(IMAGE_DOS_HEADER)) {
-        return false;
-    }
-    const size_t fileSize = static_cast<size_t>(endPos);
-    std::vector<uint8_t> raw(fileSize);
-    f.seekg(0, std::ios::beg);
-    if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fileSize))) {
-        return false;
-    }
+    struct FileHandleGuard {
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        HANDLE hMap = nullptr;
+        const uint8_t* view = nullptr;
+        ~FileHandleGuard() {
+            if (view) UnmapViewOfFile(view);
+            if (hMap) CloseHandle(hMap);
+            if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        }
+    } guard{ hFile, nullptr, nullptr };
 
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
+    LARGE_INTEGER liSize{};
+    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < static_cast<LONGLONG>(sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const size_t fileSize = static_cast<size_t>(liSize.QuadPart);
+    guard.hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!guard.hMap) {
+        return false;
+    }
+    guard.view = static_cast<const uint8_t*>(MapViewOfFile(guard.hMap, FILE_MAP_READ, 0, 0, 0));
+    if (!guard.view) {
+        return false;
+    }
+    const uint8_t* rawData = guard.view;
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(rawData);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))) {
         return false;
     }
@@ -114,7 +141,7 @@ bool PEFile::MapFromFile(const std::string& path) {
     if (ntOff > fileSize || sizeof(IMAGE_NT_HEADERS64) > fileSize - ntOff) {
         return false;
     }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + ntOff);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(rawData + ntOff);
     if (nt->Signature != IMAGE_NT_SIGNATURE) {
         return false;
     }
@@ -143,9 +170,9 @@ bool PEFile::MapFromFile(const std::string& path) {
     memset(buf, 0, alignedSize);
 
     const size_t hdrCopy = (std::min)({ static_cast<size_t>(sizeOfHeaders), fileSize, alignedSize });
-    memcpy(buf, raw.data(), hdrCopy);
+    memcpy(buf, rawData, hdrCopy);
 
-    const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(raw.data() + secOff);
+    const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(rawData + secOff);
     for (uint64_t i = 0; i < numSecs; ++i) {
         const uint64_t va = secs[i].VirtualAddress;
         const uint64_t rawPtr = secs[i].PointerToRawData;
@@ -157,7 +184,7 @@ bool PEFile::MapFromFile(const std::string& path) {
         const uint64_t maxInImg = static_cast<uint64_t>(alignedSize) - va;
         const size_t copySz = static_cast<size_t>((std::min)({ rawSz, maxFromFile, maxInImg }));
         if (copySz > 0) {
-            memcpy(buf + va, raw.data() + rawPtr, copySz);
+            memcpy(buf + va, rawData + rawPtr, copySz);
         }
     }
 
@@ -296,7 +323,17 @@ void PEFile::ParseImport() {
     }
 }
 
-void PEFile::ParseExport() {
+void PEFile::EnsureExportsParsed() const {
+    if (exportsParsed)
+        return;
+    std::lock_guard<std::mutex> lock(exportMutex);
+    if (!exportsParsed) {
+        ParseExport();
+        exportsParsed = true;
+    }
+}
+
+void PEFile::ParseExport() const {
     if (!pNtHeaders || virtual_size == 0)
         return;
     uint32_t ExportDirRva = pNtHeaders->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
@@ -307,7 +344,7 @@ void PEFile::ParseExport() {
 
     const uint64_t ExportDirEnd = (std::min<uint64_t>)((uint64_t)ExportDirRva + (uint64_t)ExportDirSize, virtual_size);
     PIMAGE_EXPORT_DIRECTORY pImageExportDescriptor
-        = makepointer<PIMAGE_EXPORT_DIRECTORY>(mapped_buffer, ExportDirRva);
+        = (PIMAGE_EXPORT_DIRECTORY)(reinterpret_cast<uint64_t>(mapped_buffer) + ExportDirRva);
     if (!pImageExportDescriptor->NumberOfFunctions ||
         !pImageExportDescriptor->AddressOfFunctions ||
         pImageExportDescriptor->AddressOfFunctions >= virtual_size)
@@ -414,7 +451,6 @@ PEFile::PEFile(std::string filename, std::string name, uintmax_t size) {
 
             ParseHeader();
             ParseSection();
-            ParseExport();
         }
     }
 }
@@ -450,7 +486,14 @@ void PEFile::ResolveImport() {
             ch = (char)tolower((unsigned char)ch);
 
         PEFile* importModule = nullptr;
-        if (!moduleList_namekey.contains(LowerDllName)) {
+        {
+            std::shared_lock<std::shared_mutex> lock(g_mod_list_mutex);
+            auto it = moduleList_namekey.find(LowerDllName);
+            if (it != moduleList_namekey.end()) {
+                importModule = it->second;
+            }
+        }
+        if (!importModule) {
             Logger::Log("{CYN}Loading %s...{RESET}\n", DllName.c_str());
             std::error_code ec;
             std::string candidate = g_import_search_dir + DllName;
@@ -465,8 +508,6 @@ void PEFile::ResolveImport() {
                 }
             }
             importModule = PEFile::Open(candidate, DllName);
-        } else {
-            importModule = moduleList_namekey[LowerDllName];
         }
         if (!importModule) {
             Logger::Log("{YEL}Skipping unresolved host import module %s{RESET}\n", DllName.c_str());
@@ -539,6 +580,7 @@ ImportData* PEFile::GetImport(uint64_t rva) {
 uint64_t PEFile::GetExport(std::string name) {
     if (name.empty())
         return 0;
+    EnsureExportsParsed();
     auto it = exports_namekey.find(name);
     if (it != exports_namekey.end()) {
         return it->second;
@@ -547,6 +589,7 @@ uint64_t PEFile::GetExport(std::string name) {
 }
 
 const char* PEFile::GetExport(uint64_t rva) {
+    EnsureExportsParsed();
     auto it = exports_rvakey.find(rva);
     if (it != exports_rvakey.end()) {
         return it->second.c_str();
@@ -557,6 +600,7 @@ const char* PEFile::GetExport(uint64_t rva) {
 std::string PEFile::GetForwardedExport(const std::string& name) const {
     if (name.empty())
         return {};
+    EnsureExportsParsed();
     auto it = forwarded_exports_namekey.find(name);
     if (it != forwarded_exports_namekey.end()) {
         return it->second;
@@ -565,10 +609,14 @@ std::string PEFile::GetForwardedExport(const std::string& name) const {
 }
 
 const std::unordered_map<std::string, std::string>& PEFile::GetAllForwardedExports() const {
+    EnsureExportsParsed();
     return forwarded_exports_namekey;
 }
 
-const std::unordered_map<uint64_t, std::string>& PEFile::GetAllExports() { return exports_rvakey; }
+const std::unordered_map<uint64_t, std::string>& PEFile::GetAllExports() {
+    EnsureExportsParsed();
+    return exports_rvakey;
+}
 
 uintmax_t PEFile::GetEP() { return entrypoint; }
 
@@ -603,7 +651,7 @@ void PEFile::SetExecutable(bool isExecutable) {
         Logger::Log("{YEL}PEFile::SetExecutable: RtlInsertInvertedFunctionTable symbol unavailable; skipping host inverted table registration{RESET}\n");
         return;
     }
-    auto rtlinsert = reinterpret_cast<RtlInsertInvertedFunctionTable>((uint64_t)LoadLibraryA("ntdll.dll") + sym->rva);
+    auto rtlinsert = reinterpret_cast<RtlInsertInvertedFunctionTable>((uint64_t)GetModuleHandleA("ntdll.dll") + sym->rva);
     rtlinsert(mapped_buffer, virtual_size);
 }
 
@@ -660,12 +708,13 @@ PEFile* PEFile::Open(std::string path, std::string name) {
         return nullptr;
     }
     loadedModule->isExecutable = false;
-    LoadedModuleArray.push_back(loadedModule);
-
     for (auto& c : name)
         c = (char)tolower((unsigned char)c);
-
-    moduleList_namekey.insert(std::pair(name, loadedModule));
+    {
+        std::unique_lock<std::shared_mutex> lock(g_mod_list_mutex);
+        LoadedModuleArray.push_back(loadedModule);
+        moduleList_namekey.insert(std::pair(name, loadedModule));
+    }
 
     return loadedModule;
 }

@@ -48,7 +48,7 @@ add_library(SymParser STATIC
 target_include_directories(SymParser PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/libs")
 target_link_libraries(SymParser PUBLIC Logger urlmon)
 target_compile_definitions(SymParser PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
-target_compile_features(SymParser PUBLIC cxx_std_23)
+target_compile_features(SymParser PRIVATE cxx_std_23)
 
 add_library(PEMapper STATIC
     libs/PEMapper/pefile.cpp
@@ -75,6 +75,8 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/unicorn_hooks_msr.cpp
     KEVLAR/core/exec/unicorn_hooks_monitor.cpp
     KEVLAR/core/exec/unicorn_hooks_install.cpp
+    KEVLAR/core/exec/unicorn_hooks_block.cpp
+    KEVLAR/core/exec/unicorn_hooks_sysmod.cpp
     KEVLAR/core/exec/unicorn_hooks_diag_watch.cpp
     KEVLAR/core/exec/instruction_emulator.cpp
     KEVLAR/core/exec/insn_crypto.cpp
@@ -97,6 +99,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/io/irp_async_pending.cpp
     KEVLAR/core/loader/environment.cpp
     KEVLAR/core/loader/kernel_structs.cpp
+    KEVLAR/core/loader/nt_path_helpers.cpp
     KEVLAR/core/loader/os_layout.cpp
     KEVLAR/core/memory/unicorn_memory.cpp
     KEVLAR/core/memory/unicorn_memory_prot.cpp
@@ -106,6 +109,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/object/handle_manager.cpp
     KEVLAR/core/process/unicorn_threading.cpp
     KEVLAR/core/registry/virtual_fs.cpp
+    KEVLAR/core/runtime/subsystem_registry.cpp
     KEVLAR/core/debug/dbg_print.cpp
     KEVLAR/core/debug/dbg_misc.cpp
     KEVLAR/core/debug/dbg_render.cpp
@@ -119,8 +123,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ke/ke_timer.cpp
     KEVLAR/api/ke/ke_sync.cpp
     KEVLAR/api/ke/ke_misc.cpp
+    KEVLAR/api/ke/ke_ipi_broadcast.cpp
     KEVLAR/api/ke/ke_cpu_pmu.cpp
-    KEVLAR/api/ke/ke_cpu_pmu.h
     KEVLAR/api/ex/ex_pool.cpp
     KEVLAR/api/ex/ex_sync.cpp
     KEVLAR/api/ex/ex_pushlock.cpp
@@ -131,21 +135,16 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ex/ex_wnf_feature.cpp
     KEVLAR/api/etw/etw_trace.cpp
     KEVLAR/api/etw/pcw_counters.cpp
-    KEVLAR/api/etw/pcw_counters.h
     KEVLAR/api/etw/wpp_wmi.cpp
     KEVLAR/api/etw/io_wmi_power.cpp
-    KEVLAR/api/etw/io_wmi_power.h
     KEVLAR/api/mm/mm_pool.cpp
     KEVLAR/api/mm/mm_mdl.cpp
     KEVLAR/api/mm/mm_virtual.cpp
     KEVLAR/api/mm/mm_pagable_verifier.cpp
     KEVLAR/api/mm/mm_ex_ext.cpp
-    KEVLAR/api/mm/mm_ex_ext.h
     KEVLAR/api/io/io_device.cpp
     KEVLAR/api/io/io_dma_pofx.cpp
-    KEVLAR/api/io/io_dma_pofx.h
     KEVLAR/api/io/io_driver_ext.cpp
-    KEVLAR/api/io/io_driver_ext.h
     KEVLAR/api/io/io_driver_info.cpp
     KEVLAR/api/io/io_pnp_ifc.cpp
     KEVLAR/api/io/io_controller.cpp
@@ -154,15 +153,12 @@ set(KEVLAR_SOURCES
     KEVLAR/api/io/io_csq_reinit.cpp
     KEVLAR/api/io/io_workitem.cpp
     KEVLAR/api/io/io_misc_ext.cpp
-    KEVLAR/api/io/io_misc_ext.h
     KEVLAR/api/io/io_storage_ioctl.cpp
-    KEVLAR/api/io/io_storage_ioctl.h
     KEVLAR/api/io/flt_filter.cpp
     KEVLAR/api/io/flt_snapshot.cpp
     KEVLAR/api/io/flt_comm_and_context.cpp
     KEVLAR/api/io/flt_ecp_and_info.cpp
     KEVLAR/api/io/flt_pushlock_name.cpp
-    KEVLAR/api/io/flt_pushlock_name.h
     KEVLAR/api/nt/nt_query.cpp
     KEVLAR/api/nt/nt_query_firmware.cpp
     KEVLAR/api/nt/nt_query_process.cpp
@@ -170,12 +166,10 @@ set(KEVLAR_SOURCES
     KEVLAR/api/nt/nt_file_ops.cpp
     KEVLAR/api/nt/nt_registry.cpp
     KEVLAR/api/nt/nt_reg_notify.cpp
-    KEVLAR/api/nt/nt_reg_notify.h
     KEVLAR/api/nt/nt_memory.cpp
     KEVLAR/api/nt/nt_memory_phys.cpp
     KEVLAR/api/nt/nt_section.cpp
     KEVLAR/api/nt/nt_ktm.cpp
-    KEVLAR/api/nt/nt_ktm.h
     KEVLAR/api/ps/ps_process.cpp
     KEVLAR/api/ps/ps_notify.cpp
     KEVLAR/api/ps/ps_silo_prefix.cpp
@@ -183,11 +177,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/ps/se_sddl.cpp
     KEVLAR/api/ps/se_security_ops.cpp
     KEVLAR/api/ps/ci_hal_counters.cpp
-    KEVLAR/api/ps/ci_hal_counters.h
     KEVLAR/api/ps/ci_policy.cpp
-    KEVLAR/api/ps/ci_policy.h
     KEVLAR/api/ps/ob_se_ext.cpp
-    KEVLAR/api/ps/ob_se_ext.h
     KEVLAR/api/cng/cng_bcrypt.cpp
     KEVLAR/api/tbs/tbs_tpm.cpp
     KEVLAR/api/tbs/tbs_tpm_commands.cpp
@@ -202,11 +193,8 @@ set(KEVLAR_SOURCES
     KEVLAR/api/rtl/rtl_registry.cpp
     KEVLAR/api/rtl/rtl_bitmap_avl.cpp
     KEVLAR/api/rtl/rtl_rbtree_hash.cpp
-    KEVLAR/api/rtl/rtl_rbtree_hash.h
     KEVLAR/api/rtl/rtl_ver_crt.cpp
-    KEVLAR/api/rtl/rtl_ver_crt.h
     KEVLAR/api/rtl/rtl_generic_ext.cpp
-    KEVLAR/api/rtl/rtl_generic_ext.h
     KEVLAR/api/rtl/crt_string.cpp
     KEVLAR/api/wdf/wdf_loader.cpp
     KEVLAR/api/wdf/wdf_core.cpp
@@ -215,9 +203,7 @@ set(KEVLAR_SOURCES
     KEVLAR/api/wdf/wdf_io_sync.cpp
     KEVLAR/api/net/net_ndis.cpp
     KEVLAR/api/net/net_ndis_ext.cpp
-    KEVLAR/api/net/net_ndis_ext.h
     KEVLAR/api/net/net_nmr.cpp
-    KEVLAR/api/net/net_nmr.h
     KEVLAR/api/net/net_wfp_wsk.cpp
     KEVLAR/host/main/kevlar.cpp
     KEVLAR/host/main/kevlar_cli.cpp
@@ -238,7 +224,35 @@ set(KEVLAR_SOURCES
     KEVLAR/host/providers/static_export_provider.cpp
 )
 
-add_executable(KEVLAR ${KEVLAR_SOURCES})
+set(KEVLAR_CORE_SOURCES ${KEVLAR_SOURCES})
+list(REMOVE_ITEM KEVLAR_CORE_SOURCES KEVLAR/host/main/kevlar.cpp)
+
+add_library(kevlar_core OBJECT ${KEVLAR_CORE_SOURCES})
+target_include_directories(kevlar_core PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/KEVLAR"
+    "${CMAKE_CURRENT_SOURCE_DIR}/libs"
+    "${UNICORN_INCLUDE_DIR}"
+)
+target_link_libraries(kevlar_core PRIVATE
+    Logger
+    PEMapper
+    SymParser
+    ${KEVLAR_ZYDIS_TARGET}
+    "${UNICORN_LIBRARY}"
+    bcrypt
+    ws2_32
+)
+target_compile_definitions(kevlar_core PRIVATE
+    UNICODE
+    _UNICODE
+    _CRT_SECURE_NO_WARNINGS
+    _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS
+)
+
+add_executable(KEVLAR
+    KEVLAR/host/main/kevlar.cpp
+    $<TARGET_OBJECTS:kevlar_core>
+)
 target_include_directories(KEVLAR PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/KEVLAR"
     "${CMAKE_CURRENT_SOURCE_DIR}/libs"
@@ -281,23 +295,69 @@ if(MSVC)
     foreach(_lib IN ITEMS Logger SymParser PEMapper)
         target_compile_options(${_lib} PRIVATE /EHsc /MP)
     endforeach()
-    target_compile_options(KEVLAR PRIVATE
+    option(KEVLAR_ENABLE_LTCG "Enable Link-Time Code Generation in Release" ON)
+    set(KEVLAR_LTCG_COMPILE "")
+    set(KEVLAR_LTCG_LINK "")
+    if(KEVLAR_ENABLE_LTCG)
+        set(KEVLAR_LTCG_COMPILE "/GL")
+        set(KEVLAR_LTCG_LINK "/LTCG:incremental")
+    endif()
+    target_compile_options(kevlar_core PRIVATE
+        /W3
+        /permissive-
         /MP
         /wd4005
-        $<$<CONFIG:Release>:/Oi /Ot /Gy /GL /arch:AVX2>
+        $<$<CONFIG:Release>:/Oi /Ot /Gy ${KEVLAR_LTCG_COMPILE} /arch:AVX2>
+    )
+    target_compile_options(KEVLAR PRIVATE
+        /EHsc
+        /W3
+        /permissive-
+        /MP
+        /wd4005
+        $<$<CONFIG:Release>:/Oi /Ot /Gy ${KEVLAR_LTCG_COMPILE} /arch:AVX2>
     )
     target_link_options(KEVLAR PRIVATE
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        $<$<CONFIG:Release>:${KEVLAR_LTCG_LINK} /OPT:REF /OPT:ICF>
     )
-    foreach(_src IN LISTS KEVLAR_SOURCES)
+    target_precompile_headers(kevlar_core PRIVATE KEVLAR/include/kevlar_pch.h)
+    foreach(_src IN LISTS KEVLAR_CORE_SOURCES)
         if(_src MATCHES "\\.cpp$")
             if(_src IN_LIST KEVLAR_SEH_SOURCES)
-                set_source_files_properties("${_src}" PROPERTIES COMPILE_OPTIONS "/EHa")
+                set_source_files_properties("${_src}" PROPERTIES
+                    COMPILE_OPTIONS "/EHa"
+                    SKIP_PRECOMPILE_HEADERS ON
+                )
             else()
                 set_source_files_properties("${_src}" PROPERTIES COMPILE_OPTIONS "/EHsc")
             endif()
         endif()
     endforeach()
+endif()
+
+add_executable(kevlar_cpp_unit_tests
+    tests/cpp/test_kevlar_unit.cpp
+    KEVLAR/host/config/mini_json.cpp
+    KEVLAR/core/io/ioctl_framing_xxtea.cpp
+    KEVLAR/core/runtime/subsystem_registry.cpp
+)
+target_include_directories(kevlar_cpp_unit_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/KEVLAR"
+    "${CMAKE_CURRENT_SOURCE_DIR}/libs"
+)
+target_link_libraries(kevlar_cpp_unit_tests PRIVATE
+    Logger
+    PEMapper
+    SymParser
+)
+target_compile_definitions(kevlar_cpp_unit_tests PRIVATE
+    UNICODE
+    _UNICODE
+    _CRT_SECURE_NO_WARNINGS
+    _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS
+)
+if(MSVC)
+    target_compile_options(kevlar_cpp_unit_tests PRIVATE /EHsc /MP /W3 /permissive-)
 endif()
 
 add_executable(zydis_classifier
@@ -354,16 +414,30 @@ if(WIN32)
 endif()
 
 enable_testing()
+add_test(
+    NAME kevlar_cpp_unit_tests
+    COMMAND $<TARGET_FILE:kevlar_cpp_unit_tests>
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
-    add_test(
-        NAME kevlar_python_tests
-        COMMAND ${Python3_EXECUTABLE} -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_kevlar_*.py"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    )
-    set_tests_properties(kevlar_python_tests PROPERTIES
-        ENVIRONMENT "KEVLAR_EXE=$<TARGET_FILE:KEVLAR>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests"
-    )
+    file(GLOB _KEVLAR_TEST_FILES "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kevlar_*.py")
+    list(SORT _KEVLAR_TEST_FILES)
+    foreach(_test_file IN LISTS _KEVLAR_TEST_FILES)
+        get_filename_component(_test_name "${_test_file}" NAME_WE)
+        add_test(
+            NAME "${_test_name}"
+            COMMAND ${Python3_EXECUTABLE} -m unittest "${_test_name}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties("${_test_name}" PROPERTIES
+            ENVIRONMENT "KEVLAR_EXE=$<TARGET_FILE:KEVLAR>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        )
+        string(TOLOWER "${_test_name}" _test_name_low)
+        if(_test_name_low MATCHES "gdb")
+            set_tests_properties("${_test_name}" PROPERTIES RESOURCE_LOCK gdb)
+        endif()
+    endforeach()
 endif()
 
 option(KEVLAR_BUILD_PDB_LAYOUT "Build optional DIA-based pdb_layout struct offset generator" ON)

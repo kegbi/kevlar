@@ -1,6 +1,14 @@
 #pragma once
 
 #include <string>
+
+#ifdef _MSC_VER
+#include <sal.h>
+#define KEVLAR_PRINTF_FMT _Printf_format_string_
+#else
+#define KEVLAR_PRINTF_FMT
+#endif
+
 enum class LogColor {
     Default = 7,
     Red = 12,
@@ -15,9 +23,9 @@ enum class LogColor {
 
 class Logger {
 public:
-    static void Log(const char* format, ...);
-    static void Log(wchar_t* format, ...);
-    static void Log(LogColor color, const char* format, ...);
+    static void Log(KEVLAR_PRINTF_FMT const char* format, ...);
+    static void Log(KEVLAR_PRINTF_FMT wchar_t* format, ...);
+    static void Log(LogColor color, KEVLAR_PRINTF_FMT const char* format, ...);
     static bool InitFile(const char* Path);
     static bool EnablePerThreadFiles(const char* FolderPath);
     static void MarkThreadStart(const char* Reason = nullptr);

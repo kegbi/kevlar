@@ -161,6 +161,7 @@ namespace UnicornMem {
                     R.HostPtr = HostPtr;
                     R.Name = Name;
                     R.Perms = Perms;
+                    UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
                     return;
                 }
             }
@@ -169,10 +170,14 @@ namespace UnicornMem {
 
         void RemoveFromMappedRegions(uint64_t Base) {
             std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
+            const size_t OldSize = UnicornEmu::MappedRegions.size();
             UnicornEmu::MappedRegions.erase(
                 std::remove_if(UnicornEmu::MappedRegions.begin(), UnicornEmu::MappedRegions.end(),
                     [Base](const MemoryRegion& R) { return R.UcBase == Base; }),
                 UnicornEmu::MappedRegions.end());
+            if (UnicornEmu::MappedRegions.size() != OldSize) {
+                UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+            }
         }
 
         uint64_t AllocatePoolInternal(uc_engine* Uc, uint64_t Size, const char* Name, const char* LogKind) {
@@ -534,9 +539,10 @@ bool UnicornMem::IsTracked(uint64_t UcAddr) {
 void UnicornMem::TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
     std::unique_lock<std::shared_mutex> Guard(PoolLock);
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+    const bool Replaced = (Allocations.find(UcAddr) != Allocations.end());
     Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), false };
     RecordHostToUcLocked(HostPtr, UcAddr);
-    BumpAllocEpoch();
+    if (Replaced) BumpAllocEpoch();
     Logger::Log("{BLU}Track existing '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
@@ -544,10 +550,22 @@ void UnicornMem::TrackExisting(uint64_t UcAddr, void* HostPtr, uint64_t Size, co
 void UnicornMem::TrackExistingOwned(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
     std::unique_lock<std::shared_mutex> Guard(PoolLock);
     uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
-    Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true };
+    const bool Replaced = (Allocations.find(UcAddr) != Allocations.end());
+    Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true, false, false };
     RecordHostToUcLocked(HostPtr, UcAddr);
-    BumpAllocEpoch();
+    if (Replaced) BumpAllocEpoch();
     Logger::Log("{BLU}Track existing owned '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
+        Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
+}
+
+void UnicornMem::TrackExistingOwnedVirtualAlloc(uint64_t UcAddr, void* HostPtr, uint64_t Size, const char* Name) {
+    std::unique_lock<std::shared_mutex> Guard(PoolLock);
+    uint64_t AlignedSize = PAGE_ALIGN_UP(Size);
+    const bool Replaced = (Allocations.find(UcAddr) != Allocations.end());
+    Allocations[UcAddr] = AllocInfo{ HostPtr, AlignedSize, Name ? std::string(Name) : std::string(), true, false, true };
+    RecordHostToUcLocked(HostPtr, UcAddr);
+    if (Replaced) BumpAllocEpoch();
+    Logger::Log("{BLU}Track existing owned VA '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n",
         Name ? Name : "unnamed", UcAddr, HostPtr, AlignedSize);
 }
 
@@ -614,17 +632,22 @@ void UnicornMem::Untrack(uint64_t UcAddr) {
 }
 
 void UnicornMem::ReleaseAllOwnedBuffers() {
-    std::unordered_set<void*> ToFree;
+    std::unordered_set<void*> ToFreeAligned;
+    std::unordered_set<void*> ToFreeVirtual;
     {
         std::unique_lock<std::shared_mutex> Guard(PoolLock);
         for (const auto& [Addr, Info] : Allocations) {
             (void)Addr;
             if (Info.OwnsHostPtr && Info.HostPtr) {
-                ToFree.insert(Info.HostPtr);
+                if (Info.IsVirtualAlloc) {
+                    ToFreeVirtual.insert(Info.HostPtr);
+                } else {
+                    ToFreeAligned.insert(Info.HostPtr);
+                }
             }
         }
         for (void* Slab : OwnedSharedSlabs) {
-            if (Slab) ToFree.insert(Slab);
+            if (Slab) ToFreeAligned.insert(Slab);
         }
         OwnedSharedSlabs.clear();
         gLivePoolArenas.clear();
@@ -635,8 +658,11 @@ void UnicornMem::ReleaseAllOwnedBuffers() {
         NextUsermodeAddr = USERMODE_MAPPING_BASE;
         BumpAllocEpoch();
     }
-    for (void* Ptr : ToFree) {
+    for (void* Ptr : ToFreeAligned) {
         _aligned_free(Ptr);
+    }
+    for (void* Ptr : ToFreeVirtual) {
+        VirtualFree(Ptr, 0, MEM_RELEASE);
     }
     DrainQuarantine();
 }
@@ -814,20 +840,6 @@ std::string HexEncodeAscii(const std::string& S) {
         Out.push_back(kHex[C & 0xFu]);
     }
     return Out.empty() ? std::string("-") : Out;
-}
-
-bool HexDecodeAscii(const std::string& Hex, std::string& Out) {
-    Out.clear();
-    if (Hex == "-") return true;
-    if ((Hex.size() & 1u) != 0) return false;
-    Out.reserve(Hex.size() / 2);
-    auto Nib = [](char C) -> int { return (C >= '0' && C <= '9') ? C - '0' : (C >= 'a' && C <= 'f') ? 10 + C - 'a' : (C >= 'A' && C <= 'F') ? 10 + C - 'A' : -1; };
-    for (size_t I = 0; I < Hex.size(); I += 2) {
-        int Hi = Nib(Hex[I]), Lo = Nib(Hex[I + 1]);
-        if (Hi < 0 || Lo < 0) return false;
-        Out.push_back((char)((Hi << 4) | Lo));
-    }
-    return true;
 }
 } // namespace
 

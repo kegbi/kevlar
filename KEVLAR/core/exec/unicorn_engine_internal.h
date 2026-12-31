@@ -7,6 +7,7 @@
 #include <string>
 
 extern ZydisFormatter GlobalFormatter;
+namespace UnicornEmu { extern ZydisDecoder Decoder; }
 extern void* SentinelMemory;
 extern void* GdtMemory;
 extern void* IdtMemory;
@@ -18,7 +19,8 @@ extern void* RegPathBlock;
 extern void* KusdBlock;
 extern void* HyperspaceBlock;
 extern void* HypervisorSharedPageBlock;
-extern volatile bool KusdThreadRunning;
+extern std::atomic<bool> KusdThreadRunning;
+extern HANDLE KusdStopEvent;
 extern HANDLE KusdThread;
 
 extern std::atomic<int> DrvObjReadCount;
@@ -100,7 +102,7 @@ struct SysModCallEntry {
     uint64_t CallerRip;
     uint64_t FuncAddr;
     uint64_t RetVal;
-    char FuncName[64];
+    const char* FuncName;
 };
 static constexpr int SYSMOD_RING_SIZE = 64;
 extern SysModCallEntry SysModRing[SYSMOD_RING_SIZE];
@@ -121,6 +123,12 @@ namespace UnicornEmu {
     void ClearSentinelSlots();
     const StubEntry* LookupSentinelSlot(uint64_t Addr);
     void ClearSysModMissCache();
+    bool IsSysModMissCached(uint64_t Addr);
+    void RecordSysModMiss(uint64_t Addr);
+    const char* TryResolveSysModExport(
+        const UnicornEmu::SysModInfo& Mod,
+        uint64_t Rva,
+        std::string& ResolvedExportName);
     void FlushBatchTelemetry();
     uint64_t AllocateOrReuseSentinel(const char* Key, PVOID HostFunc, bool IsPassthrough = false);
 }

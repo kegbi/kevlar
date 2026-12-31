@@ -245,7 +245,7 @@ PVOID h_MmGetSystemRoutineAddress(PUNICODE_STRING SystemRoutineName) {
     }
 
     auto NtdllAddr = Provider::IsSafeNtdllPassthrough(CStr)
-        ? (PVOID)GetProcAddress(LoadLibraryA("ntdll.dll"), CStr)
+        ? (PVOID)GetProcAddress(GetModuleHandleA("ntdll.dll"), CStr)
         : nullptr;
     if (NtdllAddr) {
         uint64_t Sentinel = UnicornEmu::AllocateSentinel(CStr, NtdllAddr, true);
