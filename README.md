@@ -6,6 +6,11 @@ KEVLAR is a standalone offline x64 Windows kernel driver emulator powered by Uni
 
 This codebase is a heavy modification and expansion of the initial KEVLAR release posted by **lolz5465az** on UnknownCheats: [KEVLAR - x64 Kernel Driver Emulator Source](https://www.unknowncheats.me/forum/anti-cheat-research/765226-kevlar-x64-kernel-driver-emulator-source-eac-vgk.html).
 
+Additional credits:
+- **[TheRealWaryas](https://www.unknowncheats.me/forum/members/7116428.html)** for his KACE source code, which inspired and served as the base for the original KEVLAR project.
+- **Unicorn Engine** for CPU emulation.
+- **Zydis / Zycore** for x86-64 instruction decoding.
+
 ## Comparison: KEVLAR vs Speakeasy vs Qiling vs Real Windows VM
 
 | Dimension | **KEVLAR** (C++23 + Unicorn + Zydis) | **Speakeasy** (Python + Unicorn) | **Qiling** (Python + Unicorn) | **Real Windows VM** (QEMU/KVM/Hyper-V + WinDbg) |
@@ -121,6 +126,7 @@ KEVLAR.exe <driver.sys> [options]
 | `--max-seconds <N>` | Bound emulation wall-clock time in seconds (`0..86400`) |
 | `--max-insns <N>` | Bound executed instruction count (`uint64`) |
 | `--profile <path>` | Apply RFC-8259 JSON hardware/CPUID/SMBIOS/OS version profile |
+| `--ci-config <path>` | Apply Code Integrity (`CiValidateFileObject`) policy/cert JSON config |
 | `--timing-model <path>` | Apply calibrated CPUID/RDTSC timing model JSON |
 | `--profile-kstruct <path>` | Record `KPCR`/`ETHREAD`/`EPROCESS`/`IDT`/`KUSD` accesses to JSON |
 | `--dump-sysinfo <path>` | Dump mapped system module bases and loaded module list to JSON |
@@ -132,6 +138,7 @@ KEVLAR.exe <driver.sys> [options]
 | `--replay-ioctl <json>` | Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context ops |
 | `--watch-drv-writes <lo>:<hi>` | Watch driver state writes within explicit hex/dec RVA range (`hi > lo`) |
 | `--test-unload` | Invoke `DriverObject->DriverUnload` after `DriverEntry` / replay |
+| `--fast-tcg` | Skip global `UC_HOOK_BLOCK` to enable TCG block chaining |
 | `--afl-bitmap <file>` | Write 65,536-byte AFL++ edge coverage bitmap |
 | `--coverage-out <file>` | Write sorted edge coverage TSV (`from`, `to`, `hits`) |
 | `--coverage-base <file>` | Load baseline coverage TSV and report `new_edges` |
@@ -139,6 +146,9 @@ KEVLAR.exe <driver.sys> [options]
 | `--check <file>` | Verify execution against baseline trace TSV (exits `1` on divergence) |
 | `--poke <rva>=<val>[:<1\|2\|4\|8>]` | Patch driver image bytes before execution (repeatable) |
 | `--watch-rva <rva>` | Log hits and GPRs at driver RVA (repeatable) |
+| `--stop-rva <rva>` | Stop emulation cleanly when driver RVA is reached |
+| `--precreate-event <nt-path>` | Pre-create a signaled named kernel event (repeatable) |
+| `--precreate-section <path>[:<sz>]` | Pre-create a named kernel section (repeatable) |
 | `--gdb <port>` | Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`1..65535`) |
 | `--host-proc-name <name>` | Override synthetic host process `ImageFileName` used by `fire_process_notify` (default: `client_app.exe`) |
 | `--host-proc-path <nt_path>` | Override synthetic host process NT image path (default: `\??\C:\Program Files\App\client_app.exe`) |
