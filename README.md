@@ -81,10 +81,16 @@ This builds `Logger`, `PEMapper`, `SymParser`, `KEVLAR`, and `zydis_vm_classifie
 
 ## Running Tests
 
-Via CTest (runs the Python suite against the CMake-built `KEVLAR.exe`):
+Via CTest (runs the C++ unit tests and Python suite against the CMake-built `KEVLAR.exe`):
 
 ```powershell
-ctest --preset vs2022-release --output-on-failure
+ctest --preset vs2022-release --output-on-failure --parallel 8
+```
+
+To run the same build + CTest checks automatically before `git push`:
+
+```powershell
+pwsh -NoProfile -File scripts/install-hooks.ps1
 ```
 
 Or directly via `unittest`:

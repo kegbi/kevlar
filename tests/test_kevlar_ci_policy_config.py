@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,18 +33,67 @@ def _der_tlv(buf: bytes, pos: int) -> tuple[int, int, int, bytes]:
 
 
 def _host_pe_leaf_tbs_sha256(path: Path) -> str | None:
-    ps = (
-        f"$s = Get-AuthenticodeSignature '{path}'; "
-        "if ($s.SignerCertificate) { "
-        "[BitConverter]::ToString($s.SignerCertificate.RawData).Replace('-','') }"
-    )
-    out = subprocess.check_output(["powershell", "-NoProfile", "-Command", ps], text=True).strip()
-    if not out:
+    """Extract the outer PKCS#7 SignedData leaf certificate TBS SHA-256 directly from PE WIN_CERTIFICATE."""
+    raw_pe = path.read_bytes()
+    if len(raw_pe) < 0x40 or raw_pe[:2] != b"MZ":
         return None
-    raw = bytes.fromhex(out)
-    _, hdr, _, _ = _der_tlv(raw, 0)
-    _, _, _, tbs = _der_tlv(raw, hdr)
-    return hashlib.sha256(tbs).hexdigest()
+    pe_off = struct.unpack_from("<I", raw_pe, 0x3C)[0]
+    opt = pe_off + 24
+    if opt + 2 > len(raw_pe):
+        return None
+    magic = struct.unpack_from("<H", raw_pe, opt)[0]
+    dd = opt + (96 if magic == 0x10B else 112)
+    if dd + 5 * 8 > len(raw_pe):
+        return None
+    sec_off, sec_sz = struct.unpack_from("<II", raw_pe, dd + 4 * 8)
+    if not sec_off or sec_sz < 8 or sec_off + 8 > len(raw_pe):
+        return None
+    dw_len = struct.unpack_from("<I", raw_pe, sec_off)[0]
+    if dw_len < 8:
+        return None
+    pk = raw_pe[sec_off + 8 : min(len(raw_pe), sec_off + dw_len)]
+    if not pk:
+        return None
+    _, cihdr, _, _ = _der_tlv(pk, 0)
+    _, ohdr, oval, _ = _der_tlv(pk, cihdr)
+    wrap_pos = cihdr + ohdr + oval
+    _, whdr, _, _ = _der_tlv(pk, wrap_pos)
+    sd_pos = wrap_pos + whdr
+    _, sdhdr, _, _ = _der_tlv(pk, sd_pos)
+    q = sd_pos + sdhdr
+    for _ in range(3):
+        _, h, vl, _ = _der_tlv(pk, q)
+        q += h + vl
+    tag, cshdr, csvl, _ = _der_tlv(pk, q)
+    if tag != 0xA0:
+        return None
+    cp = q + cshdr
+    csend = q + cshdr + csvl
+    certs: list[tuple[str, bytes, bytes]] = []
+    while cp < csend:
+        t, chdr, cvl, _ = _der_tlv(pk, cp)
+        if t != 0x30:
+            break
+        _, thdr, _, tbs = _der_tlv(pk, cp + chdr)
+        tbs_digest = hashlib.sha256(tbs).hexdigest()
+        fp = cp + chdr + thdr
+        ftag, fhdr, fvl, _ = _der_tlv(pk, fp)
+        if ftag == 0xA0:
+            fp += fhdr + fvl
+        iss = subj = b""
+        for k in range(5):
+            _, kh, kvl, rawf = _der_tlv(pk, fp)
+            if k == 2:
+                iss = rawf
+            elif k == 4:
+                subj = rawf
+            fp += kh + kvl
+        certs.append((tbs_digest, iss, subj))
+        cp += chdr + cvl
+    if not certs:
+        return None
+    all_issuers = {iss for _, iss, _ in certs if iss}
+    return next((d for d, _, subj in certs if subj and subj not in all_issuers), certs[0][0])
 
 
 def _emit_ci_notify_driver(

@@ -640,14 +640,17 @@ class TestKevlarRound3CpuSehSync(KevlarTestBase):
             a.mov_rax_rva64(0x3008)  # ipi_err_count
             a.fail_if_nonzero_eax(1, "epilog")
 
-            # Expected CPU mask = (1 << TotalCpus) - 1
-            a.mov_reg_reg(RCX, R12)
-            a.mov_reg_imm64(RAX, 1)
-            a.emit(b"\x48\xD3\xE0\x48\xFF\xC8")  # shl rax, cl; dec rax
-            a.mov_reg_reg(R13, RAX)
-            a.mov_rax_rva64(0x3000)
-            a.cmp_rax_reg(R13)
-            a.jz("ipi_mask_ok")
+            # Check every virtual CPU slot 0..TotalCpus-1 was recorded without racy LOCK RMW
+            a.lea_reg_rva(RDX, 0x3040)
+            a.xor_reg_reg(RCX)
+            a.label("ipi_chk_loop")
+            a.emit(b"\x4C\x39\xE1")        # cmp rcx, r12
+            a.jae("ipi_mask_ok")
+            a.emit(b"\x80\x3C\x0A\x01")    # cmp byte ptr [rdx + rcx], 1
+            a.jnz("ipi_mask_fail")
+            a.emit(b"\x48\xFF\xC1")        # inc rcx
+            a.jmp_label("ipi_chk_loop")
+            a.label("ipi_mask_fail")
             a.mov_reg_imm64(RAX, 0xC0000F02)
             a.jmp_label("epilog")
             a.label("ipi_mask_ok")
@@ -784,15 +787,14 @@ class TestKevlarRound3CpuSehSync(KevlarTestBase):
             a.call_iat(iat["KeGetCurrentProcessorNumberEx"])
             a.cmp_rax_reg(RBX)
             a.jnz("ipi_bad")
-            a.mov_reg_reg(RCX, RAX)
-            a.mov_reg_imm64(RAX, 1)
-            a.emit(b"\x48\xD3\xE0")  # shl rax, cl
-            a.lea_reg_rva(RDX, 0x3000)
-            a.emit(b"\xF0\x48\x09\x02")  # lock or [rdx], rax
+            a.cmp_eax_imm32(64)
+            a.jae("ipi_bad")
+            a.lea_reg_rva(RDX, 0x3040)
+            a.emit(b"\xC6\x04\x02\x01")  # mov byte ptr [rdx + rax], 1
             a.jmp_label("ipi_done")
             a.label("ipi_bad")
             a.lea_reg_rva(RDX, 0x3008)
-            a.emit(b"\xF0\x48\xFF\x02")
+            a.emit(b"\xC6\x02\x01")      # mov byte ptr [rdx], 1
             a.label("ipi_done")
             a.xor_reg_reg(RAX)
             a.add_rsp(0x20)

@@ -56,7 +56,7 @@ jobs:
       - name: Run CTest / Python unit tests
         shell: pwsh
         run: |
-          ctest --preset vs2022-release --output-on-failure
+          ctest --preset vs2022-release --output-on-failure --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Release artifacts
