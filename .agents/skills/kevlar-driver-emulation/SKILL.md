@@ -54,7 +54,7 @@ KEVLAR.exe <path-to-driver.sys> [options]
 - `--host-proc-name <name>` / `--host-proc-path <nt_path>` — Customize synthetic calling process metadata.
 
 **Debugging, Snapshots & Replay:**
-- `--gdb <port>` — Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`vCont`, watchpoints, `monitor info modules|cr3|irql|threads|va2pa`).
+- `--gdb <port>` — Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`vCont`, watchpoints, `monitor help`, `monitor info modules`, `monitor cr3`, `monitor irql`, `monitor threads`, `monitor devices`, `monitor va2pa <va>`).
 - `--pause` — Wait before starting emulation (pair with `--gdb`).
 - `--save-snapshot <dir>` / `--save-snapshot-on-symlink <dir>` — Save state snapshot (`KSV4`, SHA-256 driver binding, CPU/MSR/descriptor regs, VFS/VReg, and pool/handle/object-directory sidecar TSVs).
 - `--load-snapshot <dir>` / `--resume-snapshot` — Restore state instead of re-running `DriverEntry`, or continue execution from the saved RIP.
