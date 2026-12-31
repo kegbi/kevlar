@@ -56,7 +56,7 @@ KEVLAR.exe <path-to-driver.sys> [options]
 **Debugging, Snapshots & Replay:**
 - `--gdb <port>` — Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`vCont`, watchpoints, `monitor info modules|cr3|irql|threads|va2pa`).
 - `--pause` — Wait before starting emulation (pair with `--gdb`).
-- `--save-snapshot <dir>` / `--save-snapshot-on-symlink <dir>` — Save Snapshot v4 (`KSV4`, SHA-256 driver binding, CPU/MSR/descriptor regs, VFS/VReg, and pool/handle/object-directory sidecar TSVs).
+- `--save-snapshot <dir>` / `--save-snapshot-on-symlink <dir>` — Save state snapshot (`KSV4`, SHA-256 driver binding, CPU/MSR/descriptor regs, VFS/VReg, and pool/handle/object-directory sidecar TSVs).
 - `--load-snapshot <dir>` / `--resume-snapshot` — Restore state instead of re-running `DriverEntry`, or continue execution from the saved RIP.
 - `--replay-ioctl <json>` — Dispatch strict RFC-8259 JSON ops:
   - IRP: `create`, `close`, `cleanup`, `read`, `write`, `ioctl` (incl. Method-NEITHER XXTEA framing)
@@ -88,5 +88,5 @@ KEVLAR.exe <path-to-driver.sys> [options]
 - **Registering exports**:
   - Small single exports can be added to `KEVLAR/host/providers/ntoskrnl_exports_table.cpp`.
   - Larger API families should define `RegisterExports()` / `ResetAll()` in their own module and wire them into `KEVLAR/host/providers/ntoskrnl_provider.cpp` (`RegisterExtraStubs()` / `ResetProviderSubsystems()`).
-- **Core subsystems**: `KEVLAR/core/exec/` (Unicorn engine, ISA/VEX workarounds, paging hooks, timing), `KEVLAR/core/memory/` (pool, guest page tables), `KEVLAR/core/exception/` (multi-frame x64 SEH), `KEVLAR/core/io/` (IRP dispatch), `KEVLAR/core/debug/` (GDB RSP, bugcheck), `KEVLAR/core/diagnostics/` (`DiagCenter`), `KEVLAR/host/snapshot/` (Snapshot v4, replay).
+- **Core subsystems**: `KEVLAR/core/exec/` (Unicorn engine, ISA/VEX workarounds, paging hooks, timing), `KEVLAR/core/memory/` (pool, guest page tables), `KEVLAR/core/exception/` (multi-frame x64 SEH), `KEVLAR/core/io/` (IRP dispatch), `KEVLAR/core/debug/` (GDB RSP, bugcheck), `KEVLAR/core/diagnostics/` (`DiagCenter`), `KEVLAR/host/snapshot/` (state snapshots, replay).
 - **Build & hygiene rules**: Register every new `.cpp`/`.h` in `CMakeLists.txt`, `KEVLAR/KEVLAR.vcxproj`, and `KEVLAR/KEVLAR.vcxproj.filters`; keep every first-party file under `1,000` lines; add synthetic PE64 regression tests under `tests/`; rebuild and verify with `unittest` / `ctest`.

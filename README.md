@@ -19,7 +19,7 @@ Additional credits:
 | **Execution speed** | **Fast** (native C++; `50M+` insns in ~6–11s) | Slow (Python hooks per API/insn/mem on hot loops) | Slow (Python hook overhead on tight/obfuscated loops) | Real-time (with KVM/Hyper-V) |
 | **Windows x64 kernel depth** | **Deep**: WDM, MDL, `DO_DIRECT_IO`, `SEC_IMAGE`, `ProcVmMap`, KMDF 1.15 (`444`-slot table), FltMgr (ports/contexts/ECPs), `Cm*` Pre+Post, NDIS/WFP/WSK, ETW/WPP/WMI/WNF, Silos, CNG, TBS/TPM2 | Shallow WDM/NDIS stubs; largely stagnant since ~2022 | Minimal/experimental Windows x64 `.sys` support | **100%** real `ntoskrnl.exe` and Windows subsystems |
 | **Protected driver / CPU fidelity** | Self-ref guest paging/soft-TLB, multi-thread DPC/timer virtual clock, CPUID/MSR/RDTSC timing models, large `SCOPE_TABLE` SEH (`65,536`), AVX2/VAES/VEX-128 TCG fixes, hermetic `KUSER_SHARED_DATA` | Basic SEH/TEB/PEB; no self-ref paging, timing spoofing, or TCG bug workarounds | Basic memory/hook layer; limited kernel SEH, paging, and timing modeling | Real CPU/paging/timing (unless hypervisor itself is detected) |
-| **Agent integration & traceability** | **Native**: `--offline --batch`, `--summary-json`, declarative `--replay-ioctl`, Snapshot v4 (`KSV4` + SHA-256), GDB RSP, `DiagCenter`, `zydis_vm_classifier` | Good Python JSON report for user-mode malware; no driver replay scripts, snapshots, or GDB server | Python scriptable + GDB stub + basic snapshot; no WDK replay model or driver telemetry | Powerful with WinDbg/GDB, but slow to reset, hard to keep deterministic, requires VM setup |
+| **Agent integration & traceability** | **Native**: `--offline --batch`, `--summary-json`, declarative `--replay-ioctl`, State Snapshots (`KSV4` + SHA-256), GDB RSP, `DiagCenter`, `zydis_vm_classifier` | Good Python JSON report for user-mode malware; no driver replay scripts, snapshots, or GDB server | Python scriptable + GDB stub + basic snapshot; no WDK replay model or driver telemetry | Powerful with WinDbg/GDB, but slow to reset, hard to keep deterministic, requires VM setup |
 
 *(Wine is strictly user-mode Win32/NT syscall translation for Linux and does not load or emulate Windows x64 kernel drivers.)*
 
@@ -42,7 +42,7 @@ A standalone skill definition is bundled at [`.agents/skills/kevlar-driver-emula
 - **Security, Crypto, TPM, Networking & Diagnostics**: `_SE_EXPORTS`, kernel SDDL parsing, ACLs/mandatory labels, token handles, logon session notifications, `CmRegisterCallbackEx`, `ObRegisterCallbacks`, process/thread/image notify routines, CNG (`BCrypt*`), soft-TPM2/TBS (`--no-tpm` or provisioned), NDIS buffers/config, NMR provider/client binding, WFP/WSK, ETW/WPP/WNF/WMI, and bugcheck/SEH dispatch.
 - **Multi-Frame x64 SEH Dispatch**: Exception directory lookup, chained `RUNTIME_FUNCTION` unwinding with non-volatile GPR/XMM restoration, `ver=2` `UWOP_EPILOG` multi-epilog handling, statically linked `__GSHandlerCheck_SEH` classification, and `__except` filter trampoline execution.
 - **Configurable OS/CPU/Timing Emulation**: RFC-8259 JSON profiles (`--profile`) with CPUID leaves/subleaves, SMBIOS/BIOS metadata, and hermetic OS version overrides (`os_major`, `os_minor`, `os_build`, `os_ubr`, `product_type`, `suite_mask`, or nested `"os": { ... }`); calibrated CPUID/RDTSC timing models (`--timing-model`); `--no-tpm`.
-- **Snapshot v4 & Scripted Replay**: Save/restore Unicorn memory, system/GPR/XMM/DR/MSR registers, VFS/VReg, pool/handle/object-directory sidecar metadata, and SHA-256 driver binding (`--save-snapshot`, `--load-snapshot`, `--resume-snapshot`). Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context operations (`--replay-ioctl`), including configurable Method-NEITHER XXTEA framing.
+- **State Snapshots & Scripted Replay**: Save/restore Unicorn memory, system/GPR/XMM/DR/MSR registers, VFS/VReg, pool/handle/object-directory sidecar metadata, and SHA-256 driver binding (`--save-snapshot`, `--load-snapshot`, `--resume-snapshot`). Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context operations (`--replay-ioctl`), including configurable Method-NEITHER XXTEA framing.
 - **Debugging, Telemetry & Classification**: x86-64 GDB Remote Serial Protocol stub (`--gdb`), structured JSON summaries (`--summary-json` / `--json-report`), basic-block ring capture (`--bb-ring`), kernel-struct access profiling (`--profile-kstruct`), system-info dump (`--dump-sysinfo`), and companion `zydis_vm_classifier` static section analyzer.
 
 ## Building
@@ -131,7 +131,7 @@ KEVLAR.exe <driver.sys> [options]
 | `--profile-kstruct <path>` | Record `KPCR`/`ETHREAD`/`EPROCESS`/`IDT`/`KUSD` accesses to JSON |
 | `--dump-sysinfo <path>` | Dump mapped system module bases and loaded module list to JSON |
 | `--bb-ring <N>` | Record trailing `N` basic blocks in summary JSON (`0..1000000`) |
-| `--save-snapshot <dir>` | Save Snapshot v4 (memory, registers, MSRs, VFS, VReg, metadata sidecars, SHA-256) |
+| `--save-snapshot <dir>` | Save state snapshot (`KSV4`: memory, registers, MSRs, VFS, VReg, metadata sidecars, SHA-256) |
 | `--save-snapshot-on-symlink <dir>` | Save live snapshot when `IoCreateSymbolicLink` is invoked |
 | `--load-snapshot <dir>` | Restore snapshot instead of running `DriverEntry` |
 | `--resume-snapshot` | Continue execution from restored snapshot RIP |
