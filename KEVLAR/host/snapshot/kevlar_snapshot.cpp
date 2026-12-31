@@ -874,12 +874,17 @@ bool LoadSnapshot(uc_engine* Uc, const std::string& DirPath, uint64_t* OutRestor
                             _strtoui64(SCtx.c_str(), nullptr, 16));
                     }
                 } else if (Kind == "snap_thread") {
-                    std::string STid, SEth, SOwnerPid;
+                    std::string STid, SEth, SOwnerPid, SStart, SCtx;
                     if (CIss >> STid >> SEth >> SOwnerPid) {
+                        uint64_t StartVa = 0, StartCtx = 0;
+                        if (CIss >> SStart) StartVa = _strtoui64(SStart.c_str(), nullptr, 16);
+                        if (CIss >> SCtx) StartCtx = _strtoui64(SCtx.c_str(), nullptr, 16);
                         UnicornThread::ImportSnapshotRow(
                             _strtoui64(STid.c_str(), nullptr, 16),
                             _strtoui64(SEth.c_str(), nullptr, 16),
-                            _strtoui64(SOwnerPid.c_str(), nullptr, 16));
+                            _strtoui64(SOwnerPid.c_str(), nullptr, 16),
+                            StartVa,
+                            StartCtx);
                     }
                 } else if (Kind == "ex_timer") {
                     std::string STimer, SCb, SCtx, SAttr;

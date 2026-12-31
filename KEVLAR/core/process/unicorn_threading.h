@@ -26,6 +26,7 @@ struct ThreadContext {
     uint64_t EthreadUcAddr = 0;
     _ETHREAD* EthreadHostPtr = nullptr;
     uint64_t StartRoutine = 0;
+    uint64_t StartContext = 0;
     uint64_t OwnerPid = 4;
     std::atomic<bool> NotifyOnExit{ false };
     std::atomic<bool> HideFromDebugger{ false };
@@ -71,7 +72,8 @@ uc_engine* GetCurrentEngine();
 uc_engine* SetTempEngineOverride(uc_engine* NewEngine);
 void ExportSnapshot(std::ostream& Out);
 void ResetSnapshotThreads();
-void ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid);
+void ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid, uint64_t StartRoutine = 0, uint64_t StartContext = 0);
+uint32_t TickWorkers(uint64_t FilterTid, uint64_t ExplicitStartVa, uint64_t ExplicitCtx, uint32_t TimeoutMs, uint32_t& OutCompleted);
 
 struct ScopedEngineOverride {
     uc_engine* Prev = nullptr;

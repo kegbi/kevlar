@@ -597,6 +597,9 @@
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp">
       <Filter>host\telemetry</Filter>
     </ClCompile>
+    <ClCompile Include="host\telemetry\kevlar_telemetry_ext.cpp">
+      <Filter>host\telemetry</Filter>
+    </ClCompile>
     <ClCompile Include="host\providers\provider.cpp">
       <Filter>host\providers</Filter>
     </ClCompile>

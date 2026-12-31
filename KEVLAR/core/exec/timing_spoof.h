@@ -49,6 +49,8 @@ uint64_t GetLastIssuedVirtualTsc();
 void RestoreSnapshotVirtualClockState(int64_t SleepBias100Ns, uint64_t LastIssuedTsc);
 int64_t ReadKSystemTime(const volatile uint8_t* Slot);
 void WriteKSystemTime(volatile uint8_t* Slot, int64_t Val);
+void SetKusdFrozen(bool Frozen);
+bool IsKusdFrozen();
 DWORD WINAPI KusdUpdaterThread(LPVOID Param);
 
 struct ScopedHostPauseTimer {

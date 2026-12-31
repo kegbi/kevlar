@@ -94,7 +94,7 @@ uint64_t GetCurrentBaseCallerPid() {
 } // namespace
 
 bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq) {
-    if (Op != "set_caller_process" && Op != "fire_ob_callback") {
+    if (Op != "set_caller_process" && Op != "fire_ob_callback" && Op != "fire_ob_pre_op") {
         return false;
     }
 
@@ -155,8 +155,9 @@ bool TryHandleObReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::V
     bool DummyFound = false;
     const bool IsKernelHandle = OpObj.GetBoolOrInt("kernel_handle", false, DummyFound);
     std::string TargetImgName = OpObj.GetString("image_name");
+    std::string SourceImgName = OpObj.GetString("source_image_name");
 
-    uint64_t SourceProcUc = FindOrCreateReplayProcess(Uc, SourcePid, 4ULL, "");
+    uint64_t SourceProcUc = FindOrCreateReplayProcess(Uc, SourcePid, 4ULL, SourceImgName);
     uint64_t TargetProcUc = FindOrCreateReplayProcess(Uc, TargetPid, 4ULL, TargetImgName);
     if (!SourceProcUc || !TargetProcUc) {
         Rec.Status = (uint32_t)STATUS_INSUFFICIENT_RESOURCES;

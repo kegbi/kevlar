@@ -75,6 +75,7 @@ struct DeviceRecord { uint64_t UcAddr = 0; std::string Name; uint32_t DeviceType
 struct CallbackRecord { std::string Kind; uint64_t CallbackAddr = 0, CallbackRva = 0, CallerRva = 0; std::string Detail; };
 struct BbRingEntry { uint64_t Rip = 0, Rva = 0; uint32_t Size = 0; };
 struct KstructAccessRecord { std::string StructName; uint64_t Offset = 0; uint32_t Size = 0; bool IsWrite = false; uint64_t Count = 0, LastValue = 0, FirstCallerRva = 0; };
+struct MmCopyRecord { bool IsPhysical = false; uint64_t SourceAddr = 0, TargetAddr = 0, Size = 0, BytesTransferred = 0, CallerRva = 0; uint32_t Status = 0; };
 
 struct IoctlReplayRecord {
     std::string Op, OutputHeadHex, OutputFullHex;
@@ -144,6 +145,7 @@ struct State {
     size_t BbRingWriteIdx = 0;
     std::array<uint64_t, 18> FinalRegs{};
     std::unordered_map<KstructKey, KstructAccessRecord, KstructKeyHash, KstructKeyEq> KstructAccesses;
+    std::vector<MmCopyRecord> MmCopyRecords;
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -184,9 +186,11 @@ void RecordBb(uint64_t Rip, uint64_t Rva, uint32_t Size, uint32_t Capacity);
 void RecordBbBatch(const BbRingEntry* Entries, size_t Count, uint32_t Capacity);
 void RecordFinalRegs(const std::array<uint64_t, 18>& Regs);
 void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size, bool IsWrite, uint64_t Value, uint64_t CallerRva);
+void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAddr, uint64_t Size, uint64_t BytesTransferred, uint32_t Status, uint64_t CallerRva);
 
 namespace detail {
 std::string JsonEscape(const std::string& In);
+void WriteExtendedSummaryFields(std::ostream& Out, const State& S);
 } // namespace detail
 
 bool LoadProfileJson(const std::string& Path);

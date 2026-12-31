@@ -23,6 +23,7 @@ std::atomic<int64_t> gMaxEmulatedQpcElapsed{ 0 };
 std::atomic<uint64_t> gLastIssuedTsc{ 0 };
 std::atomic<int64_t> gTotalHostPauseQpc{ 0 };
 std::atomic<uint64_t> gHostPauseSeq{ 0 }; // odd while actively paused in GDB, even otherwise
+std::atomic<bool> gKusdFrozen{ false };
 std::mutex gHostPauseMutex;
 uint32_t gHostPauseDepth = 0;
 int64_t gHostPauseStartQpc = 0;
@@ -322,10 +323,18 @@ uint64_t GetVirtualTscBaseAt(int64_t NowQpc) {
     return Scale100NsToHz(kKevlarBootUptime100Ns + ComputeVirtualElapsed100NsAt(NowQpc), GetVirtualTscHz());
 }
 
+void SetKusdFrozen(bool Frozen) {
+    gKusdFrozen.store(Frozen, std::memory_order_release);
+}
+
+bool IsKusdFrozen() {
+    return gKusdFrozen.load(std::memory_order_acquire);
+}
+
 DWORD WINAPI KusdUpdaterThread(LPVOID Param) {
     (void)Param;
     while (KusdThreadRunning.load(std::memory_order_acquire)) {
-        if (!IsHostPauseActive() && !GdbStub::IsPaused()) {
+        if (!IsHostPauseActive() && !GdbStub::IsPaused() && !IsKusdFrozen()) {
             UnicornEmu::UpdateKusdTimeValues();
         }
         if (KusdStopEvent) {
@@ -355,6 +364,7 @@ void UnicornEmu::InitTimingSpoofing() {
     gVirtualTimerResolution100Ns.store(156250u, std::memory_order_relaxed);
     gMaxEmulatedQpcElapsed.store(0, std::memory_order_relaxed);
     gTotalHostPauseQpc.store(0, std::memory_order_relaxed);
+    gKusdFrozen.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> Guard(gHostPauseMutex);
         gHostPauseDepth = 0;
@@ -472,7 +482,7 @@ uint64_t ReadMonotonicVirtualTsc() {
 }
 
 void UnicornEmu::UpdateKusdTimeValues() {
-    if (QpcFrequency == 0) return;
+    if (QpcFrequency == 0 || IsKusdFrozen()) return;
     auto KusdHost = static_cast<volatile uint8_t*>(KusdBlock);
     if (!KusdHost) return;
 

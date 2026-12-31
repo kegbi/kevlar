@@ -1,0 +1,76 @@
+#include "host/config/kevlar_telemetry.h"
+#include "host/config/config.h"
+#include "core/exec/unicorn_engine.h"
+#include "core/exec/timing_spoof.h"
+#include "core/memory/unicorn_memory.h"
+#include "include/unaligned_io.h"
+
+#include <cstdio>
+#include <ostream>
+
+namespace KevlarTelemetry {
+
+namespace {
+
+std::string HexU64(uint64_t V) {
+    char Buf[32] = {};
+    sprintf_s(Buf, "0x%llx", (unsigned long long)V);
+    return std::string(Buf);
+}
+
+} // namespace
+
+void RecordMmCopyMemory(
+    bool IsPhysical,
+    uint64_t SourceAddr,
+    uint64_t TargetAddr,
+    uint64_t Size,
+    uint64_t BytesTransferred,
+    uint32_t Status,
+    uint64_t CallerRva)
+{
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    if (S.MmCopyRecords.size() >= 1024) return;
+    S.MmCopyRecords.push_back(MmCopyRecord{
+        IsPhysical, SourceAddr, TargetAddr, Size, BytesTransferred, CallerRva, Status
+    });
+}
+
+namespace detail {
+
+void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
+    if (const uint8_t* Kusd = (const uint8_t*)UnicornMem::UcToHost(KUSD_BASE_UC)) {
+        const uint32_t TickMult = ReadLe<uint32_t>(Kusd + 0x004);
+        const uint64_t TickQuad = (uint64_t)ReadKSystemTime((const volatile uint8_t*)(Kusd + 0x320));
+        const uint32_t Cookie = ReadLe<uint32_t>(Kusd + 0x330);
+        const uint64_t IntTime = (uint64_t)ReadKSystemTime((const volatile uint8_t*)(Kusd + 0x008));
+        const uint64_t SysTime = (uint64_t)ReadKSystemTime((const volatile uint8_t*)(Kusd + 0x014));
+        Out << ",\n  \"kusd\": {\n";
+        Out << "    \"frozen\": " << (IsKusdFrozen() ? "true" : "false") << ",\n";
+        Out << "    \"tick_count_multiplier\": \"" << HexU64(TickMult) << "\",\n";
+        Out << "    \"tick_count_quad\": \"" << HexU64(TickQuad) << "\",\n";
+        Out << "    \"cookie\": \"" << HexU64(Cookie) << "\",\n";
+        Out << "    \"interrupt_time\": \"" << HexU64(IntTime) << "\",\n";
+        Out << "    \"system_time\": \"" << HexU64(SysTime) << "\"\n";
+        Out << "  }";
+    }
+
+    Out << ",\n  \"mm_copy_memory\": [\n";
+    for (size_t I = 0; I < S.MmCopyRecords.size(); ++I) {
+        const auto& M = S.MmCopyRecords[I];
+        Out << "    {\"kind\": \"" << (M.IsPhysical ? "physical" : "virtual")
+            << "\", \"source\": \"" << HexU64(M.SourceAddr)
+            << "\", \"target\": \"" << HexU64(M.TargetAddr)
+            << "\", \"size\": " << M.Size
+            << ", \"bytes_transferred\": " << M.BytesTransferred
+            << ", \"status\": \"" << HexU64(M.Status)
+            << "\", \"caller_rva\": \"" << HexU64(M.CallerRva) << "\"}"
+            << (I + 1 < S.MmCopyRecords.size() ? "," : "") << "\n";
+    }
+    Out << "  ]";
+}
+
+} // namespace detail
+
+} // namespace KevlarTelemetry

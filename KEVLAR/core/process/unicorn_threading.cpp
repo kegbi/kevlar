@@ -288,6 +288,7 @@ static ThreadContext* CreateThreadInternal(
     Ctx->EthreadUcAddr = EthreadUc;
     Ctx->EthreadHostPtr = EthreadHost;
     Ctx->StartRoutine = StartRoutine;
+    Ctx->StartContext = Arg1;
     Ctx->OwnerPid = OwnerPid ? OwnerPid : 4ULL;
     Ctx->StackBase = AssignedStackBase;
     Ctx->StackSize = THREAD_STACK_SIZE_UC;
@@ -685,13 +686,15 @@ uc_engine* UnicornThread::SetTempEngineOverride(uc_engine* NewEngine) {
 
 void UnicornThread::ExportSnapshot(std::ostream& Out) {
     std::lock_guard<std::mutex> Lock(ThreadLock);
-    char Buf[160] = {};
+    char Buf[256] = {};
     for (const auto& [Tid, Ctx] : ThreadByIdMap) {
         if (!Ctx) continue;
-        snprintf(Buf, sizeof(Buf), "snap_thread\t0x%llx\t0x%llx\t0x%llx\n",
+        snprintf(Buf, sizeof(Buf), "snap_thread\t0x%llx\t0x%llx\t0x%llx\t0x%llx\t0x%llx\n",
             (unsigned long long)Tid,
             (unsigned long long)Ctx->EthreadUcAddr,
-            (unsigned long long)Ctx->OwnerPid);
+            (unsigned long long)Ctx->OwnerPid,
+            (unsigned long long)Ctx->StartRoutine,
+            (unsigned long long)Ctx->StartContext);
         Out << Buf;
     }
 }
@@ -727,7 +730,7 @@ void UnicornThread::ResetSnapshotThreads() {
     }
 }
 
-void UnicornThread::ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid) {
+void UnicornThread::ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uint64_t OwnerPid, uint64_t StartRoutine, uint64_t StartContext) {
     if (!ThreadId || !EthreadUc) return;
     HANDLE Ev = CreateEventW(nullptr, TRUE, TRUE, nullptr);
     if (!Ev) return;
@@ -738,6 +741,8 @@ void UnicornThread::ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uin
     Ctx->EthreadUcAddr = EthreadUc;
     Ctx->EthreadHostPtr = (_ETHREAD*)UnicornMem::UcToHost(EthreadUc);
     Ctx->OwnerPid = OwnerPid ? OwnerPid : 4ULL;
+    Ctx->StartRoutine = StartRoutine;
+    Ctx->StartContext = StartContext;
     Ctx->HostThread = Ev;
     Ctx->Running = false;
     Ctx->Terminated.store(true, std::memory_order_release);
@@ -761,4 +766,55 @@ void UnicornThread::ImportSnapshotRow(uint64_t ThreadId, uint64_t EthreadUc, uin
     if (ThreadId >= NextThreadId) {
         NextThreadId = ThreadId + 1ULL;
     }
+}
+
+uint32_t UnicornThread::TickWorkers(uint64_t FilterTid, uint64_t ExplicitStartVa, uint64_t ExplicitCtx, uint32_t TimeoutMs, uint32_t& OutCompleted) {
+    OutCompleted = 0;
+    const DWORD EffTimeout = TimeoutMs ? (DWORD)TimeoutMs : 1500u;
+    struct WorkerSpec { uint64_t Tid; uint64_t StartVa; uint64_t StartCtx; };
+    std::vector<WorkerSpec> Specs;
+    if (ExplicitStartVa != 0) {
+        Specs.push_back({ FilterTid, ExplicitStartVa, ExplicitCtx });
+    } else {
+        std::lock_guard<std::mutex> Lock(ThreadLock);
+        for (const auto& [Tid, Ctx] : ThreadByIdMap) {
+            if (!Ctx || Ctx->StartRoutine == 0) continue;
+            if (FilterTid != 0 && Tid != FilterTid) continue;
+            Specs.push_back({ Tid, Ctx->StartRoutine, Ctx->StartContext });
+        }
+        std::sort(Specs.begin(), Specs.end(), [](const WorkerSpec& A, const WorkerSpec& B) {
+            return A.Tid < B.Tid;
+        });
+    }
+
+    uint32_t Launched = 0;
+    const bool PrevStop = KevlarGlobal::StopRequested;
+    KevlarGlobal::StopRequested = false;
+    for (const auto& Spec : Specs) {
+        Logger::Log("{MAG}[WORKER] tick start=0x%llx ctx=0x%llx src_tid=%llu timeout_ms=%u{RESET}\n",
+            (unsigned long long)Spec.StartVa, (unsigned long long)Spec.StartCtx,
+            (unsigned long long)Spec.Tid, (unsigned)EffTimeout);
+        ThreadContext* RunCtx = CreateEx(Spec.StartVa, Spec.StartCtx, 0, 0, 0, nullptr);
+        if (!RunCtx) continue;
+        Launched++;
+        DWORD WaitRes = WAIT_TIMEOUT;
+        if (RunCtx->HostThread) {
+            WaitRes = WaitForSingleObject(RunCtx->HostThread, EffTimeout);
+        }
+        if (WaitRes == WAIT_OBJECT_0 || RunCtx->Finished.load(std::memory_order_acquire)) {
+            OutCompleted++;
+        } else {
+            RunCtx->ForceAbort.store(true, std::memory_order_release);
+            RunCtx->Terminated.store(true, std::memory_order_release);
+            if (RunCtx->Engine) {
+                uc_emu_stop(RunCtx->Engine);
+            }
+            if (RunCtx->HostThread) {
+                WaitForSingleObject(RunCtx->HostThread, 2000u);
+            }
+        }
+        Terminate(RunCtx, 0);
+    }
+    KevlarGlobal::StopRequested = PrevStop;
+    return Launched;
 }

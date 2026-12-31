@@ -90,9 +90,14 @@ NTSTATUS h_MmCopyMemory(
         return false;
     };
 
+    auto FinishMmCopy = [&](bool IsPhys, uint64_t Src, SIZE_T Xfer, NTSTATUS St) -> NTSTATUS {
+        WriteXfer(Xfer);
+        KevlarTelemetry::RecordMmCopyMemory(IsPhys, Src, DstVa, (uint64_t)NumberOfBytes, (uint64_t)Xfer, (uint32_t)St, KevlarCurrentCallerRva());
+        return St;
+    };
+
     if (Flags != MM_COPY_MEMORY_PHYSICAL && Flags != MM_COPY_MEMORY_VIRTUAL) {
-        WriteXfer(0);
-        return STATUS_INVALID_PARAMETER;
+        return FinishMmCopy(false, (uint64_t)SourceAddress.VirtualAddress, 0, STATUS_INVALID_PARAMETER);
     }
 
     if (Flags == MM_COPY_MEMORY_PHYSICAL) {
@@ -100,12 +105,10 @@ NTSTATUS h_MmCopyMemory(
         Logger::Log("{BLU}\tMmCopyMemory(PHYS): %zu bytes phys=%llx -> %p{RESET}\n",
             NumberOfBytes, PhysAddr, TargetAddress);
         if (NumberOfBytes == 0) {
-            WriteXfer(0);
-            return STATUS_SUCCESS;
+            return FinishMmCopy(true, PhysAddr, 0, STATUS_SUCCESS);
         }
         if (PhysAddr >= (1ULL << 48)) {
-            WriteXfer(0);
-            return STATUS_INVALID_ADDRESS;
+            return FinishMmCopy(true, PhysAddr, 0, STATUS_INVALID_ADDRESS);
         }
         std::vector<uint8_t> Tmp(NumberOfBytes, 0);
         SIZE_T ValidCopied = 0;
@@ -131,26 +134,22 @@ NTSTATUS h_MmCopyMemory(
                             std::vector<uint8_t> Partial(Tmp.begin(), Tmp.begin() + ValidCopied);
                             WriteDstBuffer(Partial);
                         }
-                        WriteXfer(ValidCopied);
-                        return STATUS_INVALID_ADDRESS;
+                        return FinishMmCopy(true, PhysAddr, ValidCopied, STATUS_INVALID_ADDRESS);
                     }
                 }
             }
         }
         if (!WriteDstBuffer(Tmp)) {
-            WriteXfer(0);
-            return STATUS_INVALID_ADDRESS;
+            return FinishMmCopy(true, PhysAddr, 0, STATUS_INVALID_ADDRESS);
         }
-        WriteXfer(NumberOfBytes);
-        return STATUS_SUCCESS;
+        return FinishMmCopy(true, PhysAddr, NumberOfBytes, STATUS_SUCCESS);
     }
 
     uint64_t SrcVa = (uint64_t)SourceAddress.VirtualAddress;
     Logger::Log("{BLU}\tMmCopyMemory(VIRT): %zu bytes %llx -> %llx{RESET}\n", NumberOfBytes, SrcVa, DstVa);
 
     if (NumberOfBytes == 0) {
-        WriteXfer(0);
-        return STATUS_SUCCESS;
+        return FinishMmCopy(false, SrcVa, 0, STATUS_SUCCESS);
     }
 
     std::vector<uint8_t> Tmp(NumberOfBytes, 0);
@@ -169,17 +168,14 @@ NTSTATUS h_MmCopyMemory(
 
     if (!ReadOk) {
         Logger::Log("{YEL}\tMmCopyMemory(VIRT): unreadable source %llx (%zu B) -> STATUS_INVALID_ADDRESS{RESET}\n", SrcVa, NumberOfBytes);
-        WriteXfer(0);
-        return STATUS_INVALID_ADDRESS;
+        return FinishMmCopy(false, SrcVa, 0, STATUS_INVALID_ADDRESS);
     }
 
     if (!WriteDstBuffer(Tmp)) {
-        WriteXfer(0);
-        return STATUS_INVALID_ADDRESS;
+        return FinishMmCopy(false, SrcVa, 0, STATUS_INVALID_ADDRESS);
     }
 
-    WriteXfer(NumberOfBytes);
-    return STATUS_SUCCESS;
+    return FinishMmCopy(false, SrcVa, NumberOfBytes, STATUS_SUCCESS);
 }
 
 PVOID h_MmGetSystemRoutineAddress(PUNICODE_STRING SystemRoutineName) {

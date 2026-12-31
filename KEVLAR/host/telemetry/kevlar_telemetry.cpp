@@ -138,6 +138,7 @@ void Reset() {
     S.BbRingWriteIdx = 0;
     S.FinalRegs.fill(0);
     S.KstructAccesses.clear();
+    S.MmCopyRecords.clear();
 }
 
 std::string WideToUtf8(const std::wstring& W) {
@@ -873,6 +874,7 @@ bool WriteSummaryJson(const std::string& Path) {
         }
         Out << "  ]";
     }
+    detail::WriteExtendedSummaryFields(Out, S);
     Out << "\n}\n";
     Out.flush();
     return true;

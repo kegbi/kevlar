@@ -1,4 +1,5 @@
 #include "host/snapshot/kevlar_snapshot_internal.h"
+#include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include "api/ke/ke_misc.h"
 #include "api/ke/ke_timer.h"
@@ -7,6 +8,8 @@
 #include "core/debug/dbg_bugcheck.h"
 #include "core/exec/timing_spoof.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/process/unicorn_threading.h"
+#include "include/unaligned_io.h"
 #include <Logger/Logger.h>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +42,8 @@ std::wstring ToWideAsciiSys(const std::string& S) {
 bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::Value& OpObj, const LARGE_INTEGER& Freq) {
     if (Op != "fire_cm_callback" && Op != "fire_nmi" && Op != "fire_bound_callback" &&
         Op != "fire_se_image_verify" && Op != "fire_bugcheck_reason" &&
-        Op != "tick_timers" && Op != "flush_dpcs" && Op != "set_ci_policy") {
+        Op != "tick_timers" && Op != "flush_dpcs" && Op != "set_ci_policy" &&
+        Op != "set_kusd" && Op != "run_worker" && Op != "tick_workers") {
         return false;
     }
 
@@ -195,6 +199,67 @@ bool TryHandleSysReplayOp(uc_engine* Uc, const std::string& Op, const MiniJson::
         Rec.OutputU32 = Rec.Status;
         Logger::Log("{GRN}[REPLAY] set_ci_policy: reset=%d -> status=0x%08x{RESET}\n",
             Reset ? 1 : 0, (unsigned)Rec.Status);
+    } else if (Op == "set_kusd") {
+        uint8_t* Kusd = (uint8_t*)UnicornMem::UcToHost(KUSD_BASE_UC);
+        if (!Kusd) {
+            Rec.Status = (uint32_t)STATUS_UNSUCCESSFUL;
+        } else {
+            const bool AnyField = OpObj.Contains("tick_count_multiplier") ||
+                OpObj.Contains("tick_count_quad") || OpObj.Contains("cookie") ||
+                OpObj.Contains("interrupt_time") || OpObj.Contains("system_time");
+            bool FoundFreeze = false;
+            bool Freeze = OpObj.GetBoolOrInt("freeze", AnyField, FoundFreeze);
+            SetKusdFrozen(Freeze);
+            uint64_t TickQuadOut = (uint64_t)ReadKSystemTime((const volatile uint8_t*)(Kusd + 0x320));
+            if (OpObj.Contains("tick_count_multiplier")) {
+                uint32_t Mult = (uint32_t)OpObj.GetU64Or("tick_count_multiplier", 0ULL);
+                WriteLe<uint32_t>(Kusd + 0x004, Mult);
+            }
+            if (OpObj.Contains("tick_count_quad")) {
+                uint64_t Tq = OpObj.GetU64Or("tick_count_quad", 0ULL);
+                WriteKSystemTime((volatile uint8_t*)(Kusd + 0x320), (int64_t)Tq);
+                WriteLe<uint32_t>(Kusd + 0x000, (uint32_t)(Tq & 0xFFFFFFFFULL));
+                TickQuadOut = Tq;
+            }
+            if (OpObj.Contains("cookie")) {
+                uint32_t Cookie = (uint32_t)OpObj.GetU64Or("cookie", 0ULL);
+                WriteLe<uint32_t>(Kusd + 0x330, Cookie);
+            }
+            if (OpObj.Contains("interrupt_time")) {
+                int64_t It = (int64_t)OpObj.GetU64Or("interrupt_time", 0ULL);
+                WriteKSystemTime((volatile uint8_t*)(Kusd + 0x008), It);
+            }
+            if (OpObj.Contains("system_time")) {
+                int64_t St = (int64_t)OpObj.GetU64Or("system_time", 0ULL);
+                WriteKSystemTime((volatile uint8_t*)(Kusd + 0x014), St);
+            }
+            Rec.Status = 0u;
+            Rec.Information = TickQuadOut;
+            Logger::Log("{GRN}[REPLAY] set_kusd: freeze=%d tick_mult=0x%x tick_quad=0x%llx cookie=0x%x{RESET}\n",
+                Freeze ? 1 : 0, (unsigned)ReadLe<uint32_t>(Kusd + 0x004),
+                (unsigned long long)TickQuadOut, (unsigned)ReadLe<uint32_t>(Kusd + 0x330));
+        }
+    } else if (Op == "run_worker" || Op == "tick_workers") {
+        uint64_t FilterTid = (Op == "run_worker") ? OpObj.GetU64Or("tid", 0ULL) : 0ULL;
+        uint64_t StartVa = 0ULL;
+        if (Op == "run_worker") {
+            if (OpObj.Contains("start_va")) {
+                StartVa = OpObj.GetU64Or("start_va", 0ULL);
+            } else if (OpObj.Contains("start_rva")) {
+                uint64_t Rva = OpObj.GetU64Or("start_rva", 0ULL);
+                if (Rva != 0ULL) StartVa = DRIVER_BASE_UC + Rva;
+            }
+        }
+        uint64_t CtxVal = (Op == "run_worker") ? OpObj.GetU64Or("context", 0ULL) : 0ULL;
+        uint32_t TimeoutMs = (uint32_t)OpObj.GetU64Or("timeout_ms", 1500ULL);
+        uint32_t Completed = 0;
+        uint32_t Launched = UnicornThread::TickWorkers(FilterTid, StartVa, CtxVal, TimeoutMs, Completed);
+        Rec.Status = (Launched > 0) ? 0u : (uint32_t)STATUS_NOT_FOUND;
+        Rec.Information = ((uint64_t)Launched << 32) | (uint64_t)Completed;
+        Rec.HasOutputU32 = true;
+        Rec.OutputU32 = Launched;
+        Logger::Log("{GRN}[REPLAY] %s: launched=%u completed=%u timeout_ms=%u{RESET}\n",
+            Op.c_str(), (unsigned)Launched, (unsigned)Completed, (unsigned)TimeoutMs);
     }
 
     QueryPerformanceCounter(&T1);

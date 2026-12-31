@@ -221,6 +221,7 @@ set(KEVLAR_SOURCES
     KEVLAR/host/snapshot/kevlar_replay_ob.cpp
     KEVLAR/host/snapshot/kevlar_replay_sys.cpp
     KEVLAR/host/telemetry/kevlar_telemetry.cpp
+    KEVLAR/host/telemetry/kevlar_telemetry_ext.cpp
     KEVLAR/host/providers/provider.cpp
     KEVLAR/host/providers/ntoskrnl_provider.cpp
     KEVLAR/host/providers/ntoskrnl_exports_table.cpp
