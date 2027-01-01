@@ -300,6 +300,7 @@ uint64_t UnicornEmu::MapKuserSharedData() {
             }
         }
 
+        WriteLe<uint32_t>(Kusd + 0x2C4, static_cast<uint32_t>(1u));        // BootId (always >= 1 on booted Windows)
         WriteLe<uint32_t>(Kusd + 0x2D0, static_cast<uint32_t>((uint32_t)OsVer.SuiteMask));
         WriteLe<uint8_t>(Kusd + 0x2D4, static_cast<uint8_t>(0u));        // KdDebuggerEnabled
         WriteLe<uint8_t>(Kusd + 0x2D5, static_cast<uint8_t>(0x02u));     // MitigationPolicies (NX AlwaysOn)

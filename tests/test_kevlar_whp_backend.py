@@ -980,6 +980,109 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(sum_u["backend"]["switches"], 0)
             self.assertEqual(int(sum_u["final_regs"]["r10"], 16), 0x3)
 
+    def test_kusd_boot_id_nonzero_and_whp_atomic_ipi_lock_xadd(self) -> None:
+        """Verify KUSER_SHARED_DATA.BootId >= 1 and atomic multi-vCPU KeIpiGenericCall LOCK XADD on both backends."""
+        imports = ["KeIpiGenericCall", "KeGetCurrentIrql"]
+        data = bytearray(0x40)
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.push_reg(RBX)
+            a.sub_rsp(0x30)
+
+            # 1) Read KUSER_SHARED_DATA.BootId (+0x2C4) from kernel and user aliases; must match and be >= 1
+            a.mov_reg_imm64(RCX, 0xFFFFF780000002C4)
+            a.emit(b"\x8B\x01")                      # mov eax, [rcx]
+            a.emit(b"\x85\xC0")                      # test eax, eax
+            a.jz("fail_bootid_zero")
+            a.mov_reg_imm64(RDX, 0x7FFE02C4)
+            a.emit(b"\x8B\x0A")                      # mov ecx, [rdx]
+            a.emit(b"\x39\xC8")                      # cmp eax, ecx
+            a.jnz("fail_bootid_mismatch")
+
+            # 2) Run KeIpiGenericCall 20 times across 4 CPUs; callback checks IRQL == 14 and does 100x lock xadd
+            a.mov_reg_imm64(RBX, 20)
+            a.label("ipi_outer_loop")
+            a.lea_reg_label(RCX, "ipi_cb")
+            a.lea_reg_rva(RDX, 0x3000)
+            a.call_iat(iat["KeIpiGenericCall"])
+            a.emit(b"\x48\xFF\xCB")                  # dec rbx
+            a.jnz("ipi_outer_loop")
+
+            # Verify no IRQL failure occurred (data+0x10 == 0)
+            a.lea_reg_rva(RCX, 0x3010)
+            a.emit(b"\x48\x8B\x01")                  # mov rax, [rcx]
+            a.test_rax_rax()
+            a.jnz("fail_irql")
+
+            # Verify exact sum: 20 * 4 * 100 * 0x10001 = 0x1F401F40
+            a.lea_reg_rva(RCX, 0x3000)
+            a.emit(b"\x48\x8B\x01")                  # mov rax, [rcx]
+            a.mov_reg_imm64(RDX, 20 * 4 * 100 * 0x10001)
+            a.cmp_rax_reg(RDX)
+            a.jnz("fail_sum")
+
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+
+            a.label("fail_bootid_zero")
+            a.mov_reg_imm64(RAX, 0xC0000E01)
+            a.jmp_label("epilog")
+            a.label("fail_bootid_mismatch")
+            a.mov_reg_imm64(RAX, 0xC0000E02)
+            a.jmp_label("epilog")
+            a.label("fail_irql")
+            a.mov_reg_imm64(RAX, 0xC0000E03)
+            a.jmp_label("epilog")
+            a.label("fail_sum")
+            a.mov_reg_imm64(RAX, 0xC0000E04)
+            a.jmp_label("epilog")
+
+            a.label("epilog")
+            a.add_rsp(0x30)
+            a.pop_reg(RBX)
+            a.ret()
+
+            # ipi_cb(ctx = &sum_slot)
+            a.label("ipi_cb")
+            a.push_reg(RBX)
+            a.sub_rsp(0x20)
+            a.mov_reg_reg(RBX, RCX)
+            a.call_iat(iat["KeGetCurrentIrql"])
+            a.emit(b"\x0F\xB6\xC0")                  # movzx eax, al
+            a.cmp_eax_imm32(14)
+            a.jz("cb_irql_ok")
+            a.emit(b"\x48\xC7\x43\x10\x01\x00\x00\x00")  # mov qword ptr [rbx+0x10], 1
+            a.label("cb_irql_ok")
+            a.mov_reg_imm64(RCX, 100)
+            a.mov_reg_imm64(R8, 0x10001)
+            a.label("cb_xadd_loop")
+            a.emit(b"\x4C\x89\xC0")                  # mov rax, r8
+            a.emit(b"\xF0\x48\x0F\xC1\x03")          # lock xadd qword ptr [rbx], rax
+            a.emit(b"\x48\xFF\xC9")                  # dec rcx
+            a.jnz("cb_xadd_loop")
+            a.xor_reg_reg(RAX)
+            a.add_rsp(0x20)
+            a.pop_reg(RBX)
+            a.ret()
+            return ep
+
+        drv = build_synthetic_sys(imports, code, bytes(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for backend in ("unicorn", "whp"):
+                out_dir = root / backend
+                out_dir.mkdir()
+                cp, summary = self.run_kevlar(out_dir, drv, ["--backend", backend, "--cpus", "4"])
+                self.assertEqual(cp.returncode, 0, f"{backend}: {cp.stdout}\n{cp.stderr}")
+                self.assertEqual(
+                    int(summary["driver_entry_status"], 16),
+                    0,
+                    f"{backend}: {json.dumps(summary, indent=2)}",
+                )
+                self.assertEqual(summary["backend"]["active"], backend)
+                self.assertEqual(summary["backend"]["switches"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

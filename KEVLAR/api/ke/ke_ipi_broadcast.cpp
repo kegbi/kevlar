@@ -4,7 +4,12 @@
 #include "api/nt/nt_memory.h"
 #include "api/ex/ex_misc.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/unicorn_backend.h"
+#include "core/exec/whp_backend.h"
+#include "core/exec/whp_partition.h"
+#include "core/memory/dirty_page_tracker.h"
 #include "core/memory/guest_page_tables.h"
+#include "host/config/kevlar_telemetry.h"
 #include "core/exec/timing_spoof.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
@@ -60,6 +65,41 @@ static uc_err RunIpiCallbackLoop(uc_engine* Engine, uint64_t EntryRip) {
     }
 }
 
+
+static bool RunIpiCallbackOnWhp(
+    uc_engine* Engine,
+    uint64_t EntryRip,
+    KevlarBackend::WhpBackend& Whp,
+    uc_err& OutErr)
+{
+    KevlarBackend::UnicornBackend UcBackend(Engine);
+    KevlarBackend::GuestCpuState InitState{};
+    if (!UcBackend.ExportState(InitState) || !Whp.ImportState(InitState)) {
+        return false;
+    }
+
+    const auto Slice = Whp.RunSlice(EntryRip, SENTINEL_RET_ADDR, 0, 0);
+    KevlarBackend::GuestCpuState OutState{};
+    if (Whp.ExportState(OutState)) {
+        UcBackend.ImportState(OutState);
+    }
+
+    if (Slice.Reason == KevlarBackend::RunExitReason::Completed ||
+        Slice.Reason == KevlarBackend::RunExitReason::Stopped ||
+        KevlarGlobal::StopRequested) {
+        OutErr = UC_ERR_OK;
+        return true;
+    }
+    if (Slice.Reason == KevlarBackend::RunExitReason::SwitchToUnicorn &&
+        KevlarGlobal::WhpAllowFallbackToUnicorn) {
+        const uint64_t ResumeRip = (Slice.ExitRip != 0) ? Slice.ExitRip : EntryRip;
+        KevlarTelemetry::IncrementBackendSwitches();
+        OutErr = RunIpiCallbackLoop(Engine, ResumeRip);
+        return true;
+    }
+    OutErr = UC_ERR_EXCEPTION;
+    return true;
+}
 
 ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
     uint64_t FuncAddr = (uint64_t)BroadcastFunction;
@@ -127,19 +167,31 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
     if (TotalCpus > 16) TotalCpus = 16;
     const uint32_t PeerCount = (TotalCpus > 1) ? (TotalCpus - 1) : 0;
 
+    const bool WantWhp =
+        KevlarGlobal::UseWhpBackend &&
+        !GdbStub::IsActive() &&
+        ProcessVmManager::GetCurrentProcessSpaceUc() == 0 &&
+        GuestPageTables::GetCr3OverrideEpoch() == 0;
+
     std::atomic<uint32_t> PeersReady{ 0 };
     std::atomic<uint32_t> PeersRemaining{ PeerCount };
     std::atomic<bool> StartGate{ false };
+    std::atomic<bool> WhpFailed{ false };
+    std::atomic<bool> AllOnWhp{ false };
+    std::atomic<uint32_t> UnicornTurn{ 0 };
     std::mutex PeerMtx;
     std::mutex PeerCreateMtx;
     std::vector<uc_engine*> ActivePeers(PeerCount, nullptr);
+    std::vector<KevlarBackend::WhpBackend*> ActivePeerWhps(PeerCount, nullptr);
     std::vector<std::thread> Peers;
     Peers.reserve(PeerCount);
 
     for (uint32_t PeerOrd = 0; PeerOrd < PeerCount; PeerOrd++) {
         Peers.emplace_back([&, PeerOrd]() {
             const uint32_t CpuNum = PeerOrd + 1;
+            const uint32_t MyTurn = PeerOrd + 1;
             uc_engine* PeerUc = nullptr;
+            std::unique_ptr<KevlarBackend::WhpBackend> PeerWhp;
             void* PeerStackHost = nullptr;
             uint8_t* PeerKpcrHost = nullptr;
             uint64_t PeerStackBase = 0;
@@ -208,7 +260,18 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                             uc_reg_write(PeerUc, UC_X86_REG_RCX, &Context);
                             uc_reg_write(PeerUc, UC_X86_REG_RSP, &PeerRsp);
                             uc_reg_write(PeerUc, UC_X86_REG_RFLAGS, &PeerRflags);
+
+                            if (WantWhp && !WhpFailed.load(std::memory_order_acquire)) {
+                                auto Candidate = std::make_unique<KevlarBackend::WhpBackend>(
+                                    PeerUc, /*AllowUnicornFallback=*/true, /*PreferVp0=*/false);
+                                if (Candidate->Initialize()) {
+                                    PeerWhp = std::move(Candidate);
+                                } else {
+                                    WhpFailed.store(true, std::memory_order_release);
+                                }
+                            }
                         } else {
+                            if (WantWhp) WhpFailed.store(true, std::memory_order_release);
                             {
                                 std::unique_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
                                 UnicornEmu::MappedRegions.erase(
@@ -238,6 +301,15 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
 
             if (!PeerUc) {
                 PeersReady.fetch_add(1, std::memory_order_release);
+                while (!StartGate.load(std::memory_order_acquire) && !KevlarGlobal::StopRequested) {
+                    _mm_pause();
+                }
+                if (!AllOnWhp.load(std::memory_order_acquire)) {
+                    while (UnicornTurn.load(std::memory_order_acquire) != MyTurn && !KevlarGlobal::StopRequested) {
+                        _mm_pause();
+                    }
+                    UnicornTurn.fetch_add(1, std::memory_order_release);
+                }
                 PeersRemaining.fetch_sub(1, std::memory_order_release);
                 return;
             }
@@ -263,6 +335,7 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
             {
                 std::lock_guard<std::mutex> G(PeerMtx);
                 ActivePeers[PeerOrd] = PeerUc;
+                ActivePeerWhps[PeerOrd] = PeerWhp.get();
             }
 
             PeersReady.fetch_add(1, std::memory_order_release);
@@ -270,19 +343,47 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                 _mm_pause();
             }
 
+            const bool RunPeerOnWhp = AllOnWhp.load(std::memory_order_acquire) && PeerWhp != nullptr;
+            if (!RunPeerOnWhp && PeerWhp) {
+                std::lock_guard<std::mutex> G(PeerMtx);
+                ActivePeerWhps[PeerOrd] = nullptr;
+                PeerWhp->Shutdown();
+                PeerWhp.reset();
+            }
+
             if (!KevlarGlobal::StopRequested) {
-                uc_err PeerErr = RunIpiCallbackLoop(PeerUc, FuncAddr);
+                uc_err PeerErr = UC_ERR_OK;
+                if (RunPeerOnWhp) {
+                    if (!RunIpiCallbackOnWhp(PeerUc, FuncAddr, *PeerWhp, PeerErr)) {
+                        PeerErr = RunIpiCallbackLoop(PeerUc, FuncAddr);
+                    }
+                } else {
+                    while (UnicornTurn.load(std::memory_order_acquire) != MyTurn && !KevlarGlobal::StopRequested) {
+                        _mm_pause();
+                    }
+                    if (!KevlarGlobal::StopRequested) {
+                        PeerErr = RunIpiCallbackLoop(PeerUc, FuncAddr);
+                    }
+                    UnicornTurn.fetch_add(1, std::memory_order_release);
+                }
                 if (PeerErr != UC_ERR_OK) {
                     uint64_t PeerRip = 0;
                     uc_reg_read(PeerUc, UC_X86_REG_RIP, &PeerRip);
                     Logger::Log("{YEL}\tKeIpiGenericCall: peer CPU %u exited err=%d (%s) at RIP=0x%llx{RESET}\n",
                         CpuNum, PeerErr, uc_strerror(PeerErr), PeerRip);
                 }
+            } else if (!RunPeerOnWhp) {
+                UnicornTurn.fetch_add(1, std::memory_order_release);
             }
 
             {
                 std::lock_guard<std::mutex> G(PeerMtx);
+                ActivePeerWhps[PeerOrd] = nullptr;
                 ActivePeers[PeerOrd] = nullptr;
+            }
+            if (PeerWhp) {
+                PeerWhp->Shutdown();
+                PeerWhp.reset();
             }
             {
                 std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
@@ -307,6 +408,10 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
             }
             UnicornMem::Untrack(PeerStackBase);
             UnicornMem::Untrack(PeerKpcrBase);
+            if (KevlarBackend::WhpSharedPartition::Instance().IsInitialized()) {
+                KevlarBackend::WhpSharedPartition::Instance().NotifyRangeUnmap(PeerStackBase, 0x20000);
+                KevlarBackend::WhpSharedPartition::Instance().NotifyRangeUnmap(PeerKpcrBase, 0x10000);
+            }
             {
                 std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
                 uc_close(PeerUc);
@@ -320,11 +425,39 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
     while (PeersReady.load(std::memory_order_acquire) < PeerCount && !KevlarGlobal::StopRequested) {
         Sleep(0);
     }
+
+    std::unique_ptr<KevlarBackend::WhpBackend> CallerWhp;
+    bool UseWhpForBroadcast = false;
+    if (WantWhp && !WhpFailed.load(std::memory_order_acquire) && !KevlarGlobal::StopRequested) {
+        auto Candidate = std::make_unique<KevlarBackend::WhpBackend>(
+            Uc, /*AllowUnicornFallback=*/true, /*PreferVp0=*/false);
+        if (Candidate->Initialize()) {
+            CallerWhp = std::move(Candidate);
+            UseWhpForBroadcast = true;
+        }
+    }
+    AllOnWhp.store(UseWhpForBroadcast, std::memory_order_release);
+    if (UseWhpForBroadcast) {
+        KevlarBackend::WhpSharedPartition::Instance().SyncRegions();
+    } else if (CallerWhp) {
+        CallerWhp->Shutdown();
+        CallerWhp.reset();
+    }
+
     StartGate.store(true, std::memory_order_release);
     const uint64_t PreIpiPteEpoch = GuestPageTables::GetCr3OverrideEpoch();
 
     SehDispatch::ScopedNestedContext NestedIpiSeh;
-    uc_err EmuErr = RunIpiCallbackLoop(Uc, FuncAddr);
+    uc_err EmuErr = UC_ERR_OK;
+    if (UseWhpForBroadcast) {
+        if (!RunIpiCallbackOnWhp(Uc, FuncAddr, *CallerWhp, EmuErr)) {
+            EmuErr = RunIpiCallbackLoop(Uc, FuncAddr);
+        }
+    } else {
+        EmuErr = RunIpiCallbackLoop(Uc, FuncAddr);
+        // Release peer turn 1..PeerCount sequentially so QEMU TCG never races LOCK RMW across engines.
+        UnicornTurn.store(1u, std::memory_order_release);
+    }
 
     // Wait up to 3 seconds for peers to complete normally before force-stopping stuck peers
     for (int WaitTick = 0; WaitTick < 300 && PeersRemaining.load(std::memory_order_acquire) > 0 && !KevlarGlobal::StopRequested; ++WaitTick) {
@@ -332,12 +465,22 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
     }
     if (PeersRemaining.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> G(PeerMtx);
-        for (auto* P : ActivePeers) {
-            if (P) uc_emu_stop(P);
+        for (size_t Idx = 0; Idx < ActivePeers.size(); ++Idx) {
+            if (ActivePeerWhps[Idx]) ActivePeerWhps[Idx]->Stop();
+            if (ActivePeers[Idx]) uc_emu_stop(ActivePeers[Idx]);
         }
     }
     for (auto& T : Peers) {
         if (T.joinable()) T.join();
+    }
+    if (CallerWhp) {
+        CallerWhp->Shutdown();
+        CallerWhp.reset();
+    }
+    if (UseWhpForBroadcast) {
+        if (auto* Tracker = KevlarMem::GetActiveWriteHookTracker()) {
+            KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(*Tracker);
+        }
     }
     if (GuestPageTables::GetCr3OverrideEpoch() != PreIpiPteEpoch) {
         GuestPageTables::ApplyCr3OverridesToEngine(Uc);
