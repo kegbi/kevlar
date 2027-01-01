@@ -215,6 +215,7 @@ Pass a strict RFC-8259 JSON file containing an `"ops"` array (or a top-level arr
 - Filter Manager: `fire_flt_op`, `flt_connect_port`, `flt_send_message`, `flt_disconnect_port`.
 - Networking (WFP): `fire_wfp_classify`.
 - Context, memory & diagnostics: `seed_process_context`, `patch_ctx`, `patch_drv`, `watch_drv_writes`, `snapshot_drv_data`, `diff_drv_data`, `trace_mem`, `alloc_usermode`, `dump_mem`, `set_debug_port`, `sleep_ms`.
+- Opt-in WHP one-shot node coverage: `--whp-cov-nodes <file>`, `--whp-cov-range <lo:hi>`, `--whp-cov-out <file>` (patches one-shot `0xCC` breakpoints backed by `DirtyPageTracker` pristine 4 KB page snapshots; genuine guest `INT3` instructions still dispatch to SEH).
 
 ## Companion Tools: MCP Server, `pdb_layout` & CI
 

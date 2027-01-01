@@ -2,6 +2,7 @@
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/unicorn_backend.h"
 #include "core/exec/whp_backend.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/x64_regs.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
@@ -332,6 +333,7 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
                 (unsigned long long)HandoffRip, (Reason && Reason[0]) ? Reason : "switch");
             KevlarTelemetry::IncrementBackendSwitches();
             KevlarTelemetry::SetBackendActive("unicorn", (Reason && Reason[0]) ? Reason : "switch");
+            KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
             RunEmulationLoopGuarded(UcBackend, Uc, HandoffRip, R);
             return R;
         }

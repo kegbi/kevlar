@@ -80,6 +80,9 @@ namespace KevlarGlobal {
     inline std::string AflBitmapPath;
     inline std::string CoverageOutPath;
     inline std::string CoverageBasePath;
+    inline std::string WhpCovNodesPath;
+    inline std::string WhpCovOutPath;
+    inline std::vector<std::pair<uint64_t, uint64_t>> WhpCovRanges;
     inline std::string TraceOutPath;
     inline std::string CheckTracePath;
     inline std::vector<PokeSpec> PokeList;

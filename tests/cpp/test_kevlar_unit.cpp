@@ -1,5 +1,6 @@
 #include "host/config/mini_json.h"
 #include "core/exec/cpu_backend.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/dirty_page_tracker.h"
 #include "core/io/ioctl_framing_xxtea.h"
@@ -500,6 +501,103 @@ void TestDirtyPageTrackerAndForkCache() {
     CHECK(SpanC[2 * kDirtyPageSize + 7] == 0x33u);
 }
 
+void TestWhpNodeCoverage() {
+    using namespace KevlarBackend;
+    using namespace KevlarMem;
+
+    std::error_code Ec;
+    const auto TmpDir = std::filesystem::temp_directory_path() / "kevlar_whp_cov_unit";
+    std::filesystem::remove_all(TmpDir, Ec);
+    std::filesystem::create_directories(TmpDir, Ec);
+
+    // ParseNodeFile: valid hex/dec + comments, plus invalid line rejection.
+    const auto GoodNodes = TmpDir / "nodes_ok.txt";
+    {
+        std::ofstream Out(GoodNodes);
+        Out << "# comment line\n0x1000\n  4112  # decimal 0x1010\n\n0x1020\n";
+    }
+    std::vector<uint64_t> Parsed;
+    std::string Err;
+    CHECK(WhpNodeCoverage::ParseNodeFile(GoodNodes.string(), Parsed, Err));
+    CHECK(Parsed.size() == 3 && Parsed[0] == 0x1000 && Parsed[1] == 0x1010 && Parsed[2] == 0x1020);
+
+    const auto BadNodes = TmpDir / "nodes_bad.txt";
+    {
+        std::ofstream Out(BadNodes);
+        Out << "0x1000\n0x10ZZ\n";
+    }
+    CHECK(!WhpNodeCoverage::ParseNodeFile(BadNodes.string(), Parsed, Err));
+    CHECK(!Err.empty());
+
+    // ParseRangeSpec
+    uint64_t Lo = 0, Hi = 0;
+    CHECK(WhpNodeCoverage::ParseRangeSpec("0x1000:0x1080", Lo, Hi) && Lo == 0x1000 && Hi == 0x1080);
+    CHECK(!WhpNodeCoverage::ParseRangeSpec("0x2000:0x1000", Lo, Hi));
+    CHECK(!WhpNodeCoverage::ParseRangeSpec("bad", Lo, Hi));
+
+    // DiscoverBasicBlockHeads: jnz +2, int3 (must skip), nop, call +0, ret.
+    std::vector<uint8_t> Img(0x2000, 0x90);
+    const size_t BaseOff = 0x1000;
+    const uint8_t CodeBytes[] = {
+        0x48, 0x85, 0xC0, // 0x1000: test rax, rax
+        0x75, 0x02,       // 0x1003: jnz 0x1007
+        0xCC,             // 0x1005: int3 (fall-through skipped because 0xCC)
+        0x90,             // 0x1006: nop
+        0xE8, 0x01, 0x00, 0x00, 0x00, // 0x1007: call 0x100D
+        0xC3,             // 0x100C: ret
+        0xC3,             // 0x100D: ret
+    };
+    std::memcpy(Img.data() + BaseOff, CodeBytes, sizeof(CodeBytes));
+    std::vector<uint64_t> Heads;
+    CHECK(WhpNodeCoverage::DiscoverBasicBlockHeads(Img.data(), Img.size(), 0x1000, 0x100E, Heads));
+    CHECK(std::find(Heads.begin(), Heads.end(), 0x1000ULL) != Heads.end());
+    CHECK(std::find(Heads.begin(), Heads.end(), 0x1007ULL) != Heads.end());
+    CHECK(std::find(Heads.begin(), Heads.end(), 0x100CULL) != Heads.end());
+    CHECK(std::find(Heads.begin(), Heads.end(), 0x100DULL) != Heads.end());
+    CHECK(std::find(Heads.begin(), Heads.end(), 0x1005ULL) == Heads.end());
+
+    // ArmNodes + ForkCleanPage + one-shot TryHandleBreakpoint + RestoreAllUnpatched + WriteReportJson.
+    DirtyPageTracker Tracker;
+    const uint64_t DrvBase = 0xFFFFF80100000000ULL;
+    CHECK(Tracker.AddSpan(DrvBase + 0x1000, 0x1000, Img.data() + 0x1000, true));
+
+    WhpNodeCoverage Cov;
+    CHECK(Cov.ArmNodes(DrvBase, Img.data(), Img.size(), { 0x1000, 0x1005, 0x1007, 0x100D }, &Tracker));
+    CHECK(Cov.IsArmed());
+    CHECK(Img[0x1000] == 0xCC && Img[0x1007] == 0xCC && Img[0x100D] == 0xCC);
+    const auto St0 = Cov.GetStats();
+    CHECK(St0.ArmedNodes == 3 && St0.HitNodes == 0 && St0.PristineForkedPages == 1);
+
+    // Dirty restore brings back pristine 0x48 byte (not 0xCC).
+    Tracker.OnPreWrite(DrvBase + 0x1000, 1);
+    Img[0x1000] = 0xAA;
+    CHECK(Tracker.RestoreDirtyPages() == 1);
+    CHECK(Img[0x1000] == 0x48);
+    Img[0x1000] = 0xCC;
+
+    uint8_t Orig = 0;
+    CHECK(Cov.TryHandleBreakpoint(DrvBase + 0x1000, &Orig) && Orig == 0x48 && Img[0x1000] == 0x48);
+    CHECK(!Cov.TryHandleBreakpoint(DrvBase + 0x1000, &Orig)); // one-shot
+    CHECK(!Cov.TryHandleBreakpoint(DrvBase + 0x1005, &Orig)); // genuine INT3 ignored
+
+    Cov.RestoreAllUnpatched();
+    CHECK(!Cov.IsArmed());
+    CHECK(Img[0x1007] == 0xE8 && Img[0x100D] == 0xC3);
+
+    const auto ReportPath = TmpDir / "cov.json";
+    CHECK(Cov.WriteReportJson(ReportPath.string()));
+    std::ifstream In(ReportPath);
+    const std::string JsonText((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+    CHECK(JsonText.find("\"armed_nodes\": 3") != std::string::npos);
+    CHECK(JsonText.find("\"hit_nodes\": 1") != std::string::npos);
+    CHECK(JsonText.find("\"0x1000\"") != std::string::npos);
+    CHECK(JsonText.find("\"0x1007\"") != std::string::npos);
+    CHECK(JsonText.find("\"0x100d\"") != std::string::npos);
+
+    Cov.Reset();
+    std::filesystem::remove_all(TmpDir, Ec);
+}
+
 } // namespace
 
 int main() {
@@ -514,8 +612,9 @@ int main() {
     TestWhpDynLoadAndBackendPolicy();
     TestGuestCpuStateAndBackendContract();
     TestDirtyPageTrackerAndForkCache();
+    TestWhpNodeCoverage();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 11 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 12 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

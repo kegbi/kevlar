@@ -20,6 +20,7 @@
 #include "host/main/kevlar_vreg_seed.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/whp_backend.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
@@ -419,6 +420,35 @@ int main(int Argc, char* Argv[]) {
         }
     }
 
+    if (KevlarGlobal::UseWhpBackend && !KevlarGlobal::WhpCovOutPath.empty()) {
+        std::vector<uint64_t> CovRvas;
+        if (!KevlarGlobal::WhpCovNodesPath.empty()) {
+            std::vector<uint64_t> FileRvas;
+            std::string CovErr;
+            if (!KevlarBackend::WhpNodeCoverage::ParseNodeFile(KevlarGlobal::WhpCovNodesPath, FileRvas, CovErr)) {
+                Logger::Log("{RED}[WHP-COV] %s{RESET}\n", CovErr.c_str());
+                HashFastpath::LogStats();
+                HashFastpath::Reset();
+                UnicornEmu::Shutdown();
+                Logger::CloseFile();
+                return 1;
+            }
+            CovRvas.insert(CovRvas.end(), FileRvas.begin(), FileRvas.end());
+        }
+        auto* DrvHost = static_cast<uint8_t*>(UnicornMem::UcToHost(DRIVER_BASE_UC));
+        const uint64_t DrvVirtSize = MainModule->GetVirtualSize();
+        for (const auto& [LoRva, HiRva] : KevlarGlobal::WhpCovRanges) {
+            std::vector<uint64_t> RangeRvas;
+            if (KevlarBackend::WhpNodeCoverage::DiscoverBasicBlockHeads(DrvHost, DrvVirtSize, LoRva, HiRva, RangeRvas)) {
+                CovRvas.insert(CovRvas.end(), RangeRvas.begin(), RangeRvas.end());
+            }
+        }
+        KevlarBackend::WhpNodeCoverage::Instance().ArmNodes(DRIVER_BASE_UC, DrvHost, DrvVirtSize, CovRvas);
+        const auto CovSt = KevlarBackend::WhpNodeCoverage::Instance().GetStats();
+        Logger::Log("{CYN}[WHP-COV] Armed %zu nodes across %zu pristine forked pages{RESET}\n",
+            CovSt.ArmedNodes, CovSt.PristineForkedPages);
+    }
+
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);
     if (!EdgeCoverage::Initialize(KevlarGlobal::AflBitmapPath, KevlarGlobal::CoverageOutPath, KevlarGlobal::CoverageBasePath)) {
         Logger::Log("{RED}[COV] Failed to initialize edge coverage{RESET}\n");
@@ -675,6 +705,9 @@ int main(int Argc, char* Argv[]) {
             if (!AnyRunning) break;
             Sleep(50);
         }
+        if (!KevlarGlobal::WhpCovOutPath.empty()) {
+            KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+        }
         if (!KevlarSnapshot::SaveSnapshot(UnicornEmu::PrimaryEngine, KevlarGlobal::SaveSnapshotDir)) {
             Logger::Log("{RED}[SNAPSHOT] Failed to save snapshot to %s{RESET}\n", KevlarGlobal::SaveSnapshotDir.c_str());
             HardError = true;
@@ -750,6 +783,14 @@ int main(int Argc, char* Argv[]) {
         if (!EdgeCoverage::Finalize(CovStats)) {
             Logger::Log("{RED}[COV] Failed to finalize edge coverage{RESET}\n");
             HardError = true;
+        }
+        if (!KevlarGlobal::WhpCovOutPath.empty()) {
+            KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+            if (!KevlarBackend::WhpNodeCoverage::Instance().WriteReportJson(KevlarGlobal::WhpCovOutPath)) {
+                Logger::Log("{RED}[WHP-COV] Failed to write coverage JSON: %s{RESET}\n", KevlarGlobal::WhpCovOutPath.c_str());
+                HardError = true;
+            }
+            KevlarBackend::WhpNodeCoverage::Instance().Reset();
         }
     }
 

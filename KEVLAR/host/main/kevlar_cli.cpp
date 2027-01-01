@@ -1,6 +1,7 @@
 #include "host/main/kevlar_cli.h"
 
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/whp_dynload.h"
 #include "host/config/config.h"
 
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <windows.h>
@@ -160,6 +162,9 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
     fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
     fprintf(stdout, "  --coverage-base <file>            Load baseline coverage TSV and report new edges\n");
+    fprintf(stdout, "  --whp-cov-nodes <file>            Opt-in WHP one-shot 0xCC node RVAs file (one per line)\n");
+    fprintf(stdout, "  --whp-cov-range <lo:hi>           Opt-in WHP one-shot 0xCC BB-head scan RVA range\n");
+    fprintf(stdout, "  --whp-cov-out <file>              Write WHP one-shot node coverage JSON report\n");
     fprintf(stdout, "  --trace <file>                    Record deterministic block execution trace TSV\n");
     fprintf(stdout, "  --check <file>                    Verify execution against baseline trace TSV\n");
     fprintf(stdout, "  --poke <rva>=<val>[:<1|2|4|8>]    Patch driver image bytes before execution (repeatable)\n");
@@ -378,6 +383,25 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 KevlarGlobal::CoverageBasePath = Val;
                 KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--whp-cov-nodes") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::WhpCovNodesPath = Val;
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--whp-cov-range") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                uint64_t Lo = 0, Hi = 0;
+                if (!KevlarBackend::WhpNodeCoverage::ParseRangeSpec(Val, Lo, Hi)) {
+                    fprintf(stderr, "Invalid --whp-cov-range value: '%s' (expected <lo>:<hi> with hi > lo)\n", Val);
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::WhpCovRanges.emplace_back(Lo, Hi);
+                KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--whp-cov-out") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarGlobal::WhpCovOutPath = Val;
+                KevlarGlobal::BatchMode = true;
             } else if (Arg == "--trace") {
                 if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
                 KevlarGlobal::TraceOutPath = Val;
@@ -531,6 +555,35 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         Flags.ExplicitFastTcg = KevlarGlobal::FastTcgExplicitOn;
         Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
         Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
+
+        const bool HasWhpCovInputs = !KevlarGlobal::WhpCovNodesPath.empty() || !KevlarGlobal::WhpCovRanges.empty();
+        if (HasWhpCovInputs && KevlarGlobal::WhpCovOutPath.empty()) {
+            fprintf(stderr, "--whp-cov-nodes / --whp-cov-range requires --whp-cov-out <file>\n");
+            Res.Status = ParseStatus::ExitError;
+            Res.ExitCode = 1;
+            return Res;
+        }
+        if (!KevlarGlobal::WhpCovOutPath.empty() && !HasWhpCovInputs) {
+            fprintf(stderr, "--whp-cov-out requires --whp-cov-nodes <file> or --whp-cov-range <lo:hi>\n");
+            Res.Status = ParseStatus::ExitError;
+            Res.ExitCode = 1;
+            return Res;
+        }
+        if (!KevlarGlobal::WhpCovNodesPath.empty()) {
+            std::error_code CovEc;
+            if (!std::filesystem::is_regular_file(KevlarGlobal::WhpCovNodesPath, CovEc)) {
+                fprintf(stderr, "WHP coverage node file not found: %s\n", KevlarGlobal::WhpCovNodesPath.c_str());
+                Res.Status = ParseStatus::ExitError;
+                Res.ExitCode = 1;
+                return Res;
+            }
+        }
+        if (!KevlarGlobal::WhpCovOutPath.empty() && ReqMode == WhpDynLoad::BackendMode::Unicorn) {
+            fprintf(stderr, "--whp-cov-out requires --backend whp or --backend auto\n");
+            Res.Status = ParseStatus::ExitError;
+            Res.ExitCode = 1;
+            return Res;
+        }
 
         const auto Sel = WhpDynLoad::ResolveBackendSelection(
             ReqMode, Flags, WhpDynLoad::Probe(), /*WhpExecutionImplemented=*/true);

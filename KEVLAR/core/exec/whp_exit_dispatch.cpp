@@ -1,6 +1,7 @@
 #include "core/exec/whp_exit_dispatch.h"
 
 #include "core/exec/whp_backend.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
@@ -504,6 +505,19 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
     const uint32_t Vec = Ex.VpException.ExceptionType;
     const uint64_t ErrCode = Ex.VpException.ErrorCode;
     const uint64_t FaultAddr = Ex.VpException.ExceptionParameter;
+
+    // One-shot WHP coverage INT3 (#BP): restore original byte and re-execute transparently.
+    // Genuine guest INT3 instructions not registered in WhpNodeCoverage fall through to SEH.
+    if (Vec == 3 && WhpNodeCoverage::Instance().IsArmed()) {
+        if (WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip)) {
+            B.SetVpU64(WHvX64RegisterRip, Rip);
+            return false;
+        }
+        if (Rip > 0 && WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip - 1)) {
+            B.SetVpU64(WHvX64RegisterRip, Rip - 1);
+            return false;
+        }
+    }
 
     uint8_t Bytes[16] = {};
     const bool HasBytes = B.ReadMem(Rip, Bytes, sizeof(Bytes));

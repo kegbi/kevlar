@@ -2,6 +2,7 @@
 
 #include "core/exec/unicorn_backend.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_coverage.h"
 #include "core/exec/whp_partition.h"
 #include "core/memory/unicorn_memory.h"
 #include "host/config/config.h"
@@ -148,6 +149,9 @@ bool TryHandleDirtyReplayOp(
         }
         if (KevlarGlobal::UseWhpBackend) {
             (void)State.Tracker.CaptureEagerBaseline();
+            if (KevlarBackend::WhpNodeCoverage::Instance().IsArmed()) {
+                KevlarBackend::WhpNodeCoverage::Instance().RegisterPristinePages(State.Tracker);
+            }
             KevlarBackend::WhpSharedPartition::Instance().ClearDirtyBitmaps();
         }
         KevlarMem::SetActiveWriteHookTracker(&State.Tracker);

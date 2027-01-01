@@ -69,6 +69,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/whp_partition.cpp
     KEVLAR/core/exec/whp_backend.cpp
     KEVLAR/core/exec/whp_exit_dispatch.cpp
+    KEVLAR/core/exec/whp_coverage.cpp
     KEVLAR/core/exec/emulation_loop.cpp
     KEVLAR/core/exec/timing_spoof.cpp
     KEVLAR/core/exec/module_mapper.cpp
@@ -352,6 +353,7 @@ add_executable(kevlar_cpp_unit_tests
     KEVLAR/core/exec/whp_dynload.cpp
     KEVLAR/core/memory/dirty_page_tracker.cpp
     KEVLAR/host/config/mini_json.cpp
+    KEVLAR/core/exec/whp_coverage.cpp
     KEVLAR/core/io/ioctl_framing_xxtea.cpp
     KEVLAR/core/runtime/subsystem_registry.cpp
 )
@@ -363,6 +365,7 @@ target_link_libraries(kevlar_cpp_unit_tests PRIVATE
     Logger
     PEMapper
     SymParser
+    ${KEVLAR_ZYDIS_TARGET}
 )
 target_compile_definitions(kevlar_cpp_unit_tests PRIVATE
     UNICODE
