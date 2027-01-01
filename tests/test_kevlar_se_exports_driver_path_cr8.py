@@ -571,7 +571,7 @@ class TestKevlarSeExportsDriverPathCr8(KevlarTestBase):
 
         sys_bytes = build_synthetic_sys(imports, build_code_with_thunk, unwind_builder=build_unwind_ok)
         with tempfile.TemporaryDirectory() as td:
-            _, summary = self.run_kevlar(Path(td), sys_bytes, extra_args=["--backend", "unicorn"])
+            _, summary = self.run_kevlar(Path(td), sys_bytes)
         self.assertEqual(int(summary["driver_entry_status"], 16), 0, summary)
 
     def test_sentinel_reuse_and_distinctness(self) -> None:

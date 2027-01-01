@@ -2,13 +2,17 @@
 
 #include "core/exec/whp_backend.h"
 #include "core/exec/whp_coverage.h"
+#include "core/exec/whp_insn_traps.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/memory/guest_page_tables.h"
+#include "core/memory/unicorn_memory.h"
+#include "api/nt/nt_memory.h"
 #include "api/ke/ke_apc.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
+#include "include/ntoskrnl_struct.h"
 #include <Logger/Logger.h>
 
 #include <cstring>
@@ -505,6 +509,54 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
     const uint32_t Vec = Ex.VpException.ExceptionType;
     const uint64_t ErrCode = Ex.VpException.ErrorCode;
     const uint64_t FaultAddr = Ex.VpException.ExceptionParameter;
+
+    // Persistent WHP instruction traps for RDMSR/WRMSR (incl. 0xE7/0xE8) and MOV CR3.
+    if (Vec == 3 && WhpInsnTraps::Instance().IsArmed()) {
+        InsnTrapSite Site{};
+        uint64_t TrapRip = Rip;
+        bool Found = WhpInsnTraps::Instance().Lookup(Rip, Site);
+        if (!Found && Rip > 0 && WhpInsnTraps::Instance().Lookup(Rip - 1, Site)) {
+            Found = true;
+            TrapRip = Rip - 1;
+        }
+        if (Found) {
+            if (WhpNodeCoverage::Instance().IsArmed()) {
+                WhpNodeCoverage::Instance().RecordExternalHit(TrapRip);
+            }
+            if (Site.Kind == InsnTrapKind::Rdmsr) {
+                return HandleMsrCommon(B, false, TrapRip, Site.InsLen, OutStop);
+            }
+            if (Site.Kind == InsnTrapKind::Wrmsr) {
+                return HandleMsrCommon(B, true, TrapRip, Site.InsLen, OutStop);
+            }
+            if (Site.Kind == InsnTrapKind::MovFromCr3) {
+                WHV_REGISTER_NAME Names[2] = { WhpBackend::GprRegName(Site.GprIdx), WHvX64RegisterRip };
+                WHV_REGISTER_VALUE Vals[2]{};
+                Vals[0].Reg64 = B.GetLogicalCr3();
+                Vals[1].Reg64 = TrapRip + Site.InsLen;
+                B.SetVpRegs(Names, 2, Vals);
+                return false;
+            }
+            if (Site.Kind == InsnTrapKind::MovToCr3) {
+                uint64_t NewCr3 = 0;
+                if (B.GetVpU64(WhpBackend::GprRegName(Site.GprIdx), NewCr3)) {
+                    B.SetLogicalCr3(NewCr3);
+                    if (uc_engine* Uc = B.GetShadowUc()) {
+                        GuestPageTables::InvalidateEngineSelfRefMappings(Uc, true);
+                        uc_reg_write(Uc, UC_X86_REG_CR3, &NewCr3);
+                        uint64_t CurProcUc = ProcessVmManager::GetCurrentProcessSpaceUc();
+                        if (!CurProcUc) CurProcUc = EPROCESS_BASE_UC;
+                        static_assert(offsetof(_KPROCESS, DirectoryTableBase) == 0x28, "_KPROCESS.DirectoryTableBase must be at +0x28");
+                        UnicornMem::WriteGuestBytes(Uc, CurProcUc + offsetof(_KPROCESS, DirectoryTableBase), &NewCr3, sizeof(NewCr3));
+                        GuestPageTables::EnsureHierarchyForProcess(NewCr3, CurProcUc);
+                        GuestPageTables::ApplyCr3OverridesToEngine(Uc);
+                    }
+                }
+                B.SetVpU64(WHvX64RegisterRip, TrapRip + Site.InsLen);
+                return false;
+            }
+        }
+    }
 
     // One-shot WHP coverage INT3 (#BP): restore original byte and re-execute transparently.
     // Genuine guest INT3 instructions not registered in WhpNodeCoverage fall through to SEH.

@@ -187,6 +187,62 @@ class TestKevlarWhpCoverage(KevlarTestBase):
                 )
                 self.assertNotEqual(cp_bad.returncode, 0, f"expected failure for {bad_args}")
 
+    def test_whp_native_cr3_and_aperf_mperf_traps(self) -> None:
+        """Verify RDMSR 0xE7/0xE8, MOV reg, CR3 (bit 1 preserved), and MOV CR3, reg (EPROCESS+0x28 mirror) run natively on WHP."""
+        imports = ["PsGetCurrentProcess"]
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            a.push_reg(RBX)
+            a.sub_rsp(0x28)
+
+            # RDMSR 0xE7 (IA32_MPERF) != 0
+            a.mov_reg_imm64(RCX, 0xE7)
+            a.emit(b"\x0F\x32\x48\xC1\xE2\x20\x48\x09\xD0")
+            a.fail_if_zero(1, "epilog")
+
+            # RDMSR 0xE8 (IA32_APERF) != 0
+            a.mov_reg_imm64(RCX, 0xE8)
+            a.emit(b"\x0F\x32\x48\xC1\xE2\x20\x48\x09\xD0")
+            a.fail_if_zero(2, "epilog")
+
+            # MOV RAX, CR3 == 0x1AD002 (bit 1 preserved)
+            a.emit(b"\x0F\x20\xD8")  # mov rax, cr3
+            a.mov_reg_imm64(RCX, 0x1AD002)
+            a.cmp_rax_reg(RCX)
+            a.jz("cr3_read_ok")
+            a.mov_reg_imm64(RAX, 0xC0009A03)
+            a.jmp_label("epilog")
+            a.label("cr3_read_ok")
+
+            # Poison EPROCESS->Pcb.DirectoryTableBase (+0x28), run MOV CR3, RBX, verify restored to 0x1AD002
+            a.call_iat(iat["PsGetCurrentProcess"])
+            a.fail_if_zero(4, "epilog")
+            a.emit(b"\x48\xC7\x40\x28\xAD\xDE\x00\x00")  # mov qword ptr [rax+0x28], 0xDEAD
+            a.mov_reg_imm64(RBX, 0x1AD002)
+            a.emit(b"\x0F\x22\xDB")  # mov cr3, rbx
+            a.emit(b"\x48\x8B\x48\x28")  # mov rcx, [rax+0x28]
+            a.cmp_rax_reg(RAX)
+            a.emit(b"\x48\x39\xD9")  # cmp rcx, rbx
+            a.jz("cr3_write_ok")
+            a.mov_reg_imm64(RAX, 0xC0009A05)
+            a.jmp_label("epilog")
+            a.label("cr3_write_ok")
+
+            a.xor_reg_reg(RAX)
+            a.label("epilog")
+            a.add_rsp(0x28)
+            a.pop_reg(RBX)
+            a.ret()
+            return 0x1000
+
+        sys_bytes = build_synthetic_sys(imports, code)
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), sys_bytes, ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

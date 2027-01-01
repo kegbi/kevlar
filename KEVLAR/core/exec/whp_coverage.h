@@ -47,6 +47,8 @@ public:
     bool IsArmed() const noexcept { return ArmedFast_.load(std::memory_order_acquire); }
 
     bool TryHandleBreakpoint(uint64_t CandidateVa, uint8_t* OutOrigByte = nullptr);
+    bool GetOriginalByte(uint64_t Va, uint8_t& OutByte) const;
+    void RecordExternalHit(uint64_t Va);
     void RestoreAllUnpatched();
     bool WriteReportJson(const std::string& OutPath) const;
     Stats GetStats() const;

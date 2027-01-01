@@ -255,6 +255,10 @@ uint64_t WhpBackend::QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker
     return WhpSharedPartition::Instance().QueryAndSyncDirtyPages(Tracker);
 }
 
+WHV_REGISTER_NAME WhpBackend::GprRegName(size_t Idx) noexcept {
+    return MapGprToWhp(Idx);
+}
+
 bool WhpBackend::GetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, WHV_REGISTER_VALUE* Vals) const {
     if (!Initialized_ || !Api_.GetVirtualProcessorRegisters || !Part_ || VpIndex_ == 0xFFFFFFFFu) return false;
     return SUCCEEDED(Api_.GetVirtualProcessorRegisters(Part_, VpIndex_, Names, Count, Vals));

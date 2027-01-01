@@ -66,6 +66,8 @@ public:
     bool SyncRegions();
     bool SyncTlbEpochIfNeeded();
     uint64_t GetLogicalCr3() const noexcept { return LogicalCr3_; }
+    void SetLogicalCr3(uint64_t Cr3) noexcept { LogicalCr3_ = Cr3; }
+    static WHV_REGISTER_NAME GprRegName(size_t Idx) noexcept;
     uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);
 
     // Fast VP0 register helpers used by exit dispatcher.

@@ -3,6 +3,7 @@
 #include "core/exec/unicorn_backend.h"
 #include "core/exec/whp_backend.h"
 #include "core/exec/whp_coverage.h"
+#include "core/exec/whp_insn_traps.h"
 #include "core/exec/x64_regs.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
@@ -334,6 +335,7 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
             KevlarTelemetry::IncrementBackendSwitches();
             KevlarTelemetry::SetBackendActive("unicorn", (Reason && Reason[0]) ? Reason : "switch");
             KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+            KevlarBackend::WhpInsnTraps::Instance().RestoreAll();
             RunEmulationLoopGuarded(UcBackend, Uc, HandoffRip, R);
             return R;
         }

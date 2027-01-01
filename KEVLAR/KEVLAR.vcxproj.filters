@@ -135,6 +135,9 @@
     <ClCompile Include="core\exec\whp_coverage.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\whp_insn_traps.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exec\whp_backend.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
@@ -657,6 +660,9 @@
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_coverage.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\whp_insn_traps.h">
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_backend.h">

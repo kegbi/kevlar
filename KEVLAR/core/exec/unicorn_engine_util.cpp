@@ -3,6 +3,8 @@
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/unicorn_backend.h"
 #include "core/exec/whp_backend.h"
+#include "core/exec/whp_coverage.h"
+#include "core/exec/whp_insn_traps.h"
 #include "core/exec/whp_partition.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
@@ -465,6 +467,8 @@ bool UnicornEmu::GuestCallbackSession::Call(
                            KevlarGlobal::WhpAllowFallbackToUnicorn) {
                     if (Slice.ExitRip != 0) CurRip = Slice.ExitRip;
                     KevlarTelemetry::IncrementBackendSwitches();
+                    KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+                    KevlarBackend::WhpInsnTraps::Instance().RestoreAll();
                 } else {
                     Ok = false;
                     SkipUnicornLoop = true;
@@ -477,6 +481,11 @@ bool UnicornEmu::GuestCallbackSession::Call(
             Ok = false;
             SkipUnicornLoop = true;
         }
+    }
+
+    if (!SkipUnicornLoop) {
+        KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+        KevlarBackend::WhpInsnTraps::Instance().RestoreAll();
     }
 
     for (; !SkipUnicornLoop;) {

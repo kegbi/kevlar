@@ -1,6 +1,7 @@
 #include "host/config/mini_json.h"
 #include "core/exec/cpu_backend.h"
 #include "core/exec/whp_coverage.h"
+#include "core/exec/whp_insn_traps.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/dirty_page_tracker.h"
 #include "core/io/ioctl_framing_xxtea.h"
@@ -598,6 +599,58 @@ void TestWhpNodeCoverage() {
     std::filesystem::remove_all(TmpDir, Ec);
 }
 
+void TestWhpInsnTraps() {
+    using namespace KevlarBackend;
+    using namespace KevlarMem;
+
+    std::vector<uint8_t> Img(0x2000, 0x90);
+    // 0x1000: mov rax, cr3 (0F 20 D8)
+    // 0x1003: mov cr3, rcx (0F 22 D9)
+    // 0x1006: rdmsr (0F 32)
+    // 0x1008: wrmsr (0F 30)
+    // 0x100A: movabs rax, 0x0000300F320F20D8 (contains fake 0F 32 / 0F 30 / 0F 20 bytes inside immediate!)
+    // 0x1014: ret (C3)
+    const uint8_t Code[] = {
+        0x0F, 0x20, 0xD8,
+        0x0F, 0x22, 0xD9,
+        0x0F, 0x32,
+        0x0F, 0x30,
+        0x48, 0xB8, 0xD8, 0x20, 0x0F, 0x32, 0x0F, 0x30, 0x00, 0x00,
+        0xC3,
+    };
+    std::memcpy(Img.data() + 0x1000, Code, sizeof(Code));
+
+    const uint64_t DrvBase = 0xFFFFF80100000000ULL;
+    DirtyPageTracker Tracker;
+    CHECK(Tracker.AddSpan(DrvBase + 0x1000, 0x1000, Img.data() + 0x1000, true));
+
+    WhpInsnTraps& Traps = WhpInsnTraps::Instance();
+    CHECK(Traps.ArmDriverImage(DrvBase, Img.data(), Img.size(), &Tracker));
+    CHECK(Traps.IsArmed());
+    CHECK(Traps.ArmedCount() == 4);
+    CHECK(Img[0x1000] == 0xCC && Img[0x1003] == 0xCC && Img[0x1006] == 0xCC && Img[0x1008] == 0xCC);
+    CHECK(Img[0x100A] == 0x48 && Img[0x100E] == 0x0F && Img[0x100F] == 0x32);
+
+    InsnTrapSite Site{};
+    CHECK(Traps.Lookup(DrvBase + 0x1000, Site) && Site.Kind == InsnTrapKind::MovFromCr3 && Site.GprIdx == 0 && Site.InsLen == 3);
+    CHECK(Traps.Lookup(DrvBase + 0x1003, Site) && Site.Kind == InsnTrapKind::MovToCr3 && Site.GprIdx == 2 && Site.InsLen == 3);
+    CHECK(Traps.Lookup(DrvBase + 0x1006, Site) && Site.Kind == InsnTrapKind::Rdmsr && Site.InsLen == 2);
+    CHECK(Traps.Lookup(DrvBase + 0x1008, Site) && Site.Kind == InsnTrapKind::Wrmsr && Site.InsLen == 2);
+    CHECK(!Traps.Lookup(DrvBase + 0x100E, Site));
+
+    // Pristine page in DirtyPageTracker restores unpatched 0x0F bytes, not 0xCC.
+    Tracker.OnPreWrite(DrvBase + 0x1000, 1);
+    Img[0x1000] = 0xAA;
+    CHECK(Tracker.RestoreDirtyPages() == 1);
+    CHECK(Img[0x1000] == 0x0F);
+
+    Img[0x1000] = 0xCC;
+    Traps.RestoreAll();
+    CHECK(!Traps.IsArmed());
+    CHECK(Img[0x1000] == 0x0F && Img[0x1003] == 0x0F && Img[0x1006] == 0x0F && Img[0x1008] == 0x0F);
+    Traps.Reset();
+}
+
 } // namespace
 
 int main() {
@@ -613,8 +666,9 @@ int main() {
     TestGuestCpuStateAndBackendContract();
     TestDirtyPageTrackerAndForkCache();
     TestWhpNodeCoverage();
+    TestWhpInsnTraps();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 12 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 13 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

@@ -21,6 +21,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/whp_backend.h"
 #include "core/exec/whp_coverage.h"
+#include "core/exec/whp_insn_traps.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
@@ -449,6 +450,15 @@ int main(int Argc, char* Argv[]) {
             CovSt.ArmedNodes, CovSt.PristineForkedPages);
     }
 
+    if (KevlarGlobal::UseWhpBackend) {
+        auto* DrvHost = static_cast<uint8_t*>(UnicornMem::UcToHost(DRIVER_BASE_UC));
+        const uint64_t DrvVirtSize = MainModule->GetVirtualSize();
+        KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(DRIVER_BASE_UC, DrvHost, DrvVirtSize);
+        if (const size_t TrapCnt = KevlarBackend::WhpInsnTraps::Instance().ArmedCount(); TrapCnt > 0) {
+            Logger::Log("{CYN}[WHP-TRAP] Armed %zu RDMSR/WRMSR/CR3 trap sites{RESET}\n", TrapCnt);
+        }
+    }
+
     UnicornEmu::InstallWatchpoints(UnicornEmu::PrimaryEngine);
     if (!EdgeCoverage::Initialize(KevlarGlobal::AflBitmapPath, KevlarGlobal::CoverageOutPath, KevlarGlobal::CoverageBasePath)) {
         Logger::Log("{RED}[COV] Failed to initialize edge coverage{RESET}\n");
@@ -538,6 +548,8 @@ int main(int Argc, char* Argv[]) {
             if (!SavedOnce.exchange(true) && !KevlarGlobal::SaveSnapshotOnSymlinkDir.empty()) {
                 Logger::Log("{CYN}[SNAPSHOT] Saving pre-teardown live snapshot on IoCreateSymbolicLink -> %s{RESET}\n",
                     KevlarGlobal::SaveSnapshotOnSymlinkDir.c_str());
+                KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
+                KevlarBackend::WhpInsnTraps::Instance().RestoreAll();
                 if (!KevlarSnapshot::SaveSnapshot(UnicornEmu::PrimaryEngine, KevlarGlobal::SaveSnapshotOnSymlinkDir, false)) {
                     Logger::Log("{RED}[SNAPSHOT] Failed to save live snapshot to %s{RESET}\n",
                         KevlarGlobal::SaveSnapshotOnSymlinkDir.c_str());
@@ -555,6 +567,10 @@ int main(int Argc, char* Argv[]) {
             KevlarGlobal::SetStopReason("snapshot_load_failed");
             HardError = true;
         } else {
+            if (KevlarGlobal::UseWhpBackend) {
+                auto* DrvHost = static_cast<uint8_t*>(UnicornMem::UcToHost(DRIVER_BASE_UC));
+                KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(DRIVER_BASE_UC, DrvHost, MainModule->GetVirtualSize());
+            }
             if (KevlarGlobal::WatchDrvWrites) {
                 KevlarSnapshot::EnableDrvWriteWatch(KevlarGlobal::WatchDrvLoRva, KevlarGlobal::WatchDrvHiRva);
             }
@@ -708,6 +724,7 @@ int main(int Argc, char* Argv[]) {
         if (!KevlarGlobal::WhpCovOutPath.empty()) {
             KevlarBackend::WhpNodeCoverage::Instance().RestoreAllUnpatched();
         }
+        KevlarBackend::WhpInsnTraps::Instance().RestoreAll();
         if (!KevlarSnapshot::SaveSnapshot(UnicornEmu::PrimaryEngine, KevlarGlobal::SaveSnapshotDir)) {
             Logger::Log("{RED}[SNAPSHOT] Failed to save snapshot to %s{RESET}\n", KevlarGlobal::SaveSnapshotDir.c_str());
             HardError = true;
@@ -792,6 +809,7 @@ int main(int Argc, char* Argv[]) {
             }
             KevlarBackend::WhpNodeCoverage::Instance().Reset();
         }
+        KevlarBackend::WhpInsnTraps::Instance().Reset();
     }
 
     const std::string FinalStopReason = KevlarGlobal::GetStopReason();

@@ -217,6 +217,25 @@ bool WhpNodeCoverage::TryHandleBreakpoint(uint64_t CandidateVa, uint8_t* OutOrig
     return true;
 }
 
+bool WhpNodeCoverage::GetOriginalByte(uint64_t Va, uint8_t& OutByte) const {
+    if (!ArmedFast_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> Lock(Mu_);
+    auto It = Nodes_.find(Va);
+    if (It == Nodes_.end()) return false;
+    OutByte = It->second.OrigByte;
+    return true;
+}
+
+void WhpNodeCoverage::RecordExternalHit(uint64_t Va) {
+    if (!ArmedFast_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> Lock(Mu_);
+    auto It = Nodes_.find(Va);
+    if (It == Nodes_.end() || It->second.Hit) return;
+    It->second.Hit = true;
+    It->second.Patched = false;
+    ++HitCount_;
+}
+
 void WhpNodeCoverage::RestoreAllUnpatched() {
     std::lock_guard<std::mutex> Lock(Mu_);
     if (DriverHostBase_) {
