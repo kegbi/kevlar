@@ -87,6 +87,7 @@ namespace UnicornEmu {
 
 ZydisFormatter GlobalFormatter;
 void* SentinelMemory = nullptr;
+void* CfgStubMemory = nullptr;
 void* GdtMemory = nullptr;
 void* IdtMemory = nullptr;
 void* KpcrBlock = nullptr;
@@ -180,6 +181,29 @@ bool UnicornEmu::Initialize() {
         NotifyMappedRegionsMutated();
     }
 
+    CfgStubMemory = _aligned_malloc(CFG_STUB_PAGE_SIZE, 0x1000);
+    if (!CfgStubMemory) {
+        Logger::Log("{RED}Failed to allocate CFG stub page{RESET}\n");
+        return false;
+    }
+    memset(CfgStubMemory, 0xC3, CFG_STUB_PAGE_SIZE);
+    uint8_t* CfgHost = (uint8_t*)CfgStubMemory;
+    CfgHost[0x20] = 0xC3; // CFG_CHECK_STUB_UC (+0x020): ret
+    CfgHost[0x30] = 0xFF; // CFG_DISPATCH_STUB_UC (+0x030): jmp rax
+    CfgHost[0x31] = 0xE0;
+
+    Err = uc_mem_map_ptr(PrimaryEngine, CFG_STUB_PAGE_UC, CFG_STUB_PAGE_SIZE, UC_PROT_READ | UC_PROT_EXEC, CfgStubMemory);
+    if (Err != UC_ERR_OK) {
+        Logger::Log("{RED}CFG stub page mapping failed: %s{RESET}\n", uc_strerror(Err));
+        return false;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> RLock(RegionsLock);
+        MappedRegions.push_back({ CFG_STUB_PAGE_UC, CFG_STUB_PAGE_SIZE, CfgStubMemory, "CfgStubs", UC_PROT_READ | UC_PROT_EXEC });
+        NotifyMappedRegionsMutated();
+    }
+
     SetupHooks(PrimaryEngine);
     SetupGdt(PrimaryEngine);
     SetupIdt(PrimaryEngine);
@@ -251,6 +275,10 @@ void UnicornEmu::Shutdown() {
     if (SentinelMemory) {
         _aligned_free(SentinelMemory);
         SentinelMemory = nullptr;
+    }
+    if (CfgStubMemory) {
+        _aligned_free(CfgStubMemory);
+        CfgStubMemory = nullptr;
     }
 
     if (GdtMemory) {

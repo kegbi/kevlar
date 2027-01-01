@@ -532,6 +532,7 @@ bool WhpGpaPageTableManager::IsProtectedEmulatorVa(uint64_t PageVa) noexcept {
     return P == 0 ||
            P == (EXCEPTION_TRAMPOLINE_UC & kPageMask) ||
            IsSentinelGva(P) ||
+           P == CFG_STUB_PAGE_UC ||
            P == GDT_BASE_UC ||
            P == IDT_BASE_UC;
 }
@@ -694,6 +695,7 @@ bool WhpGpaPageTableManager::UnmapRange(uint64_t StartVa, uint64_t Size) {
         if (CStart == 0) return true;
         if (P0 >= CStart && P0 <= CEndIncl) return true;
         if (S0 <= CEndIncl && S1 >= CStart) return true;
+        if (CFG_STUB_PAGE_UC >= CStart && CFG_STUB_PAGE_UC <= CEndIncl) return true;
         if (GDT_BASE_UC >= CStart && GDT_BASE_UC <= CEndIncl) return true;
         if (IDT_BASE_UC >= CStart && IDT_BASE_UC <= CEndIncl) return true;
         return false;

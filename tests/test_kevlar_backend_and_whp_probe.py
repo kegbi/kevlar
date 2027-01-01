@@ -379,6 +379,63 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
                 # Record outcome without assuming nested Hyper-V allows DEBUGCTL bits 0..1 when unconfigured.
                 self.assertIn(int(summary["driver_entry_status"], 16), (0, 0xC0001D90))
 
+    def test_whp_native_cfg_stubs_zero_exits(self) -> None:
+        """1,000 CFG check + 1,000 CFG dispatch calls execute natively on CFG_STUB_PAGE_UC (no sentinel exits)."""
+        from test_kevlar_pe_loader_and_seh import _build_custom_sys, DRIVER_BASE_UC, R12, R13
+
+        def build_code(a: Asm64, _iat: dict[str, int]) -> int:
+            a.push_reg(RBX)
+            a.push_reg(R12)
+            a.push_reg(R13)
+            a.sub_rsp(0x20)
+            a.mov_rax_rva64(0x3008)
+            a.mov_reg_reg(R12, RAX)   # GuardCFCheckFunctionPointer
+            a.mov_rax_rva64(0x3010)
+            a.mov_reg_reg(R13, RAX)   # GuardCFDispatchFunctionPointer
+            a.mov_reg_imm64(RBX, 1000)
+            a.label("loop")
+            a.emit(b"\x41\xFF\xD4")   # call r12 (CFG check)
+            a.lea_reg_label(RAX, "cfg_target")
+            a.emit(b"\x41\xFF\xD5")   # call r13 (CFG dispatch -> cfg_target)
+            a.cmp_eax_imm32(0x13572468)
+            a.jnz("fail")
+            a.emit(b"\x48\xFF\xCB")   # dec rbx
+            a.jnz("loop")
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+            a.label("fail")
+            a.mov_reg_imm64(RAX, 0xC0000CF6)
+            a.label("epilog")
+            a.add_rsp(0x20)
+            a.pop_reg(R13)
+            a.pop_reg(R12)
+            a.pop_reg(RBX)
+            a.ret()
+            a.label("cfg_target")
+            a.emit(b"\xB8" + struct.pack("<I", 0x13572468))
+            a.ret()
+            return 0x1000
+
+        def patch_lc(rdata: bytearray, _data: bytearray, _a: Asm64, _iat: dict[str, int]) -> None:
+            lc_off = 0x700
+            struct.pack_into("<I", rdata, lc_off + 0x00, 0x90)
+            struct.pack_into("<Q", rdata, lc_off + 0x70, DRIVER_BASE_UC + 0x3008)
+            struct.pack_into("<Q", rdata, lc_off + 0x78, DRIVER_BASE_UC + 0x3010)
+
+        assert self.kevlar_exe is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = json.loads(self._run_raw(self.kevlar_exe, ["--whp-check"], root).stdout)
+            if not probe.get("available"):
+                self.skipTest("WHP unavailable")
+            sys_bytes = _build_custom_sys([], build_code, rdata_patcher=patch_lc, extra_dd={10: (0x2700, 0x90)})
+            cp, summary = self.run_kevlar(root, sys_bytes, ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+            self.assertLess(summary["backend"]["whp_exits"]["mem_sentinel"], 50, json.dumps(summary["backend"], indent=2))
+
 
 if __name__ == "__main__":
     unittest.main()

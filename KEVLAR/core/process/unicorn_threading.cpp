@@ -63,6 +63,66 @@ static DWORD ThreadEntryCore(ThreadStartInfo* Info) {
         Ctx->Running = true;
     }
 
+    if (Ctx->Terminated.load(std::memory_order_acquire) || KevlarGlobal::StopRequested) {
+        {
+            std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
+            Ctx->Running = false;
+            Ctx->Finished.store(true, std::memory_order_release);
+            DWORD SelfOsTid = GetCurrentThreadId();
+            auto MapIt = UnicornThread::ThreadMap.find(SelfOsTid);
+            if (MapIt != UnicornThread::ThreadMap.end() && MapIt->second == Ctx) {
+                UnicornThread::ThreadMap.erase(MapIt);
+            }
+        }
+        Logger::MarkThreadEnd("worker_aborted_before_engine");
+        delete Info;
+        return 0;
+    }
+
+    if (!Info->Engine) {
+        uc_engine* NewEngine = UnicornEmu::CreateEngine(UnicornEmu::kTransientTcgBufferSize);
+        if (!NewEngine) {
+            Logger::Log("{RED}Thread::Create[%llu] async CreateEngine FAILED{RESET}\n", Ctx->ThreadId);
+            {
+                std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
+                Ctx->Running = false;
+                Ctx->Finished.store(true, std::memory_order_release);
+                DWORD SelfOsTid = GetCurrentThreadId();
+                auto MapIt = UnicornThread::ThreadMap.find(SelfOsTid);
+                if (MapIt != UnicornThread::ThreadMap.end() && MapIt->second == Ctx) {
+                    UnicornThread::ThreadMap.erase(MapIt);
+                }
+            }
+            Logger::MarkThreadEnd("worker_engine_failed");
+            delete Info;
+            return 0;
+        }
+        uc_reg_write(NewEngine, UC_X86_REG_GS_BASE, &Ctx->KpcrUcAddr);
+        UnicornEmu::SetEngineMsrValue(NewEngine, 0xC0000103u, (uint64_t)Info->WorkerCpuNum);
+        UnicornEmu::SetEngineMsrValue(NewEngine, 0x1Bu, (Info->WorkerCpuNum == 0) ? 0xFEE00D00ULL : 0xFEE00C00ULL);
+        GdbStub::AttachEngine(NewEngine, Ctx->ThreadId);
+        {
+            std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
+            Ctx->Engine = NewEngine;
+            Info->Engine = NewEngine;
+        }
+        if (Ctx->Terminated.load(std::memory_order_acquire) || KevlarGlobal::StopRequested) {
+            {
+                std::lock_guard<std::mutex> Lock(UnicornThread::ThreadLock);
+                Ctx->Running = false;
+                Ctx->Finished.store(true, std::memory_order_release);
+                DWORD SelfOsTid = GetCurrentThreadId();
+                auto MapIt = UnicornThread::ThreadMap.find(SelfOsTid);
+                if (MapIt != UnicornThread::ThreadMap.end() && MapIt->second == Ctx) {
+                    UnicornThread::ThreadMap.erase(MapIt);
+                }
+            }
+            Logger::MarkThreadEnd("worker_aborted_after_engine");
+            delete Info;
+            return 0;
+        }
+    }
+
     uint64_t Rcx = Info->StartContext;
     uc_reg_write(Info->Engine, UC_X86_REG_RCX, &Rcx);
 
@@ -466,18 +526,21 @@ static ThreadContext* CreateThreadInternal(
         }
     };
 
-    Ctx->Engine = UnicornEmu::CreateEngine(UnicornEmu::kTransientTcgBufferSize);
-    if (!Ctx->Engine) {
-        Logger::Log("{RED}Thread::Create[%llu] CreateEngine FAILED{RESET}\n", Ctx->ThreadId);
-        RollbackThreadCreation();
-        delete Ctx;
-        return nullptr;
-    }
+    Ctx->WorkerCpuNum = WorkerCpuNum;
+    if (GdbStub::IsActive()) {
+        Ctx->Engine = UnicornEmu::CreateEngine(UnicornEmu::kTransientTcgBufferSize);
+        if (!Ctx->Engine) {
+            Logger::Log("{RED}Thread::Create[%llu] CreateEngine FAILED{RESET}\n", Ctx->ThreadId);
+            RollbackThreadCreation();
+            delete Ctx;
+            return nullptr;
+        }
 
-    uc_reg_write(Ctx->Engine, UC_X86_REG_GS_BASE, &ThreadKpcrAddr);
-    UnicornEmu::SetEngineMsrValue(Ctx->Engine, 0xC0000103u, (uint64_t)WorkerCpuNum);
-    UnicornEmu::SetEngineMsrValue(Ctx->Engine, 0x1Bu, (WorkerCpuNum == 0) ? 0xFEE00D00ULL : 0xFEE00C00ULL);
-    GdbStub::AttachEngine(Ctx->Engine, Ctx->ThreadId);
+        uc_reg_write(Ctx->Engine, UC_X86_REG_GS_BASE, &ThreadKpcrAddr);
+        UnicornEmu::SetEngineMsrValue(Ctx->Engine, 0xC0000103u, (uint64_t)WorkerCpuNum);
+        UnicornEmu::SetEngineMsrValue(Ctx->Engine, 0x1Bu, (WorkerCpuNum == 0) ? 0xFEE00D00ULL : 0xFEE00C00ULL);
+        GdbStub::AttachEngine(Ctx->Engine, Ctx->ThreadId);
+    }
 
     auto* StartInfo = new ThreadStartInfo();
     StartInfo->Engine = Ctx->Engine;
@@ -488,6 +551,7 @@ static ThreadContext* CreateThreadInternal(
     StartInfo->Arg3 = Arg3;
     StartInfo->Arg4 = Arg4;
     StartInfo->NumArgs = NumArgs;
+    StartInfo->WorkerCpuNum = WorkerCpuNum;
 
     if (OutHandle) {
         HANDLE TidHandle = (HANDLE)(uintptr_t)Ctx->ThreadId;
@@ -570,8 +634,15 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     Ctx->ExitStatus = ExitStatus;
     Ctx->ForceAbort.store(true, std::memory_order_release);
     Ctx->Terminated.store(true, std::memory_order_release);
-    if (Ctx->Running && Ctx->Engine) {
-        uc_emu_stop(Ctx->Engine);
+    {
+        uc_engine* Eng = nullptr;
+        {
+            std::lock_guard<std::mutex> Lock(ThreadLock);
+            Eng = Ctx->Engine;
+        }
+        if (Ctx->Running && Eng) {
+            uc_emu_stop(Eng);
+        }
     }
     if (const uint32_t WhpVp = Ctx->ActiveWhpVp.load(std::memory_order_acquire); WhpVp != 0xFFFFFFFFu) {
         KevlarBackend::WhpSharedPartition::Instance().CancelVp(WhpVp);
@@ -585,7 +656,12 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     if (Ctx->HostThread) {
         DWORD WaitRes = WaitForSingleObject(Ctx->HostThread, 5000);
         if (WaitRes != WAIT_OBJECT_0 && Ctx->HostThreadId != 0) {
-            if (Ctx->Engine) uc_emu_stop(Ctx->Engine);
+            uc_engine* Eng = nullptr;
+            {
+                std::lock_guard<std::mutex> Lock(ThreadLock);
+                Eng = Ctx->Engine;
+            }
+            if (Eng) uc_emu_stop(Eng);
             UnicornEmu::StopTransientEnginesForOsTid(Ctx->HostThreadId);
             WaitRes = WaitForSingleObject(Ctx->HostThread, 2000);
         }
@@ -880,8 +956,13 @@ uint32_t UnicornThread::TickWorkers(uint64_t FilterTid, uint64_t ExplicitStartVa
         } else {
             RunCtx->ForceAbort.store(true, std::memory_order_release);
             RunCtx->Terminated.store(true, std::memory_order_release);
-            if (RunCtx->Engine) {
-                uc_emu_stop(RunCtx->Engine);
+            uc_engine* Eng = nullptr;
+            {
+                std::lock_guard<std::mutex> Lock(ThreadLock);
+                Eng = RunCtx->Engine;
+            }
+            if (Eng) {
+                uc_emu_stop(Eng);
             }
             if (RunCtx->HostThread) {
                 WaitForSingleObject(RunCtx->HostThread, 2000u);

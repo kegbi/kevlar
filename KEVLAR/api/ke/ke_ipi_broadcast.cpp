@@ -194,7 +194,7 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                             UnicornEmu::NotifyMappedRegionsMutated();
                         }
 
-                        PeerUc = UnicornEmu::CreateEngine();
+                        PeerUc = UnicornEmu::CreateEngine(UnicornEmu::kTransientTcgBufferSize);
                         if (PeerUc) {
                             uc_reg_write(PeerUc, UC_X86_REG_GS_BASE, &PeerKpcrBase);
                             UnicornEmu::SetEngineIrql(PeerUc, 14 /* IPI_LEVEL */);

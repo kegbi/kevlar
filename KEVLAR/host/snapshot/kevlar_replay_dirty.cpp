@@ -28,8 +28,9 @@ void OnPrimaryDirtyMemWrite(uc_engine*, uc_mem_type Type, uint64_t Address, int 
 
 bool ShouldTrackRegion(const MemoryRegion& R) {
     if (!R.HostPtr || R.Size == 0) return false;
-    if (R.Name == "SentinelRange" || R.Name == "GDT" || R.Name == "IDT") return false;
+    if (R.Name == "SentinelRange" || R.Name == "CfgStubs" || R.Name == "GDT" || R.Name == "IDT") return false;
     if (R.UcBase >= SENTINEL_BASE_UC && R.UcBase < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE) return false;
+    if (R.UcBase == CFG_STUB_PAGE_UC) return false;
     // Skip system modules mapped at SYSMOD_BASE_UC..+0x40000000 unless explicitly writable data isn't needed;
     // track driver image, pool arenas, kernel structs, stack, and replay usermode buffers.
     if (R.UcBase >= SYSMOD_BASE_UC && R.UcBase < SYSMOD_BASE_UC + 0x80000000ULL) {
@@ -131,6 +132,7 @@ bool TryHandleDirtyReplayOp(
             for (const auto& [Base, Info] : UnicornMem::Allocations) {
                 if (!Info.HostPtr || Info.Size == 0 || Info.PartOfSharedSlab) continue;
                 if (Base >= SENTINEL_BASE_UC && Base < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE) continue;
+                if (Base == CFG_STUB_PAGE_UC) continue;
                 if (Base >= SYSMOD_BASE_UC && Base < SYSMOD_BASE_UC + 0x80000000ULL) continue;
                 if (Base == GDT_BASE_UC || Base == IDT_BASE_UC) continue;
                 (void)State.Tracker.AddSpan(Base, Info.Size, Info.HostPtr, false);

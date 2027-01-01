@@ -112,6 +112,7 @@ inline bool IsProtectedEmulatorPage(uint64_t PageVa) {
            IsSelfRefVa(PageVa) ||
            IsPfnDatabaseVa(PageVa) ||
            PageVa == (EXCEPTION_TRAMPOLINE_UC & ~0xFFFULL) ||
+           PageVa == CFG_STUB_PAGE_UC ||
            (PageVa >= SENTINEL_BASE_UC && PageVa < SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE);
 }
 

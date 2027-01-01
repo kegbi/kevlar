@@ -20,10 +20,11 @@ void SplitAndUnmapSubSpanLocked(uc_engine* Uc, uint64_t LoInclusive, uint64_t Hi
         uint64_t Hi;
     };
     const uint64_t ExcPage = EXCEPTION_TRAMPOLINE_UC & ~0xFFFULL;
-    ProtInterval Prots[4] = {
+    ProtInterval Prots[5] = {
         { 0ULL, 0xFFFULL },
         { ExcPage, ExcPage + 0xFFFULL },
         { SENTINEL_BASE_UC, SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE - 1ULL },
+        { CFG_STUB_PAGE_UC, CFG_STUB_PAGE_UC + CFG_STUB_PAGE_SIZE - 1ULL },
         { kSelfRefWindowStart, kSelfRefWindowEnd }
     };
     std::sort(std::begin(Prots), std::end(Prots), [](const ProtInterval& A, const ProtInterval& B) {

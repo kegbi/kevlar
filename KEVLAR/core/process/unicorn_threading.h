@@ -35,6 +35,7 @@ struct ThreadContext {
     std::atomic<bool> ForceAbort{ false };
     std::atomic<bool> Finished{ false };
     std::atomic<uint32_t> ActiveWhpVp{ 0xFFFFFFFFu };
+    uint32_t WorkerCpuNum = 0;
     bool Running = false;
 };
 
@@ -47,6 +48,7 @@ struct ThreadStartInfo {
     uint64_t Arg3;
     uint64_t Arg4;
     int NumArgs;
+    uint32_t WorkerCpuNum = 0;
 };
 
 namespace UnicornThread {
