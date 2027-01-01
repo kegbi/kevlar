@@ -1,4 +1,5 @@
 #include "host/config/mini_json.h"
+#include "core/exec/cpu_backend.h"
 #include "core/exec/whp_dynload.h"
 #include "core/io/ioctl_framing_xxtea.h"
 #include "core/runtime/subsystem_registry.h"
@@ -381,6 +382,64 @@ void TestWhpDynLoadAndBackendPolicy() {
     }
 }
 
+void TestGuestCpuStateAndBackendContract() {
+    using namespace KevlarBackend;
+    static_assert(std::is_trivially_destructible_v<RunSliceResult>, "RunSliceResult must remain SEH-safe");
+    CHECK(ToProtMask(MemProt::None) == 0u);
+    CHECK(ToProtMask(MemProt::Read) == 1u);
+    CHECK(ToProtMask(MemProt::Write) == 2u);
+    CHECK(ToProtMask(MemProt::Exec) == 4u);
+    CHECK(ToProtMask(MemProt::Rw) == 3u);
+    CHECK(ToProtMask(MemProt::Rx) == 5u);
+    CHECK(ToProtMask(MemProt::Rwx) == 7u);
+    CHECK(FromProtMask(0xFFu) == MemProt::Rwx);
+
+    GuestCpuState A{};
+    GuestCpuState B{};
+    A.ResetDefaults();
+    B.ResetDefaults();
+    CHECK(A.Cs.Selector == 0x10 && A.Ss.Selector == 0x18);
+    CHECK(A.Ds.Selector == 0x2B && A.Es.Selector == 0x2B && A.Gs.Selector == 0x2B);
+    CHECK(A.Fs.Selector == 0x53 && A.Tr.Selector == 0x40 && A.Ldtr.Selector == 0x00);
+    CHECK(A.Cr0 == 0x80050033ULL && A.Cr3 == 0x1AD002ULL && A.Cr4 == 0x370678ULL);
+    CHECK(A.Efer == 0xD01ULL && A.Xcr0 == 0x3ULL && A.MxCsr == 0x1F80u);
+    CHECK(DiffGuestCpuState(A, B).empty());
+
+    // XMM/YMM round-trip and diff detection
+    uint8_t XmmIn[16] = {};
+    uint8_t XmmOut[16] = {};
+    for (int I = 0; I < 16; ++I) XmmIn[I] = static_cast<uint8_t>(0x10 + I);
+    A.SetXmm128(3, XmmIn);
+    A.GetXmm128(3, XmmOut);
+    CHECK(std::memcmp(XmmIn, XmmOut, 16) == 0);
+    CHECK(DiffGuestCpuState(A, B).size() == 1);
+    B.SetXmm128(3, XmmIn);
+    CHECK(DiffGuestCpuState(A, B).empty());
+
+    uint8_t YmmIn[32] = {};
+    uint8_t YmmOut[32] = {};
+    for (int I = 0; I < 32; ++I) YmmIn[I] = static_cast<uint8_t>(0xA0 + I);
+    A.SetYmm256(7, YmmIn);
+    A.GetYmm256(7, YmmOut);
+    CHECK(A.HasYmmHigh && std::memcmp(YmmIn, YmmOut, 32) == 0);
+    B.SetYmm256(7, YmmIn);
+    CHECK(DiffGuestCpuState(A, B).empty());
+    YmmIn[20] ^= 0xFFu;
+    B.SetYmm256(7, YmmIn);
+    auto Diffs = DiffGuestCpuState(A, B);
+    CHECK(Diffs.size() == 1 && Diffs[0] == "ymm7");
+
+    // Scalar/control/MSR diffs
+    B.SetYmm256(7, YmmOut);
+    B.Gpr[0] = 0xDEADBEEFULL;
+    B.Rip = 0xFFFFF80100001000ULL;
+    B.Irql = 2;
+    B.Efer = 0xD00ULL;
+    B.Xcr0 = 0x7ULL;
+    Diffs = DiffGuestCpuState(A, B);
+    CHECK(Diffs.size() == 5);
+}
+
 } // namespace
 
 int main() {
@@ -393,8 +452,9 @@ int main() {
     TestPeView();
     TestUnalignedIo();
     TestWhpDynLoadAndBackendPolicy();
+    TestGuestCpuStateAndBackendContract();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 9 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 10 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

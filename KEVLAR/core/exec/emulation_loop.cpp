@@ -1,5 +1,6 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/unicorn_backend.h"
 #include "core/exec/x64_regs.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
@@ -69,13 +70,15 @@ bool UnicornEmu::ConsumePendingSehResume(uc_engine* Uc, uint64_t& OutTargetRip) 
     Resume.ResetCpuOldException = false;
     Resume.FlushTbBeforeResume = false;
     if (DoFlushTb && Uc) {
-        uc_ctl_flush_tb(Uc);
+        KevlarBackend::UnicornBackend Backend(Uc);
+        Backend.FlushTlb();
     }
     if (DoResetOldExcp && Uc) {
         ResetEngineOldExceptionViaIret(Uc, OutTargetRip);
     }
     if (Uc) {
-        uc_reg_write(Uc, UC_X86_REG_RIP, &OutTargetRip);
+        KevlarBackend::UnicornBackend Backend(Uc);
+        Backend.WriteReg(KevlarBackend::CpuReg::Rip, OutTargetRip);
     }
     return true;
 }
@@ -107,9 +110,12 @@ static void RunFastTcgSliceMaintenance(
     }
 }
 
-static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) {
-    EmulationLoopResult R = {};
-    R.Ok = true;
+static void RunEmulationLoopGuarded(
+    KevlarBackend::ICpuBackend& Backend,
+    uc_engine* Uc,
+    uint64_t EntryPoint,
+    EmulationLoopResult& R)
+{
     uint64_t CurrentEmuRip = EntryPoint;
     auto& SseFault = UnicornEmu::GetPendingSseFault();
     SseFault.Active = false;
@@ -130,12 +136,12 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
     __try {
     for (;;) {
         if (GdbStub::IsActive()) GdbStub::EnterGuestExec(Uc);
-        uc_err Err = uc_emu_start(Uc, CurrentEmuRip, SENTINEL_RET_ADDR, 0, 0);
+        const KevlarBackend::RunSliceResult Slice = Backend.RunSlice(CurrentEmuRip, SENTINEL_RET_ADDR, 0, 0);
         if (GdbStub::IsActive()) GdbStub::ExitGuestExec(Uc);
 
         if (KevlarGlobal::StopRequested) {
             R.Ok = false;
-            return R;
+            return;
         }
 
         if (UnicornEmu::ConsumePendingSehResume(Uc, CurrentEmuRip)) {
@@ -147,9 +153,9 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
             Logger::Log("{MAG}SSE fault: dispatching exception for RIP=0x%llx addr=0x%llx{RESET}\n",
                 SseFault.FaultRip, SseFault.MemAddr);
 
-            uc_reg_write(Uc, UC_X86_REG_RIP, &SseFault.FaultRip);
+            Backend.WriteReg(KevlarBackend::CpuReg::Rip, SseFault.FaultRip);
             if (SehDispatch::DispatchException(Uc, SseFault.ExceptionCode, SseFault.MemAddr)) {
-                uc_reg_read(Uc, UC_X86_REG_RIP, &CurrentEmuRip);
+                Backend.ReadReg(KevlarBackend::CpuReg::Rip, CurrentEmuRip);
                 continue;
             }
 
@@ -165,17 +171,17 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
                 }
             }
             R.Ok = false;
-            return R;
+            return;
         }
 
+        const uc_err Err = static_cast<uc_err>(Slice.RawErrorCode);
         if (Err != UC_ERR_OK) {
-            uint64_t CurrentRip = 0;
-            uc_reg_read(Uc, UC_X86_REG_RIP, &CurrentRip);
+            const uint64_t CurrentRip = Slice.ExitRip;
 
-            if (Err == UC_ERR_INSN_INVALID) {
+            if (Slice.Reason == KevlarBackend::RunExitReason::InsnInvalid) {
                 InsnEmulator::GetPendingInsnFault() = {};
                 if (InsnEmulator::TryEmulate(Uc, CurrentRip)) {
-                    uc_reg_read(Uc, UC_X86_REG_RIP, &CurrentEmuRip);
+                    Backend.ReadReg(KevlarBackend::CpuReg::Rip, CurrentEmuRip);
                     continue;
                 }
                 auto& InsnFault = InsnEmulator::GetPendingInsnFault();
@@ -185,7 +191,7 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
                     uint64_t AccType = InsnFault.AccessType;
                     InsnFault = {};
                     if (SehDispatch::DispatchException(Uc, Code, FaultAddr, AccType)) {
-                        uc_reg_read(Uc, UC_X86_REG_RIP, &CurrentEmuRip);
+                        Backend.ReadReg(KevlarBackend::CpuReg::Rip, CurrentEmuRip);
                         continue;
                     }
                     Logger::Log("{RED}Emulated instruction fault 0x%08x unhandled at 0x%llx - stopping{RESET}\n", Code, CurrentRip);
@@ -203,10 +209,10 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
                         }
                     }
                     R.Ok = false;
-                    return R;
+                    return;
                 }
                 if (SehDispatch::DispatchException(Uc, STATUS_ILLEGAL_INSTRUCTION_EX, 0)) {
-                    uc_reg_read(Uc, UC_X86_REG_RIP, &CurrentEmuRip);
+                    Backend.ReadReg(KevlarBackend::CpuReg::Rip, CurrentEmuRip);
                     Logger::Log("{CYN}INSN_INVALID (#UD): SEH accepted 0x%08x at 0x%llx -> resume at 0x%llx{RESET}\n",
                         STATUS_ILLEGAL_INSTRUCTION_EX, CurrentRip, CurrentEmuRip);
                     continue;
@@ -223,14 +229,14 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
                 }
             }
 
-            Logger::Log("{RED}Emulation error at RIP={WHT}0x%llx{RED}: %s{RESET}\n", CurrentRip, uc_strerror(Err));
+            Logger::Log("{RED}Emulation error at RIP={WHT}0x%llx{RED}: %s{RESET}\n",
+                CurrentRip, Slice.Detail ? Slice.Detail : uc_strerror(Err));
             R.Ok = false;
-            return R;
+            return;
         }
 
         if (KevlarGlobal::FastTcgMode) {
-            uint64_t SliceRip = 0;
-            uc_reg_read(Uc, UC_X86_REG_RIP, &SliceRip);
+            const uint64_t SliceRip = Slice.ExitRip;
             UnicornEmu::LastObservedRip.store(SliceRip, std::memory_order_relaxed);
             if (SliceRip != SENTINEL_RET_ADDR) {
                 RunFastTcgSliceMaintenance(Uc, SliceRip, sFastProtEpoch, sFastCr3OvEpoch, sFastKstructEpoch);
@@ -245,36 +251,36 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
         GdbStub::ExitGuestExec(Uc);
         R.HostCrash = true;
         if (!R.ExceptionCode) R.ExceptionCode = GetExceptionCode();
-        uc_reg_read(Uc, UC_X86_REG_RIP, &R.CrashRip);
-        UnicornRegs::GprSnapshot CrashGprs{};
-        UnicornRegs::ReadGprs(Uc, CrashGprs);
-        R.CrashRax = CrashGprs.Val[0];
-        R.CrashRbx = CrashGprs.Val[1];
-        R.CrashRcx = CrashGprs.Val[2];
-        R.CrashRdx = CrashGprs.Val[3];
-        R.CrashRsp = CrashGprs.Val[7];
-        R.CrashR8  = CrashGprs.Val[8];
-        R.CrashR9  = CrashGprs.Val[9];
+        Backend.ReadReg(KevlarBackend::CpuReg::Rip, R.CrashRip);
+        std::array<uint64_t, 16> CrashGprs{};
+        Backend.ReadGprs(CrashGprs);
+        R.CrashRax = CrashGprs[0];
+        R.CrashRbx = CrashGprs[1];
+        R.CrashRcx = CrashGprs[2];
+        R.CrashRdx = CrashGprs[3];
+        R.CrashRsp = CrashGprs[7];
+        R.CrashR8  = CrashGprs[8];
+        R.CrashR9  = CrashGprs[9];
         R.Ok = false;
     }
+}
 
+static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) {
+    EmulationLoopResult R = {};
+    R.Ok = true;
+    KevlarBackend::UnicornBackend Backend(Uc);
+    RunEmulationLoopGuarded(Backend, Uc, EntryPoint, R);
     return R;
 }
 
 static void RecordFinalUcRegs(uc_engine* Uc) {
-    static const int RegIds[18] = {
-        UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
-        UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_RBP, UC_X86_REG_RSP,
-        UC_X86_REG_R8,  UC_X86_REG_R9,  UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
-        UC_X86_REG_RIP, UC_X86_REG_RFLAGS
-    };
+    KevlarBackend::UnicornBackend Backend(Uc);
+    std::array<uint64_t, 16> Gprs{};
+    Backend.ReadGprs(Gprs);
     std::array<uint64_t, 18> Regs{};
-    void* Vals[18];
-    for (int I = 0; I < 18; I++) {
-        Vals[I] = &Regs[I];
-    }
-    uc_reg_read_batch(Uc, const_cast<int*>(RegIds), Vals, 18);
+    for (size_t I = 0; I < 16; ++I) Regs[I] = Gprs[I];
+    Backend.ReadReg(KevlarBackend::CpuReg::Rip, Regs[16]);
+    Backend.ReadReg(KevlarBackend::CpuReg::Rflags, Regs[17]);
     KevlarTelemetry::RecordFinalRegs(Regs);
 }
 

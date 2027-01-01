@@ -63,6 +63,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/unicorn_engine.cpp
     KEVLAR/core/exec/unicorn_engine_cpu_setup.cpp
     KEVLAR/core/exec/unicorn_engine_util.cpp
+    KEVLAR/core/exec/unicorn_backend.cpp
     KEVLAR/core/exec/whp_dynload.cpp
     KEVLAR/core/exec/emulation_loop.cpp
     KEVLAR/core/exec/timing_spoof.cpp

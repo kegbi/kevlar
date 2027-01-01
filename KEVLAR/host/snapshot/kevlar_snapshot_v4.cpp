@@ -1,5 +1,6 @@
 #include "host/snapshot/kevlar_snapshot_internal.h"
 #include "api/ob/ob_directory.h"
+#include "core/exec/unicorn_backend.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/object/handle_manager.h"
@@ -95,32 +96,24 @@ bool IsSafeSnapshotLeafFilename(const fs::path& Root, const std::string& Name) {
 
 void CaptureV4SysRegs(uc_engine* Uc, SnapshotExtV4& Ext) {
     if (!Uc) return;
-    uc_reg_read(Uc, UC_X86_REG_CR0, &Ext.Cr0);
-    uc_reg_read(Uc, UC_X86_REG_CR4, &Ext.Cr4);
-    uc_x86_msr EferMsr{ 0xC0000080u, 0 };
-    if (uc_reg_read(Uc, UC_X86_REG_MSR, &EferMsr) == UC_ERR_OK) {
-        Ext.Efer = EferMsr.value;
-    }
-    uc_x86_mmr Gdtr{};
-    if (uc_reg_read(Uc, UC_X86_REG_GDTR, &Gdtr) == UC_ERR_OK) {
-        Ext.GdtrBase = Gdtr.base;
-        Ext.GdtrLimit = Gdtr.limit;
-    }
-    uc_x86_mmr Idtr{};
-    if (uc_reg_read(Uc, UC_X86_REG_IDTR, &Idtr) == UC_ERR_OK) {
-        Ext.IdtrBase = Idtr.base;
-        Ext.IdtrLimit = Idtr.limit;
-    }
+    KevlarBackend::UnicornBackend Backend(Uc);
+    KevlarBackend::GuestCpuState State{};
+    if (!Backend.ExportState(State)) return;
+    Ext.Cr0 = State.Cr0;
+    Ext.Cr4 = State.Cr4;
+    Ext.Efer = State.Efer;
+    Ext.GdtrBase = State.Gdtr.Base;
+    Ext.GdtrLimit = State.Gdtr.Limit;
+    Ext.IdtrBase = State.Idtr.Base;
+    Ext.IdtrLimit = State.Idtr.Limit;
 }
 
 void RestoreV4SysRegs(uc_engine* Uc, const SnapshotExtV4& Ext) {
     if (!Uc) return;
-    if (Ext.Cr0) uc_reg_write(Uc, UC_X86_REG_CR0, &Ext.Cr0);
-    if (Ext.Cr4) uc_reg_write(Uc, UC_X86_REG_CR4, &Ext.Cr4);
-    if (Ext.Efer) {
-        uc_x86_msr EferMsr{ 0xC0000080u, Ext.Efer };
-        uc_reg_write(Uc, UC_X86_REG_MSR, &EferMsr);
-    }
+    KevlarBackend::UnicornBackend Backend(Uc);
+    if (Ext.Cr0) Backend.WriteReg(KevlarBackend::CpuReg::Cr0, Ext.Cr0);
+    if (Ext.Cr4) Backend.WriteReg(KevlarBackend::CpuReg::Cr4, Ext.Cr4);
+    if (Ext.Efer) Backend.WriteReg(KevlarBackend::CpuReg::Efer, Ext.Efer);
     if (Ext.GdtrBase) {
         uc_x86_mmr Gdtr{};
         Gdtr.base = Ext.GdtrBase;

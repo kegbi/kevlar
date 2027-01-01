@@ -126,6 +126,9 @@
     <ClCompile Include="core\exec\whp_dynload.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\unicorn_backend.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exec\emulation_loop.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
@@ -624,6 +627,12 @@
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_dynload.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\cpu_backend.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\unicorn_backend.h">
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\x64_regs.h">

@@ -20,5 +20,7 @@ bool TryEmulate(uc_engine* Uc, uint64_t Rip);
 
 void PatchYmmInstructions(uc_engine* Uc, uint64_t DriverBase, uint64_t DriverSize);
 void ClearEngineXcr0(uc_engine* Uc);
+uint64_t GetEngineXcr0(uc_engine* Uc);
+void SetEngineXcr0(uc_engine* Uc, uint64_t Val);
 
 }

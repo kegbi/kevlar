@@ -263,6 +263,14 @@ void InsnEmulator::ClearEngineXcr0(uc_engine* Uc) {
     else gEngineXcr0.erase(Uc);
 }
 
+uint64_t InsnEmulator::GetEngineXcr0(uc_engine* Uc) {
+    return ReadEngineXcr0(Uc);
+}
+
+void InsnEmulator::SetEngineXcr0(uc_engine* Uc, uint64_t Val) {
+    WriteEngineXcr0(Uc, Val);
+}
+
 void InsnEmulator::PatchYmmInstructions(uc_engine* Uc, uint64_t DriverBase, uint64_t DriverSize) {
     // Non-destructive YMM code-section discovery: never mutate guest .text/.rdata/.data bytes in place.
     (void)Uc;
