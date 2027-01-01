@@ -337,10 +337,9 @@ void UnicornEmu::ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t Image
                   (Ops[0].reg.value == ZYDIS_REGISTER_CR8 || Ops[0].reg.value == ZYDIS_REGISTER_CR3)) ||
                  (Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].reg.value == ZYDIS_REGISTER_CR8)));
         } else if (Category == 4) {
-            Match = (Instr.mnemonic == ZYDIS_MNEMONIC_XGETBV ||
-                     Instr.mnemonic == ZYDIS_MNEMONIC_XSETBV ||
-                     Instr.mnemonic == ZYDIS_MNEMONIC_RDPMC ||
-                     Instr.mnemonic == ZYDIS_MNEMONIC_INVPCID);
+            Match = IsSpecialPrivilegedInsn(Instr.mnemonic);
+        } else if (Category == 5) {
+            Match = IsInterceptedVexInsn(Instr, Ops);
         }
         if (!Match) return;
         bool NeedInstall = false;
@@ -388,9 +387,11 @@ void UnicornEmu::ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t Image
                         TryInstall(Cur + I, Buf + I, Len - I, 1);
                     } else if (B1 == 0x30u && WantWrmsr) {
                         TryInstall(Cur + I, Buf + I, Len - I, 2);
-                    } else if (B1 == 0x33u) {
+                    } else if (B1 == 0x33u || B1 == 0x06u || B1 == 0x08u || B1 == 0x09u) {
                         TryInstall(Cur + I, Buf + I, Len - I, 4);
-                    } else if (B1 == 0x01u && I + 3 <= Len && (Buf[I + 2] == 0xD0u || Buf[I + 2] == 0xD1u)) {
+                    } else if (B1 == 0x01u && I + 3 <= Len &&
+                               (Buf[I + 2] == 0xD0u || Buf[I + 2] == 0xD1u ||
+                                ((Buf[I + 2] & 0x38u) == 0x38u && (Buf[I + 2] & 0xC0u) != 0xC0u))) {
                         TryInstall(Cur + I, Buf + I, Len - I, 4);
                     } else if (B1 == 0x22u && I + 3 <= Len && Buf[I + 2] >= 0xD8u && Buf[I + 2] <= 0xDFu) {
                         TryInstall(Cur + I, Buf + I, Len - I, 3);
@@ -404,6 +405,8 @@ void UnicornEmu::ScanAndHookFastTcgPrivilegedSites(uc_engine* Uc, uint64_t Image
                     TryInstall(Cur + I, Buf + I, Len - I, 3);
                 } else if (B0 == 0x66u && I + 4 <= Len && Buf[I + 1] == 0x0Fu && Buf[I + 2] == 0x38u && Buf[I + 3] == 0x82u) {
                     TryInstall(Cur + I, Buf + I, Len - I, 4);
+                } else if (B0 == 0xC4u || B0 == 0xC5u) {
+                    TryInstall(Cur + I, Buf + I, Len - I, 5);
                 }
             }
             Cur = SpanEnd;

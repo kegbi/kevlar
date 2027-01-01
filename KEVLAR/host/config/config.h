@@ -64,6 +64,9 @@ namespace KevlarGlobal {
     inline uint16_t GdbPort = 0;
     inline bool TestDriverUnload = false;
     inline bool FastTcgMode = false;
+    inline bool FastTcgExplicitOn = false;
+    inline bool FastTcgExplicitOff = false;
+    inline std::string RequestedBackend = "unicorn";
     inline bool HostStepSimdEnabled = false;
     inline uint32_t OverrideCpuCount = 0;
 

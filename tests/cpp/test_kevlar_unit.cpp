@@ -1,4 +1,5 @@
 #include "host/config/mini_json.h"
+#include "core/exec/whp_dynload.h"
 #include "core/io/ioctl_framing_xxtea.h"
 #include "core/runtime/subsystem_registry.h"
 #include <PEMapper/pefile.h>
@@ -258,6 +259,128 @@ void TestUnalignedIo() {
     CHECK(Buf[3] == 0x78u && Buf[6] == 0x12u);
 }
 
+void TestWhpDynLoadAndBackendPolicy() {
+    using namespace WhpDynLoad;
+
+    const WhpProbeResult& P1 = Probe();
+    const WhpProbeResult& P2 = Probe();
+    CHECK(&P1 == &P2);
+    CHECK(P1.RequiredExportsTotal == 15);
+    CHECK(!P1.Reason.empty());
+    CHECK((P1.Available && GetApi() != nullptr) || !P1.Available);
+
+    const std::string Json = FormatProbeJson(P1);
+    MiniJson::Value Parsed;
+    std::string Err;
+    CHECK(MiniJson::Parse(Json, Parsed, &Err) && Parsed.IsObject());
+    CHECK(Parsed.Contains("available"));
+    CHECK(Parsed.Contains("reason"));
+    CHECK(Parsed.Contains("dll_loaded"));
+    CHECK(Parsed.Contains("required_exports_resolved"));
+    CHECK(Parsed.Contains("supports_rdtsc_exit"));
+    CHECK(Parsed.Contains("supports_dirty_page_tracking"));
+    CHECK(Parsed.Contains("supports_xsave_state"));
+    CHECK(Parsed.Contains("smoke_partition_ok"));
+    CHECK(Parsed.GetString("reason") == P1.Reason);
+
+    BackendMode Mode = BackendMode::Unicorn;
+    CHECK(ParseBackendMode("unicorn", Mode) && Mode == BackendMode::Unicorn);
+    CHECK(ParseBackendMode("auto", Mode) && Mode == BackendMode::Auto);
+    CHECK(ParseBackendMode("whp", Mode) && Mode == BackendMode::Whp);
+    CHECK(!ParseBackendMode("", Mode));
+    CHECK(!ParseBackendMode("kvm", Mode));
+    CHECK(!ParseBackendMode("AUTO", Mode));
+    CHECK(std::strcmp(BackendModeName(BackendMode::Unicorn), "unicorn") == 0);
+    CHECK(std::strcmp(BackendModeName(BackendMode::Auto), "auto") == 0);
+    CHECK(std::strcmp(BackendModeName(BackendMode::Whp), "whp") == 0);
+
+    WhpProbeResult FakeAvail{};
+    FakeAvail.Available = true;
+    FakeAvail.SupportsRdtscExit = true;
+    FakeAvail.Reason = "ok";
+
+    WhpProbeResult FakeNoRdtsc = FakeAvail;
+    FakeNoRdtsc.SupportsRdtscExit = false;
+
+    WhpProbeResult FakeUnavail{};
+    FakeUnavail.Available = false;
+    FakeUnavail.Reason = "hypervisor_not_present";
+
+    // Explicit unicorn keeps FastTcg off unless requested.
+    {
+        BackendFlagRequirements F{};
+        auto S = ResolveBackendSelection(BackendMode::Unicorn, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && !S.EnableFastTcg && S.FallbackReason.empty());
+        F.ExplicitFastTcg = true;
+        S = ResolveBackendSelection(BackendMode::Unicorn, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg);
+        F.ExplicitNoFastTcg = true;
+        S = ResolveBackendSelection(BackendMode::Unicorn, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && !S.EnableFastTcg);
+    }
+
+    // Auto fallback enables FastTcg unless explicitly opted out or block-hook flag active.
+    {
+        BackendFlagRequirements F{};
+        auto S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, false);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "whp_backend_pending_phase_d");
+
+        F.ExplicitNoFastTcg = true;
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, false);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && !S.EnableFastTcg);
+
+        F = {};
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeUnavail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "whp_unavailable:hypervisor_not_present");
+
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Whp && !S.EnableFastTcg && S.FallbackReason.empty());
+
+        F.Trace = true;
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && !S.EnableFastTcg && S.FallbackReason == "flag_requires_unicorn:--trace");
+
+        F = {};
+        F.TimingModel = true;
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Whp);
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeNoRdtsc, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "flag_requires_unicorn:--timing-model");
+
+        F = {};
+        F.WatchRvaCount = 5;
+        S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "flag_requires_unicorn:--watch-rva(>4)");
+    }
+
+    // Explicit whp fails fast on incompatible flag, unavailable host, or pending Phase D.
+    {
+        BackendFlagRequirements F{};
+        auto S = ResolveBackendSelection(BackendMode::Whp, F, FakeAvail, false);
+        CHECK(!S.Ok && !S.ErrorMessage.empty());
+
+        S = ResolveBackendSelection(BackendMode::Whp, F, FakeUnavail, true);
+        CHECK(!S.Ok && S.ErrorMessage.find("unavailable") != std::string::npos);
+
+        S = ResolveBackendSelection(BackendMode::Whp, F, FakeAvail, true);
+        CHECK(S.Ok && S.Active == BackendMode::Whp && !S.EnableFastTcg);
+
+        F.Diag = true;
+        S = ResolveBackendSelection(BackendMode::Whp, F, FakeAvail, true);
+        CHECK(!S.Ok && S.ErrorMessage.find("--diag") != std::string::npos);
+
+        F = {};
+        F.Gdb = true;
+        S = ResolveBackendSelection(BackendMode::Whp, F, FakeAvail, true);
+        CHECK(!S.Ok && S.ErrorMessage.find("--gdb") != std::string::npos);
+
+        F = {};
+        F.MaxInsns = true;
+        S = ResolveBackendSelection(BackendMode::Whp, F, FakeAvail, true);
+        CHECK(!S.Ok && S.ErrorMessage.find("--max-insns") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -269,8 +392,9 @@ int main() {
     TestSubsystemRegistry();
     TestPeView();
     TestUnalignedIo();
+    TestWhpDynLoadAndBackendPolicy();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 8 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 9 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

@@ -1,6 +1,7 @@
 #include "host/main/kevlar_cli.h"
 
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_dynload.h"
 #include "host/config/config.h"
 
 #include <cctype>
@@ -152,6 +153,9 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --replay-ioctl <json>             Dispatch scripted CREATE/IOCTL/CLOSE IRPs\n");
     fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
     fprintf(stdout, "  --fast-tcg                        Skip global UC_HOOK_BLOCK to enable TCG block chaining\n");
+    fprintf(stdout, "  --no-fast-tcg                     Disable TCG block chaining (even under --backend auto)\n");
+    fprintf(stdout, "  --backend <unicorn|auto|whp>      Select CPU backend (default: unicorn)\n");
+    fprintf(stdout, "  --whp-check                       Probe Windows Hypervisor Platform availability and exit\n");
     fprintf(stdout, "  --host-step-simd                  Opt-in native host CPU stepping for unhandled SIMD/BMI opcodes\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
     fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
@@ -185,13 +189,36 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             Res.ExitCode = 0;
             return Res;
         }
+        if (Arg == "--whp-check") {
+            const auto& ProbeRes = WhpDynLoad::Probe();
+            fprintf(stdout, "%s", WhpDynLoad::FormatProbeJson(ProbeRes).c_str());
+            Res.Status = ParseStatus::ExitOk;
+            Res.ExitCode = ProbeRes.Available ? 0 : 2;
+            return Res;
+        }
         if (Arg.rfind("--", 0) == 0) {
             const char* Val = nullptr;
             if (Arg == "--batch") {
                 KevlarGlobal::BatchMode = true;
             } else if (Arg == "--fast-tcg") {
                 KevlarGlobal::FastTcgMode = true;
+                KevlarGlobal::FastTcgExplicitOn = true;
+                KevlarGlobal::FastTcgExplicitOff = false;
                 KevlarGlobal::BatchMode = true;
+            } else if (Arg == "--no-fast-tcg") {
+                KevlarGlobal::FastTcgMode = false;
+                KevlarGlobal::FastTcgExplicitOff = true;
+                KevlarGlobal::FastTcgExplicitOn = false;
+            } else if (Arg == "--backend") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                WhpDynLoad::BackendMode Mode = WhpDynLoad::BackendMode::Unicorn;
+                if (!WhpDynLoad::ParseBackendMode(Val, Mode)) {
+                    fprintf(stderr, "Invalid value for --backend: '%s' (expected unicorn, auto, or whp)\n", Val ? Val : "");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::RequestedBackend = WhpDynLoad::BackendModeName(Mode);
             } else if (Arg == "--host-step-simd") {
                 KevlarGlobal::HostStepSimdEnabled = true;
             } else if (Arg == "--diag") {
@@ -480,6 +507,38 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         Res.Status = ParseStatus::ExitError;
         Res.ExitCode = 1;
         return Res;
+    }
+
+    if (KevlarGlobal::RequestedBackend != "unicorn") {
+        WhpDynLoad::BackendMode ReqMode = WhpDynLoad::BackendMode::Unicorn;
+        (void)WhpDynLoad::ParseBackendMode(KevlarGlobal::RequestedBackend.c_str(), ReqMode);
+        WhpDynLoad::BackendFlagRequirements Flags{};
+        Flags.Diag = UnicornEmu::DiagnosticHooksEnabled;
+        Flags.ModReads = UnicornEmu::ModuleReadLoggingEnabled;
+        Flags.Trace = !KevlarGlobal::TraceOutPath.empty();
+        Flags.CheckTrace = !KevlarGlobal::CheckTracePath.empty();
+        Flags.AflBitmap = !KevlarGlobal::AflBitmapPath.empty();
+        Flags.CoverageOut = !KevlarGlobal::CoverageOutPath.empty();
+        Flags.CoverageBase = !KevlarGlobal::CoverageBasePath.empty();
+        Flags.BbRing = KevlarGlobal::BbRingCapacity > 0;
+        Flags.MaxInsns = KevlarGlobal::MaxInsns > 0;
+        Flags.ProfileKstruct = !KevlarGlobal::ProfileKstructPath.empty();
+        Flags.WatchDrvWrites = KevlarGlobal::WatchDrvWrites;
+        Flags.Gdb = KevlarGlobal::GdbPort > 0;
+        Flags.TimingModel = !KevlarGlobal::TimingModelJsonPath.empty();
+        Flags.ExplicitFastTcg = KevlarGlobal::FastTcgExplicitOn;
+        Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
+        Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
+
+        const auto Sel = WhpDynLoad::ResolveBackendSelection(
+            ReqMode, Flags, WhpDynLoad::Probe(), /*WhpExecutionImplemented=*/false);
+        if (!Sel.Ok) {
+            fprintf(stderr, "%s\n", Sel.ErrorMessage.c_str());
+            Res.Status = ParseStatus::ExitError;
+            Res.ExitCode = 1;
+            return Res;
+        }
+        KevlarGlobal::FastTcgMode = Sel.EnableFastTcg;
     }
 
     return Res;

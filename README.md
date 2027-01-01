@@ -139,6 +139,9 @@ KEVLAR.exe <driver.sys> [options]
 | `--watch-drv-writes <lo>:<hi>` | Watch driver state writes within explicit hex/dec RVA range (`hi > lo`) |
 | `--test-unload` | Invoke `DriverObject->DriverUnload` after `DriverEntry` / replay |
 | `--fast-tcg` | Skip global `UC_HOOK_BLOCK` to enable TCG block chaining |
+| `--no-fast-tcg` | Disable TCG block chaining (even under `--backend auto`) |
+| `--backend <unicorn\|auto\|whp>` | Select CPU backend (`unicorn` default; `auto` probes WHP and falls back cleanly with auto-`--fast-tcg`; `whp` fails fast if unavailable or incompatible) |
+| `--whp-check` | Dynamically probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable) |
 | `--afl-bitmap <file>` | Write 65,536-byte AFL++ edge coverage bitmap |
 | `--coverage-out <file>` | Write sorted edge coverage TSV (`from`, `to`, `hits`) |
 | `--coverage-base <file>` | Load baseline coverage TSV and report `new_edges` |

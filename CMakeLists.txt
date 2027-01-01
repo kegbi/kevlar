@@ -63,6 +63,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/unicorn_engine.cpp
     KEVLAR/core/exec/unicorn_engine_cpu_setup.cpp
     KEVLAR/core/exec/unicorn_engine_util.cpp
+    KEVLAR/core/exec/whp_dynload.cpp
     KEVLAR/core/exec/emulation_loop.cpp
     KEVLAR/core/exec/timing_spoof.cpp
     KEVLAR/core/exec/module_mapper.cpp
@@ -341,6 +342,7 @@ endif()
 
 add_executable(kevlar_cpp_unit_tests
     tests/cpp/test_kevlar_unit.cpp
+    KEVLAR/core/exec/whp_dynload.cpp
     KEVLAR/host/config/mini_json.cpp
     KEVLAR/core/io/ioctl_framing_xxtea.cpp
     KEVLAR/core/runtime/subsystem_registry.cpp

@@ -77,6 +77,16 @@ struct BbRingEntry { uint64_t Rip = 0, Rva = 0; uint32_t Size = 0; };
 struct KstructAccessRecord { std::string StructName; uint64_t Offset = 0; uint32_t Size = 0; bool IsWrite = false; uint64_t Count = 0, LastValue = 0, FirstCallerRva = 0; };
 struct MmCopyRecord { bool IsPhysical = false; uint64_t SourceAddr = 0, TargetAddr = 0, Size = 0, BytesTransferred = 0, CallerRva = 0; uint32_t Status = 0; };
 
+struct BackendTelemetry {
+    std::string Requested = "unicorn";
+    std::string Active = "unicorn";
+    bool WhpAvailable = false;
+    std::string WhpProbeReason = "not_probed";
+    std::string FallbackReason;
+    bool FastTcg = false;
+    uint64_t Switches = 0;
+};
+
 struct IoctlReplayRecord {
     std::string Op, OutputHeadHex, OutputFullHex;
     uint32_t IoctlCode = 0, Status = 0, OutputU32 = 0, ActionType = 0, Rights = 0;
@@ -146,6 +156,7 @@ struct State {
     std::array<uint64_t, 18> FinalRegs{};
     std::unordered_map<KstructKey, KstructAccessRecord, KstructKeyHash, KstructKeyEq> KstructAccesses;
     std::vector<MmCopyRecord> MmCopyRecords;
+    BackendTelemetry Backend;
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -187,6 +198,8 @@ void RecordBbBatch(const BbRingEntry* Entries, size_t Count, uint32_t Capacity);
 void RecordFinalRegs(const std::array<uint64_t, 18>& Regs);
 void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size, bool IsWrite, uint64_t Value, uint64_t CallerRva);
 void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAddr, uint64_t Size, uint64_t BytesTransferred, uint32_t Status, uint64_t CallerRva);
+void SetBackendInfo(const BackendTelemetry& Info);
+void IncrementBackendSwitches();
 
 namespace detail {
 std::string JsonEscape(const std::string& In);

@@ -37,6 +37,18 @@ void RecordMmCopyMemory(
     });
 }
 
+void SetBackendInfo(const BackendTelemetry& Info) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.Backend = Info;
+}
+
+void IncrementBackendSwitches() {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.Backend.Switches++;
+}
+
 namespace detail {
 
 void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
@@ -69,6 +81,15 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
             << (I + 1 < S.MmCopyRecords.size() ? "," : "") << "\n";
     }
     Out << "  ]";
+    Out << ",\n  \"backend\": {\n";
+    Out << "    \"requested\": \"" << JsonEscape(S.Backend.Requested) << "\",\n";
+    Out << "    \"active\": \"" << JsonEscape(S.Backend.Active) << "\",\n";
+    Out << "    \"whp_available\": " << (S.Backend.WhpAvailable ? "true" : "false") << ",\n";
+    Out << "    \"whp_probe_reason\": \"" << JsonEscape(S.Backend.WhpProbeReason) << "\",\n";
+    Out << "    \"fallback_reason\": \"" << JsonEscape(S.Backend.FallbackReason) << "\",\n";
+    Out << "    \"fast_tcg\": " << (S.Backend.FastTcg ? "true" : "false") << ",\n";
+    Out << "    \"switches\": " << S.Backend.Switches << "\n";
+    Out << "  }";
 }
 
 } // namespace detail

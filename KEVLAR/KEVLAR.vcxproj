@@ -127,6 +127,7 @@
     <ClCompile Include="core\exec\unicorn_engine.cpp" />
     <ClCompile Include="core\exec\unicorn_engine_cpu_setup.cpp" />
     <ClCompile Include="core\exec\unicorn_engine_util.cpp" />
+    <ClCompile Include="core\exec\whp_dynload.cpp" />
     <ClCompile Include="core\exec\emulation_loop.cpp">
       <ExceptionHandling>Async</ExceptionHandling>
     </ClCompile>
@@ -324,6 +325,7 @@
   <ItemGroup>
     <ClInclude Include="core\exec\unicorn_engine.h" />
     <ClInclude Include="core\exec\unicorn_engine_internal.h" />
+    <ClInclude Include="core\exec\whp_dynload.h" />
     <ClInclude Include="core\exec\x64_regs.h" />
     <ClInclude Include="core\exec\instruction_emulator.h" />
     <ClInclude Include="core\exec\insn_emulator_internal.h" />

@@ -84,9 +84,17 @@ static void RunFastTcgSliceMaintenance(
     uc_engine* Uc,
     uint64_t SliceRip,
     uint64_t& FastProtEpoch,
-    uint64_t& FastCr3OvEpoch)
+    uint64_t& FastCr3OvEpoch,
+    uint64_t& FastKstructEpoch)
 {
     GuestPageTables::FlushPendingWriteThrough(Uc);
+    if (!KevlarGlobal::ProfileKstructPath.empty()) {
+        const uint64_t CurKsEpoch = UnicornEmu::KstructWatchEpoch.load(std::memory_order_acquire);
+        if (FastKstructEpoch != CurKsEpoch) {
+            FastKstructEpoch = CurKsEpoch;
+            UnicornEmu::SyncKstructWatchesOnEngine(Uc);
+        }
+    }
     if (FastProtEpoch != UnicornMem::GetProtectionEpoch()) {
         UnicornMem::SyncEngineProtections(Uc, FastProtEpoch, SliceRip);
     }
@@ -111,10 +119,12 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
     static thread_local uc_engine* sLastFastUc = nullptr;
     static thread_local uint64_t sFastProtEpoch = 0;
     static thread_local uint64_t sFastCr3OvEpoch = 0;
+    static thread_local uint64_t sFastKstructEpoch = 0;
     if (sLastFastUc != Uc) {
         sLastFastUc = Uc;
         sFastProtEpoch = 0;
         sFastCr3OvEpoch = 0;
+        sFastKstructEpoch = 0;
     }
 
     __try {
@@ -223,7 +233,7 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
             uc_reg_read(Uc, UC_X86_REG_RIP, &SliceRip);
             UnicornEmu::LastObservedRip.store(SliceRip, std::memory_order_relaxed);
             if (SliceRip != SENTINEL_RET_ADDR) {
-                RunFastTcgSliceMaintenance(Uc, SliceRip, sFastProtEpoch, sFastCr3OvEpoch);
+                RunFastTcgSliceMaintenance(Uc, SliceRip, sFastProtEpoch, sFastCr3OvEpoch, sFastKstructEpoch);
                 CurrentEmuRip = SliceRip;
                 continue;
             }
