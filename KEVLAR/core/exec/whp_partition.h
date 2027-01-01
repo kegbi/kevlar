@@ -51,12 +51,18 @@ public:
     bool SupportsVpStateXsave() const noexcept { return SupportsVpStateXsave_; }
     bool SupportsLegacyXsave() const noexcept { return SupportsLegacyXsave_; }
     bool SupportsRdtscExit() const noexcept { return SupportsRdtscExit_; }
+    bool SupportsLbr() const noexcept { return SupportsLbr_; }
 
 private:
     WhpSharedPartition() = default;
     ~WhpSharedPartition();
 
-    bool ConfigureAndCreateVps(const WhpDynLoad::WhpProbeResult& ProbeRes, uint32_t RequestedVps, std::string& OutErr, bool EnableMsrActionList = true);
+    bool ConfigureAndCreateVps(
+        const WhpDynLoad::WhpProbeResult& ProbeRes,
+        uint32_t RequestedVps,
+        std::string& OutErr,
+        bool EnableMsrActionList = true,
+        bool EnablePerfmonLbr = true);
 
     mutable std::shared_mutex PartLock_;
     std::mutex VpLock_;
@@ -71,6 +77,7 @@ private:
     bool SupportsVpStateXsave_ = false;
     bool SupportsLegacyXsave_ = false;
     bool SupportsRdtscExit_ = false;
+    bool SupportsLbr_ = false;
     std::atomic<uint64_t> TlbEpoch_{ 0 };
     WhpGpaPageTableManager PtMgr_;
 };

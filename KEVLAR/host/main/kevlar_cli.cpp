@@ -161,6 +161,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --whp-insn-traps <auto|on|off>    WHP 0xCC trap policy (default: auto, integrity-safe)\n");
     fprintf(stdout, "  --whp-check                       Probe Windows Hypervisor Platform availability and exit\n");
     fprintf(stdout, "  --host-step-simd                  Opt-in native host CPU stepping for unhandled SIMD/BMI opcodes\n");
+    fprintf(stdout, "  --host-cpuid                      Pass host CPUID leaves through instead of hermetic synthetic CPU baseline\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
     fprintf(stdout, "  --coverage-out <file>             Write sorted edge coverage TSV (from, to, hits)\n");
     fprintf(stdout, "  --coverage-base <file>            Load baseline coverage TSV and report new edges\n");
@@ -238,6 +239,8 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                 KevlarGlobal::WhpInsnTrapsMode = KevlarBackend::InsnTrapPolicyName(Policy);
             } else if (Arg == "--host-step-simd") {
                 KevlarGlobal::HostStepSimdEnabled = true;
+            } else if (Arg == "--host-cpuid") {
+                KevlarGlobal::HostCpuidPassthrough = true;
             } else if (Arg == "--diag") {
                 UnicornEmu::DiagnosticHooksEnabled = true;
             } else if (Arg == "--no-seh") {

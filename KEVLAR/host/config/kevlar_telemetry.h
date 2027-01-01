@@ -139,6 +139,7 @@ struct State {
     bool DriverEntryCompleted = false, DriverUnloadExecuted = false, HasFinalRegs = false;
     uint64_t DriverUnloadAddr = 0;
     double ElapsedSeconds = 0.0;
+    double DriverEntryElapsedSeconds = 0.0;
     uint32_t SehCount = 0;
     std::atomic<uint32_t> AtomicSehCount{0};
     std::atomic<uint64_t> HostStepSimdCount{0};
@@ -189,6 +190,7 @@ void SetDriverUnloadInfo(uint64_t UnloadAddr, bool Executed);
 bool IsDriverUnloadExecuted();
 void SetMajorFunctions(const std::array<uint64_t, 28>& MajorFns);
 void SetRunOutcome(double ElapsedSeconds, const std::string& StopReason);
+void SetDriverEntryElapsedSeconds(double ElapsedSeconds);
 double GetElapsedSeconds();
 
 void RecordApi(const char* Name, uint64_t CallerRva, bool IsStub);

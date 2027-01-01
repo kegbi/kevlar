@@ -117,6 +117,7 @@ void Reset() {
     S.HasFinalRegs = false;
     S.DriverUnloadAddr = 0;
     S.ElapsedSeconds = 0.0;
+    S.DriverEntryElapsedSeconds = 0.0;
     S.SehCount = 0;
     S.AtomicSehCount.store(0, std::memory_order_relaxed);
     S.HostStepSimdCount.store(0, std::memory_order_relaxed);
@@ -248,6 +249,12 @@ void SetRunOutcome(double ElapsedSeconds, const std::string& StopReason) {
     std::lock_guard<std::mutex> G(S.Lock);
     S.ElapsedSeconds = ElapsedSeconds;
     S.StopReason = StopReason;
+}
+
+void SetDriverEntryElapsedSeconds(double ElapsedSeconds) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.DriverEntryElapsedSeconds = ElapsedSeconds;
 }
 
 double GetElapsedSeconds() {
@@ -648,6 +655,7 @@ bool WriteSummaryJson(const std::string& Path) {
     Out << "  \"driver_unload_executed\": " << (S.DriverUnloadExecuted ? "true" : "false") << ",\n";
     Out << "  \"stop_reason\": \"" << detail::JsonEscape(S.StopReason) << "\",\n";
     Out << "  \"elapsed_seconds\": " << S.ElapsedSeconds << ",\n";
+    Out << "  \"driver_entry_elapsed_seconds\": " << S.DriverEntryElapsedSeconds << ",\n";
     Out << "  \"total_blocks\": " << TotalBlocksVal << ",\n";
     Out << "  \"total_insns\": " << TotalInsnsVal << ",\n";
     Out << "  \"seh_count\": " << S.AtomicSehCount.load(std::memory_order_relaxed) << ",\n";

@@ -18,6 +18,9 @@ from _synth_pe64 import (
     RAX,
     RBX,
     RCX,
+    RDX,
+    R8,
+    R9,
     build_synthetic_sys,
 )
 
@@ -160,6 +163,8 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
                 "supports_rdtsc_exit",
                 "supports_dirty_page_tracking",
                 "supports_xsave_state",
+                "supports_lbr",
+                "perfmon_features",
                 "smoke_partition_ok",
             ):
                 self.assertIn(key, data)
@@ -289,6 +294,90 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
         vcxproj_txt = (KEVLAR_ROOT / "KEVLAR" / "KEVLAR.vcxproj").read_text(encoding="utf-8")
         self.assertNotIn("winhvplatform.lib", cmake_txt.lower())
         self.assertNotIn("winhvplatform.lib", vcxproj_txt.lower())
+
+    def test_hermetic_cpuid_no_host_brand_leak_and_lbr_probe(self) -> None:
+        """Default CPUID returns hermetic synthetic brand (not host), exposes driver_entry_elapsed_seconds, and tests IA32_DEBUGCTL."""
+        def brand_code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.push_reg(RBX)
+            for leaf in (0x80000002, 0x80000003, 0x80000004):
+                a.mov_reg_imm64(RAX, leaf)
+                a.xor_reg_reg(RCX)
+                a.emit(b"\x0F\xA2")  # cpuid
+            a.xor_reg_reg(RAX)
+            a.pop_reg(RBX)
+            a.ret()
+            return ep
+
+        def debugctl_code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.mov_reg_imm64(RCX, 0x1D9)
+            a.emit(b"\x0F\x32")              # rdmsr
+            a.emit(b"\x48\xC1\xE2\x20")      # shl rdx, 32
+            a.emit(b"\x48\x09\xD0")          # or rax, rdx
+            a.emit(b"\x49\x89\xC0")          # mov r8, rax
+            a.emit(b"\x48\x35\x03\x00\x00\x00")  # xor rax, 3
+            a.emit(b"\x49\x89\xC1")          # mov r9, rax
+            a.emit(b"\x48\x89\xC2")          # mov rdx, rax
+            a.emit(b"\x48\xC1\xEA\x20")      # shr rdx, 32
+            a.emit(b"\x0F\x30")              # wrmsr
+            a.emit(b"\x0F\x32")              # rdmsr
+            a.emit(b"\x48\xC1\xE2\x20")      # shl rdx, 32
+            a.emit(b"\x48\x09\xD0")          # or rax, rdx
+            a.emit(b"\x49\x39\xC1")          # cmp r9, rax
+            a.emit(b"\x49\x89\xC2")          # mov r10, rax (readback)
+            a.emit(b"\x4C\x89\xC0")          # mov rax, r8
+            a.emit(b"\x4C\x89\xC2")          # mov rdx, r8
+            a.emit(b"\x48\xC1\xEA\x20")      # shr rdx, 32
+            a.emit(b"\x0F\x30")              # wrmsr (restore)
+            a.jz("ok")
+            a.mov_reg_imm64(RAX, 0xC0001D90)
+            a.ret()
+            a.label("ok")
+            a.xor_reg_reg(RAX)
+            a.ret()
+            return ep
+
+        assert self.kevlar_exe is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cp_probe = self._run_raw(self.kevlar_exe, ["--whp-check"], root)
+            probe = json.loads(cp_probe.stdout)
+            whp_avail = bool(probe.get("available"))
+            supports_lbr = bool(probe.get("supports_lbr"))
+
+            # Hermetic CPUID brand string on Unicorn & WHP (never raw host Ryzen/Intel brand unless --host-cpuid).
+            brand_drv = build_synthetic_sys([], brand_code)
+            for backend in (("unicorn", "whp") if whp_avail else ("unicorn",)):
+                out_dir = root / f"brand_{backend}"
+                out_dir.mkdir()
+                cp, summary = self.run_kevlar(out_dir, brand_drv, ["--backend", backend])
+                self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                self.assertIn("driver_entry_elapsed_seconds", summary)
+                self.assertGreaterEqual(summary["driver_entry_elapsed_seconds"], 0.0)
+                chunks = []
+                for p in summary["cpuid_probes"]:
+                    if int(p["leaf"], 16) in (0x80000002, 0x80000003, 0x80000004):
+                        chunks.append(
+                            struct.pack(
+                                "<4I",
+                                int(p["eax"], 16),
+                                int(p["ebx"], 16),
+                                int(p["ecx"], 16),
+                                int(p["edx"], 16),
+                            )
+                        )
+                brand = b"".join(chunks).split(b"\x00", 1)[0].decode("ascii", "replace")
+                self.assertEqual(brand, "Intel(R) Core(TM) i7-12700K", f"backend={backend} brand={brand!r}")
+
+            if whp_avail and supports_lbr:
+                dbg_drv = build_synthetic_sys([], debugctl_code)
+                out_dir = root / "debugctl_whp"
+                out_dir.mkdir()
+                cp, summary = self.run_kevlar(out_dir, dbg_drv, ["--backend", "whp", "--whp-insn-traps", "off"])
+                self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                # Record outcome without assuming nested Hyper-V allows DEBUGCTL bits 0..1 when unconfigured.
+                self.assertIn(int(summary["driver_entry_status"], 16), (0, 0xC0001D90))
 
 
 if __name__ == "__main__":

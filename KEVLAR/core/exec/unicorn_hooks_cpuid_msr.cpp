@@ -11,6 +11,182 @@
 #include "host/config/kevlar_telemetry.h"
 #include <intrin.h>
 
+namespace {
+
+void FillBrandString(uint32_t Leaf32, const char* Brand, int CpuInfo[4]) {
+    char BrandBuf[49] = {};
+    if (Brand) {
+        size_t Len = strlen(Brand);
+        if (Len > 48) Len = 48;
+        memcpy(BrandBuf, Brand, Len);
+    }
+    const size_t Off = (Leaf32 == 0x80000002u) ? 0 : (Leaf32 == 0x80000003u ? 16 : 32);
+    memcpy(CpuInfo, BrandBuf + Off, 16);
+}
+
+void FillHermeticCpuidLeaf(
+    uint32_t Leaf32,
+    uint32_t SubLeaf32,
+    bool EffIsAmd,
+    uint32_t VirtCpuCount,
+    uint32_t CurrentCpuIdx,
+    int CpuInfo[4])
+{
+    CpuInfo[0] = 0;
+    CpuInfo[1] = 0;
+    CpuInfo[2] = 0;
+    CpuInfo[3] = 0;
+    const uint32_t ClampedLogical = (VirtCpuCount > 255u) ? 255u : VirtCpuCount;
+    const uint32_t Apic8 = CurrentCpuIdx & 0xFFu;
+
+    if (!EffIsAmd) {
+        // Hermetic synthetic Intel baseline (never exposes host CPU identity/stepping/caches).
+        switch (Leaf32) {
+        case 0x00u:
+            CpuInfo[0] = 0x20;
+            CpuInfo[1] = 0x756E6547; // "Genu"
+            CpuInfo[2] = 0x6C65746E; // "ntel"
+            CpuInfo[3] = 0x49656E69; // "ineI"
+            break;
+        case 0x01u:
+            CpuInfo[0] = 0x00090672; // Generic Alder Lake stepping
+            CpuInfo[1] = (int)((Apic8 << 24) | (ClampedLogical << 16) | (8u << 8));
+            CpuInfo[2] = (int)0x7FFAF3BFu; // SSE3..SSE4.2, AES, XSAVE, OSXSAVE, AVX, FMA, F16C, RDRAND; HV=0
+            CpuInfo[3] = (int)0xBFEBFBFFu;
+            break;
+        case 0x02u:
+            CpuInfo[0] = 0x00FEFF01;
+            CpuInfo[1] = 0x000000F0;
+            break;
+        case 0x04u:
+            if (SubLeaf32 == 0u) { CpuInfo[0] = 0x1C004121; CpuInfo[1] = 0x02C0003F; CpuInfo[2] = 0x0000003F; } // L1D 48K
+            else if (SubLeaf32 == 1u) { CpuInfo[0] = 0x1C004122; CpuInfo[1] = 0x01C0003F; CpuInfo[2] = 0x0000003F; } // L1I 32K
+            else if (SubLeaf32 == 2u) { CpuInfo[0] = 0x1C004143; CpuInfo[1] = 0x0240003F; CpuInfo[2] = 0x000007FF; } // L2 1.25M
+            else if (SubLeaf32 == 3u) { CpuInfo[0] = 0x1C03C163; CpuInfo[1] = 0x02C0003F; CpuInfo[2] = 0x00007FFF; } // L3 25M
+            break;
+        case 0x06u:
+            CpuInfo[0] = 0x00000004; // ARAT
+            CpuInfo[1] = 2;
+            CpuInfo[2] = 0x00000001; // APERF/MPERF
+            break;
+        case 0x07u:
+            if (SubLeaf32 == 0u) {
+                CpuInfo[0] = 0;
+                // Omit SMAP (bit 20) to stay coherent with CR4.SMAP=0.
+                CpuInfo[1] = (int)(0x029C67AFu & ~(1u << 20));
+            }
+            break;
+        case 0x14u:
+            if (SubLeaf32 == 0u) { CpuInfo[0] = 1; CpuInfo[1] = 0x0000000F; CpuInfo[2] = 0x00000006; }
+            else if (SubLeaf32 == 1u) { CpuInfo[0] = 0x02490002; }
+            break;
+        case 0x15u: {
+            const uint64_t TscHz = GetVirtualTscHz();
+            const uint32_t CrystalHz = 25000000u;
+            uint32_t Numer = (uint32_t)((TscHz * 2ULL) / (uint64_t)CrystalHz);
+            if (Numer < 20u) Numer = 240u;
+            CpuInfo[0] = 2; CpuInfo[1] = (int)Numer; CpuInfo[2] = (int)CrystalHz;
+            break;
+        }
+        case 0x16u: {
+            uint32_t BaseMhz = (uint32_t)(GetVirtualTscHz() / 1000000ULL);
+            if (BaseMhz < 500u) BaseMhz = 3000u;
+            CpuInfo[0] = (int)BaseMhz; CpuInfo[1] = (int)(BaseMhz + 1600u); CpuInfo[2] = 100;
+            break;
+        }
+        case 0x80000000u:
+            CpuInfo[0] = (int)0x80000008u;
+            break;
+        case 0x80000001u:
+            CpuInfo[2] = 0x00000121; // LAHF|LZCNT|PREFETCHW
+            CpuInfo[3] = 0x2C100800; // SYSCALL|NX|PDPE1GB|RDTSCP|LM
+            break;
+        case 0x80000002u:
+        case 0x80000003u:
+        case 0x80000004u:
+            FillBrandString(Leaf32, "Intel(R) Core(TM) i7-12700K", CpuInfo);
+            break;
+        case 0x80000006u:
+            CpuInfo[2] = 0x01006040;
+            break;
+        case 0x80000007u:
+            CpuInfo[3] = 0x00000100; // Invariant TSC
+            break;
+        case 0x80000008u:
+            CpuInfo[0] = 0x0000302E; // 46-bit phys / 48-bit virt
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    // Hermetic synthetic AMD baseline (used when profile requests AuthenticAMD without explicit leaves).
+    switch (Leaf32) {
+    case 0x00u:
+        CpuInfo[0] = 0x10;
+        CpuInfo[1] = 0x68747541; // "Auth"
+        CpuInfo[2] = 0x444D4163; // "cAMD"
+        CpuInfo[3] = 0x69746E65; // "enti"
+        break;
+    case 0x01u:
+        CpuInfo[0] = 0x00A20F10;
+        CpuInfo[1] = (int)((Apic8 << 24) | (ClampedLogical << 16) | (8u << 8));
+        CpuInfo[2] = (int)0x7ED8320Bu;
+        CpuInfo[3] = (int)0x178BFBFFu;
+        break;
+    case 0x06u:
+        CpuInfo[0] = 0x00000004;
+        CpuInfo[2] = 0x00000001;
+        break;
+    case 0x07u:
+        if (SubLeaf32 == 0u) {
+            // Omit SMAP (bit 20) to stay coherent with CR4.SMAP=0.
+            CpuInfo[1] = (int)(0x219C97A9u & ~(1u << 20));
+        }
+        break;
+    case 0x80000000u:
+        CpuInfo[0] = (int)0x8000001Eu;
+        CpuInfo[1] = 0x68747541;
+        CpuInfo[2] = 0x444D4163;
+        CpuInfo[3] = 0x69746E65;
+        break;
+    case 0x80000001u:
+        CpuInfo[0] = 0x00A20F10;
+        CpuInfo[2] = 0x00000723; // LAHF|CMP_LEGACY|ABM|SSE4A|PREFETCHW (SVM=0)
+        CpuInfo[3] = 0x2FD3FBFF; // NX|PDPE1GB|RDTSCP|LM
+        break;
+    case 0x80000002u:
+    case 0x80000003u:
+    case 0x80000004u:
+        FillBrandString(Leaf32, "AMD Ryzen 7 5800X 8-Core Processor", CpuInfo);
+        break;
+    case 0x80000005u:
+        CpuInfo[0] = (int)0xFF40FF40u;
+        CpuInfo[1] = (int)0xFF40FF40u;
+        CpuInfo[2] = (int)0x20080140u;
+        CpuInfo[3] = (int)0x20080140u;
+        break;
+    case 0x80000006u:
+        CpuInfo[0] = (int)0x20004200u;
+        CpuInfo[1] = (int)0x60004200u;
+        CpuInfo[2] = (int)0x02006140u;
+        CpuInfo[3] = (int)0x00809140u;
+        break;
+    case 0x80000007u:
+        CpuInfo[3] = 0x00000100;
+        break;
+    case 0x80000008u:
+        CpuInfo[0] = 0x00003030;
+        CpuInfo[2] = (int)(VirtCpuCount > 0 ? VirtCpuCount - 1u : 0u);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
 void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
     uint64_t Rax = 0, Rcx = 0, Rip = 0;
     uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
@@ -25,34 +201,47 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
                         Leaf32 == 0x17 || Leaf32 == 0x18 || Leaf32 == 0x1B || Leaf32 == 0x1D ||
                         Leaf32 == 0x1E || Leaf32 == 0x1F || Leaf32 == 0x8000001D ||
                         Leaf32 == 0x80000020 || Leaf32 == 0x80000026);
-    __cpuidex(CpuInfo, (int)Rax, UsesSubleaf ? (int)Rcx : 0);
+    const bool UseHostCpuid = KevlarGlobal::HostCpuidPassthrough;
+    if (UseHostCpuid) {
+        __cpuidex(CpuInfo, (int)Rax, UsesSubleaf ? (int)Rcx : 0);
+    }
     uint64_t DriverRva = Rip - DRIVER_BASE_UC;
 
-    static const std::string sHostVendor = []() {
-        int HostLeaf0[4] = { 0 };
-        __cpuid(HostLeaf0, 0);
-        char HostVendorBuf[13] = {};
-        memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
-        memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
-        memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
-        return std::string(HostVendorBuf, 12);
-    }();
-    static const uint32_t sHostMaxBasicLeaf = []() {
-        int HostLeaf0[4] = { 0 };
-        __cpuid(HostLeaf0, 0);
-        return (uint32_t)HostLeaf0[0];
-    }();
-    static const uint32_t sHostMaxExtLeaf = []() {
-        int HostExt0[4] = { 0 };
-        __cpuid(HostExt0, (int)0x80000000u);
-        return (uint32_t)HostExt0[0];
-    }();
-    const std::string& HostVendor = sHostVendor;
+    std::string HostVendorStorage;
+    uint32_t HostMaxBasicLeaf = 0x20u;
+    uint32_t HostMaxExtLeaf = 0x80000008u;
+    if (UseHostCpuid) {
+        static const std::string sHostVendor = []() {
+            int HostLeaf0[4] = { 0 };
+            __cpuid(HostLeaf0, 0);
+            char HostVendorBuf[13] = {};
+            memcpy(HostVendorBuf + 0, &HostLeaf0[1], 4);
+            memcpy(HostVendorBuf + 4, &HostLeaf0[3], 4);
+            memcpy(HostVendorBuf + 8, &HostLeaf0[2], 4);
+            return std::string(HostVendorBuf, 12);
+        }();
+        static const uint32_t sHostMaxBasicLeaf = []() {
+            int HostLeaf0[4] = { 0 };
+            __cpuid(HostLeaf0, 0);
+            return (uint32_t)HostLeaf0[0];
+        }();
+        static const uint32_t sHostMaxExtLeaf = []() {
+            int HostExt0[4] = { 0 };
+            __cpuid(HostExt0, (int)0x80000000u);
+            return (uint32_t)HostExt0[0];
+        }();
+        HostVendorStorage = sHostVendor;
+        HostMaxBasicLeaf = sHostMaxBasicLeaf;
+        HostMaxExtLeaf = sHostMaxExtLeaf;
+    } else {
+        HostVendorStorage = "GenuineIntel";
+    }
+    const std::string& HostVendor = HostVendorStorage;
     const bool HostIsIntel = (HostVendor == "GenuineIntel");
     const bool HostIsAmd = (HostVendor == "AuthenticAMD");
 
     const auto& Prof = KevlarTelemetry::GetProfileRef();
-    std::string_view EffVendor = HostVendor;
+    std::string_view EffVendor = UseHostCpuid ? std::string_view(HostVendor) : std::string_view("GenuineIntel");
     if (Prof.Loaded && Prof.CpuVendor.size() >= 12) {
         EffVendor = std::string_view(Prof.CpuVendor).substr(0, 12);
     } else if (IntelCpuSpoofEnabled) {
@@ -74,8 +263,14 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         }
     }
 
-    uint32_t MaxBasicLeaf = sHostMaxBasicLeaf;
-    uint32_t MaxExtLeaf = sHostMaxExtLeaf;
+    if (!UseHostCpuid) {
+        FillHermeticCpuidLeaf(Leaf32, SubLeaf32, EffIsAmd, VirtCpuCount, CurrentCpuIdx, CpuInfo);
+    }
+
+    const int PreCpuidInfo[4] = { CpuInfo[0], CpuInfo[1], CpuInfo[2], CpuInfo[3] };
+
+    uint32_t MaxBasicLeaf = UseHostCpuid ? HostMaxBasicLeaf : (EffIsAmd ? 0x10u : 0x20u);
+    uint32_t MaxExtLeaf = UseHostCpuid ? HostMaxExtLeaf : (EffIsAmd ? 0x8000001Eu : 0x80000008u);
     if (IntelCpuSpoofEnabled && (!Prof.Loaded || EffIsIntel)) {
         MaxBasicLeaf = 0x20u;
         MaxExtLeaf = 0x80000008u;
@@ -458,8 +653,10 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         DiagCenter::Instance().ResolveVaToModule(Rip, Ev.Base.ModuleBase, Ev.Base.ModuleRva, Ev.ModuleName, sizeof(Ev.ModuleName));
         Ev.Leaf = (uint32_t)Rax;
         Ev.SubLeaf = (uint32_t)Rcx;
-        int OrigCpuInfo[4] = {};
-        __cpuidex(OrigCpuInfo, (int)Rax, (int)Rcx);
+        int OrigCpuInfo[4] = { PreCpuidInfo[0], PreCpuidInfo[1], PreCpuidInfo[2], PreCpuidInfo[3] };
+        if (UseHostCpuid) {
+            __cpuidex(OrigCpuInfo, (int)Rax, (int)Rcx);
+        }
         Ev.PreEax = (uint32_t)OrigCpuInfo[0];
         Ev.PreEbx = (uint32_t)OrigCpuInfo[1];
         Ev.PreEcx = (uint32_t)OrigCpuInfo[2];

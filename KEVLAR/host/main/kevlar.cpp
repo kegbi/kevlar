@@ -632,6 +632,16 @@ int main(int Argc, char* Argv[]) {
         IoDispatchDriverReinitializationRoutines(EntrySucceeded);
     }
 
+    {
+        LARGE_INTEGER EntryEnd{};
+        QueryPerformanceCounter(&EntryEnd);
+        int64_t EntryPause = GetTotalHostPauseQpcTicks();
+        if (EntryPause < 0) EntryPause = 0;
+        int64_t ActiveEntryQpc = (EntryEnd.QuadPart - RunStart.QuadPart) - EntryPause;
+        if (ActiveEntryQpc < 0) ActiveEntryQpc = 0;
+        KevlarTelemetry::SetDriverEntryElapsedSeconds((double)ActiveEntryQpc / (double)RunFreq.QuadPart);
+    }
+
     if ((KevlarGlobal::LoadSnapshotDir.empty() || KevlarGlobal::ResumeSnapshot) && !KevlarGlobal::StopRequested) {
         Logger::Log("{MAG}Waiting for spawned threads...{RESET}\n");
         LARGE_INTEGER WaitStart;

@@ -218,6 +218,12 @@ void RunProbeLocked() {
         gProbe.XsaveFeatures = Cap.ProcessorXsaveFeatures.AsUINT64;
     }
 
+    Cap = {};
+    if (SUCCEEDED(gApi.GetCapability(WHvCapabilityCodeProcessorPerfmonFeatures, &Cap, sizeof(Cap), &Written))) {
+        gProbe.PerfmonFeatures = Cap.ProcessorPerfmonFeatures.AsUINT64;
+        gProbe.SupportsLbr = (Cap.ProcessorPerfmonFeatures.LbrSupport != 0);
+    }
+
     UINT32 PhysWidth = 0;
     if (SUCCEEDED(gApi.GetCapability(WHvCapabilityCodePhysicalAddressWidth, &PhysWidth, sizeof(PhysWidth), &Written))) {
         gProbe.PhysicalAddressWidth = PhysWidth;
@@ -335,6 +341,7 @@ std::string FormatProbeJson(const WhpProbeResult& R) {
     Out << "  \"exception_exit_bitmap\": \"" << HexU64(R.ExceptionExitBitmap) << "\",\n";
     Out << "  \"x64_msr_exit_bitmap\": \"" << HexU64(R.X64MsrExitBitmap) << "\",\n";
     Out << "  \"xsave_features\": \"" << HexU64(R.XsaveFeatures) << "\",\n";
+    Out << "  \"perfmon_features\": \"" << HexU64(R.PerfmonFeatures) << "\",\n";
     Out << "  \"processor_features_banks_count\": " << R.ProcessorFeaturesBanksCount << ",\n";
     Out << "  \"processor_features_bank0\": \"" << HexU64(R.ProcessorFeaturesBank0) << "\",\n";
     Out << "  \"processor_features_bank1\": \"" << HexU64(R.ProcessorFeaturesBank1) << "\",\n";
@@ -344,6 +351,7 @@ std::string FormatProbeJson(const WhpProbeResult& R) {
     Out << "  \"supports_rdtsc_exit\": " << (R.SupportsRdtscExit ? "true" : "false") << ",\n";
     Out << "  \"supports_dirty_page_tracking\": " << (R.SupportsDirtyPageTracking ? "true" : "false") << ",\n";
     Out << "  \"supports_xsave_state\": " << (R.SupportsXsaveState ? "true" : "false") << ",\n";
+    Out << "  \"supports_lbr\": " << (R.SupportsLbr ? "true" : "false") << ",\n";
     Out << "  \"smoke_partition_ok\": " << (R.SmokePartitionOk ? "true" : "false") << ",\n";
     Out << "  \"smoke_partition_hr\": \"" << HexU32((uint32_t)R.SmokePartitionHr) << "\"\n";
     Out << "}\n";

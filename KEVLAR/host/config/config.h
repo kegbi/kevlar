@@ -71,6 +71,7 @@ namespace KevlarGlobal {
     inline bool UseWhpBackend = false;
     inline bool WhpAllowFallbackToUnicorn = true;
     inline bool HostStepSimdEnabled = false;
+    inline bool HostCpuidPassthrough = false;
     inline uint32_t OverrideCpuCount = 0;
 
     struct PokeSpec {

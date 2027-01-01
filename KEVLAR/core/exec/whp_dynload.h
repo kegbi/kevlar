@@ -124,6 +124,7 @@ struct WhpProbeResult {
     uint64_t ExceptionExitBitmap = 0;
     uint64_t X64MsrExitBitmap = 0;
     uint64_t XsaveFeatures = 0;
+    uint64_t PerfmonFeatures = 0;
     uint32_t ProcessorFeaturesBanksCount = 0;
     uint64_t ProcessorFeaturesBank0 = 0;
     uint64_t ProcessorFeaturesBank1 = 0;
@@ -133,6 +134,7 @@ struct WhpProbeResult {
     bool SupportsRdtscExit = false;
     bool SupportsDirtyPageTracking = false;
     bool SupportsXsaveState = false;
+    bool SupportsLbr = false;
     bool SmokePartitionOk = false;
     int32_t SmokePartitionHr = 0;
     bool Available = false;

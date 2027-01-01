@@ -1,5 +1,6 @@
 #include "core/exec/whp_partition.h"
 
+#include "host/config/config.h"
 #include <Logger/Logger.h>
 
 #include <cstdio>
@@ -24,7 +25,8 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
     const WhpDynLoad::WhpProbeResult& ProbeRes,
     uint32_t RequestedVps,
     std::string& OutErr,
-    bool EnableMsrActionList)
+    bool EnableMsrActionList,
+    bool EnablePerfmonLbr)
 {
     HRESULT Hr = Api_.CreatePartition(&Part_);
     if (FAILED(Hr) || !Part_) {
@@ -111,19 +113,36 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         }
     }
 
+    bool AppliedPerfmonLbr = false;
+    if (EnablePerfmonLbr && ProbeRes.SupportsLbr) {
+        Prop = {};
+        Prop.ProcessorPerfmonFeatures.LbrSupport = 1;
+        Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeProcessorPerfmonFeatures, &Prop.ProcessorPerfmonFeatures, sizeof(Prop.ProcessorPerfmonFeatures));
+        if (SUCCEEDED(Hr)) {
+            AppliedPerfmonLbr = true;
+        } else {
+            Logger::Log("{YEL}[WHP] ProcessorPerfmonFeatures(LbrSupport) rejected hr=0x%08lX; continuing without LBR{RESET}\n", Hr);
+        }
+    }
+
     Hr = Api_.SetupPartition(Part_);
     if (FAILED(Hr)) {
         Api_.DeletePartition(Part_);
         Part_ = nullptr;
+        if (AppliedPerfmonLbr) {
+            Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with LbrSupport; retrying without it{RESET}\n", Hr);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, EnableMsrActionList, false);
+        }
         if (AppliedMsrActionList) {
             Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with MsrActionList; retrying without it{RESET}\n", Hr);
-            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, false);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, false, false);
         }
         char Buf[64] = {};
         std::snprintf(Buf, sizeof(Buf), "setup_partition_failed_0x%08lx", (unsigned long)Hr);
         OutErr = Buf;
         return false;
     }
+    SupportsLbr_ = AppliedPerfmonLbr;
 
     // Lazy VP creation: create only VP0 upfront; VP1..N are created on demand in AcquireVp.
     Hr = Api_.CreateVirtualProcessor(Part_, 0, 0);
@@ -155,8 +174,9 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         return false;
     }
     Api_ = *LoadedApi;
-    UseHwDirtyTracking_ = ProbeRes.SupportsDirtyPageTracking && Api_.QueryGpaRangeDirtyBitmap != nullptr;
-    EnableRxDirtyFallback_ = !UseHwDirtyTracking_;
+    const bool NeedDirtyTracking = !KevlarGlobal::ReplayIoctlJsonPath.empty();
+    UseHwDirtyTracking_ = NeedDirtyTracking && ProbeRes.SupportsDirtyPageTracking && Api_.QueryGpaRangeDirtyBitmap != nullptr;
+    EnableRxDirtyFallback_ = NeedDirtyTracking && !UseHwDirtyTracking_;
     SupportsVpStateXsave_ = ProbeRes.HasVpStateExports && Api_.GetVirtualProcessorState && Api_.SetVirtualProcessorState;
     SupportsLegacyXsave_ = ProbeRes.HasLegacyXsaveExports && Api_.GetVirtualProcessorXsaveState && Api_.SetVirtualProcessorXsaveState;
     SupportsRdtscExit_ = ProbeRes.SupportsRdtscExit;
@@ -207,8 +227,8 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         VpInUseMask_ = 0;
     }
     Initialized_ = true;
-    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d){RESET}\n",
-        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0);
+    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d, lbr=%d){RESET}\n",
+        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0, SupportsLbr_ ? 1 : 0);
     return true;
 }
 
