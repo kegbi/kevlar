@@ -63,6 +63,7 @@ namespace UnicornEmu {
     std::shared_mutex EngineLock;
     std::shared_mutex RegionsLock;
     std::atomic<uint64_t> RegionsEraseEpoch{ 1 };
+    std::atomic<uint64_t> RegionsMutationEpoch{ 1 };
     std::mutex UcMapLock;
     uint64_t VirtualTsc = 0;
     uint64_t TscIncrement = 50;
@@ -176,6 +177,7 @@ bool UnicornEmu::Initialize() {
     {
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.push_back({ SENTINEL_BASE_UC, SENTINEL_RANGE_SIZE, SentinelMemory, "SentinelRange", UC_PROT_ALL });
+        NotifyMappedRegionsMutated();
     }
 
     SetupHooks(PrimaryEngine);
@@ -203,6 +205,7 @@ bool UnicornEmu::Initialize() {
     {
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.push_back({ STACK_BASE_UC, STACK_SIZE_UC, StackHost, "Stack", UC_PROT_ALL });
+        NotifyMappedRegionsMutated();
     }
     UnicornMem::TrackExistingOwned(STACK_BASE_UC, StackHost, STACK_SIZE_UC, "PrimaryStack");
 
@@ -327,6 +330,7 @@ void UnicornEmu::Shutdown() {
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.clear();
         RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+        NotifyMappedRegionsMutated();
     }
     ClearEngineIrql(nullptr);
     ClearEngineMsrs(nullptr);

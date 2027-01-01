@@ -72,6 +72,7 @@ void UnicornEmu::SetupGdt(uc_engine* Uc) {
         }
 
         MappedRegions.push_back({ GDT_BASE_UC, 0x1000, GdtMemory, "GDT", UC_PROT_ALL });
+        NotifyMappedRegionsMutated();
         UnicornMem::TrackExisting(GDT_BASE_UC, GdtMemory, 0x1000, "GDT");
     }
 
@@ -389,6 +390,7 @@ void UnicornEmu::SetupIdt(uc_engine* Uc) {
         }
 
         MappedRegions.push_back({ IDT_BASE_UC, 0x1000, IdtMemory, "IDT", UC_PROT_ALL });
+        NotifyMappedRegionsMutated();
         UnicornMem::TrackExisting(IDT_BASE_UC, IdtMemory, 0x1000, "IDT");
     }
 

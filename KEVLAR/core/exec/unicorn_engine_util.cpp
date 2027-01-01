@@ -59,6 +59,7 @@ void DestroyPooledEngine(PooledCallbackEngine& P) {
                 }),
             UnicornEmu::MappedRegions.end());
         UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     if (P.StackBaseUc) UnicornMem::Untrack(P.StackBaseUc);
     if (P.CallKpcrUc) UnicornMem::Untrack(P.CallKpcrUc);
@@ -115,6 +116,7 @@ uint64_t UnicornEmu::MapRegion(uc_engine* Uc, uint64_t UcAddr, uint64_t Size, ui
     {
         std::unique_lock<std::shared_mutex> Guard(RegionsLock);
         MappedRegions.push_back({ UcAddr, AlignedSize, nullptr, std::string(Name), Perms });
+        NotifyMappedRegionsMutated();
     }
     Logger::Log("{BLU}MapRegion '%s': 0x%llx (size=0x%llx){RESET}\n", Name, UcAddr, AlignedSize);
     return UcAddr;
@@ -132,6 +134,7 @@ uint64_t UnicornEmu::MapRegionPtr(uc_engine* Uc, uint64_t UcAddr, uint64_t Size,
     {
         std::unique_lock<std::shared_mutex> Guard(RegionsLock);
         MappedRegions.push_back({ UcAddr, AlignedSize, HostPtr, std::string(Name), Perms });
+        NotifyMappedRegionsMutated();
     }
     Logger::Log("{BLU}MapRegionPtr '%s': 0x%llx -> host %p (size=0x%llx){RESET}\n", Name, UcAddr, HostPtr, AlignedSize);
     return UcAddr;
@@ -311,6 +314,7 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
             std::unique_lock<std::shared_mutex> RegGuard(RegionsLock);
             MappedRegions.push_back({ StackBaseUc, AlignedStackSize, StackHost, "CallStack", UC_PROT_ALL });
             MappedRegions.push_back({ CallKpcrUc, 0x10000, CallKpcr, "CallKPCR", UC_PROT_ALL });
+            NotifyMappedRegionsMutated();
         }
 
         CallUc = CreateEngine(kTransientTcgBufferSize);
@@ -324,6 +328,7 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
                         }),
                     MappedRegions.end());
                 RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+                NotifyMappedRegionsMutated();
             }
             UnicornMem::Untrack(StackBaseUc);
             UnicornMem::Untrack(CallKpcrUc);
@@ -657,6 +662,7 @@ UnicornEmu::GuestCallbackSession::~GuestCallbackSession() {
                     }),
                 MappedRegions.end());
             RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+            NotifyMappedRegionsMutated();
         }
         UnicornMem::Untrack(StackBaseUc);
         UnicornMem::Untrack(CallKpcrUc);

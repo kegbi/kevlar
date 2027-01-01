@@ -431,6 +431,7 @@ static ThreadContext* CreateThreadInternal(
         std::unique_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
         UnicornEmu::MappedRegions.push_back({ Ctx->StackBase, THREAD_STACK_SIZE_UC, StackHost, "ThreadStack", UC_PROT_ALL });
         UnicornEmu::MappedRegions.push_back({ ThreadKpcrAddr, 0x10000, PerThreadKpcr, "ThreadKPCR", UC_PROT_ALL });
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     if (UnicornEmu::PrimaryEngine && UnicornEmu::IsPrimaryEngineSafeOnCurrentThread()) {
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
@@ -447,6 +448,8 @@ static ThreadContext* CreateThreadInternal(
                         return R.UcBase == Ctx->StackBase || R.UcBase == ThreadKpcrAddr;
                     }),
                 UnicornEmu::MappedRegions.end());
+            UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+            UnicornEmu::NotifyMappedRegionsMutated();
         }
         UnicornMem::Untrack(Ctx->StackBase);
         UnicornMem::Untrack(ThreadKpcrAddr);
@@ -667,6 +670,8 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
                            (Ctx->KpcrUcAddr && R.UcBase == Ctx->KpcrUcAddr);
                 }),
             UnicornEmu::MappedRegions.end());
+        UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     if (Ctx->StackBase) {
         UnicornMem::Untrack(Ctx->StackBase);

@@ -125,23 +125,18 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         return false;
     }
 
-    uint32_t Created = 0;
-    for (uint32_t Vp = 0; Vp < RequestedVps; ++Vp) {
-        Hr = Api_.CreateVirtualProcessor(Part_, Vp, 0);
-        if (FAILED(Hr)) {
-            for (uint32_t D = 0; D < Created; ++D) {
-                if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, D);
-            }
-            Api_.DeletePartition(Part_);
-            Part_ = nullptr;
-            char Buf[64] = {};
-            std::snprintf(Buf, sizeof(Buf), "create_vp_%u_failed_0x%08lx", Vp, (unsigned long)Hr);
-            OutErr = Buf;
-            return false;
-        }
-        ++Created;
+    // Lazy VP creation: create only VP0 upfront; VP1..N are created on demand in AcquireVp.
+    Hr = Api_.CreateVirtualProcessor(Part_, 0, 0);
+    if (FAILED(Hr)) {
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        char Buf[64] = {};
+        std::snprintf(Buf, sizeof(Buf), "create_vp_0_failed_0x%08lx", (unsigned long)Hr);
+        OutErr = Buf;
+        return false;
     }
-    VpCount_ = Created;
+    VpCount_ = RequestedVps;
+    VpCreatedMask_ = 1u;
     return true;
 }
 
@@ -182,22 +177,28 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
     if (!PtMgr_.Initialize(Api_, Part_)) {
         if (OutErr) *OutErr = "pt_pool_init_failed";
         for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, Vp);
+            if ((VpCreatedMask_ & (1u << Vp)) != 0u && Api_.DeleteVirtualProcessor) {
+                Api_.DeleteVirtualProcessor(Part_, Vp);
+            }
         }
         Api_.DeletePartition(Part_);
         Part_ = nullptr;
         VpCount_ = 0;
+        VpCreatedMask_ = 0;
         return false;
     }
     if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
         if (OutErr) *OutErr = "sync_regions_failed";
         PtMgr_.Shutdown(&Api_, Part_);
         for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, Vp);
+            if ((VpCreatedMask_ & (1u << Vp)) != 0u && Api_.DeleteVirtualProcessor) {
+                Api_.DeleteVirtualProcessor(Part_, Vp);
+            }
         }
         Api_.DeletePartition(Part_);
         Part_ = nullptr;
         VpCount_ = 0;
+        VpCreatedMask_ = 0;
         return false;
     }
 
@@ -216,13 +217,15 @@ void WhpSharedPartition::Shutdown() {
     if (!Part_ && !Initialized_) return;
     if (Part_ && Api_.CancelRunVirtualProcessor) {
         for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+            if ((VpCreatedMask_ & (1u << Vp)) != 0u) {
+                Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+            }
         }
     }
     PtMgr_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
     if (Part_) {
         for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            if (Api_.DeleteVirtualProcessor) {
+            if ((VpCreatedMask_ & (1u << Vp)) != 0u && Api_.DeleteVirtualProcessor) {
                 Api_.DeleteVirtualProcessor(Part_, Vp);
             }
         }
@@ -236,33 +239,41 @@ void WhpSharedPartition::Shutdown() {
         VpInUseMask_ = 0;
     }
     VpCount_ = 0;
+    VpCreatedMask_ = 0;
     Initialized_ = false;
 }
 
 bool WhpSharedPartition::AcquireVp(uint32_t& OutVpIndex, bool PreferVp0) {
-    uint32_t Count = 0;
-    {
-        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
-        if (!Initialized_) return false;
-        Count = VpCount_;
-    }
+    // Hold PartLock_ before VpLock_ to match EnsureInitialized/Shutdown lock ordering.
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_) return false;
+    const uint32_t Count = VpCount_;
     std::lock_guard<std::mutex> VpGuard(VpLock_);
-    if (PreferVp0 && Count > 0 && (VpInUseMask_ & 1u) == 0u) {
-        VpInUseMask_ |= 1u;
-        OutVpIndex = 0u;
+    auto TryClaim = [&](uint32_t Vp) -> bool {
+        const uint32_t Bit = 1u << Vp;
+        if ((VpInUseMask_ & Bit) != 0u) return false;
+        if ((VpCreatedMask_ & Bit) == 0u) {
+            if (!Api_.CreateVirtualProcessor) return false;
+            const HRESULT Hr = Api_.CreateVirtualProcessor(Part_, Vp, 0);
+            if (FAILED(Hr)) {
+                Logger::Log("{YEL}[WHP] Lazy CreateVirtualProcessor(vp=%u) failed hr=0x%08lX{RESET}\n", Vp, Hr);
+                return false;
+            }
+            VpCreatedMask_ |= Bit;
+        }
+        VpInUseMask_ |= Bit;
+        OutVpIndex = Vp;
+        return true;
+    };
+    if (PreferVp0 && Count > 0 && TryClaim(0u)) {
         return true;
     }
     for (uint32_t Vp = 1u; Vp < Count; ++Vp) {
-        const uint32_t Bit = 1u << Vp;
-        if ((VpInUseMask_ & Bit) == 0u) {
-            VpInUseMask_ |= Bit;
-            OutVpIndex = Vp;
+        if (TryClaim(Vp)) {
             return true;
         }
     }
-    if (Count > 0 && (VpInUseMask_ & 1u) == 0u) {
-        VpInUseMask_ |= 1u;
-        OutVpIndex = 0u;
+    if (Count > 0 && TryClaim(0u)) {
         return true;
     }
     return false;
@@ -277,17 +288,23 @@ void WhpSharedPartition::ReleaseVp(uint32_t VpIndex) {
 void WhpSharedPartition::CancelVp(uint32_t VpIndex) {
     std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
     if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor || VpIndex >= VpCount_) return;
+    uint32_t Created = 0;
+    {
+        std::lock_guard<std::mutex> VpGuard(VpLock_);
+        Created = VpCreatedMask_;
+    }
+    if ((Created & (1u << VpIndex)) == 0u) return;
     Api_.CancelRunVirtualProcessor(Part_, VpIndex, 0);
 }
 
 void WhpSharedPartition::CancelAllVps() {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor) return;
     uint32_t ActiveMask = 0;
     {
         std::lock_guard<std::mutex> VpGuard(VpLock_);
-        ActiveMask = VpInUseMask_;
+        ActiveMask = VpInUseMask_ & VpCreatedMask_;
     }
-    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
-    if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor) return;
     for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
         if ((ActiveMask & (1u << Vp)) != 0u) {
             Api_.CancelRunVirtualProcessor(Part_, Vp, 0);

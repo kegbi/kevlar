@@ -191,6 +191,7 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                             std::unique_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
                             UnicornEmu::MappedRegions.push_back({ PeerStackBase, 0x20000, PeerStackHost, "IpiPeerStack", UC_PROT_ALL });
                             UnicornEmu::MappedRegions.push_back({ PeerKpcrBase, 0x10000, PeerKpcrHost, "IpiPeerKPCR", UC_PROT_ALL });
+                            UnicornEmu::NotifyMappedRegionsMutated();
                         }
 
                         PeerUc = UnicornEmu::CreateEngine();
@@ -216,6 +217,8 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                                             return R.UcBase == PeerStackBase || R.UcBase == PeerKpcrBase;
                                         }),
                                     UnicornEmu::MappedRegions.end());
+                                UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+                                UnicornEmu::NotifyMappedRegionsMutated();
                             }
                             UnicornMem::Untrack(PeerStackBase);
                             UnicornMem::Untrack(PeerKpcrBase);
@@ -299,6 +302,8 @@ ULONG_PTR h_KeIpiGenericCall(PVOID BroadcastFunction, ULONG_PTR Context) {
                             return R.UcBase == PeerStackBase || R.UcBase == PeerKpcrBase;
                         }),
                     UnicornEmu::MappedRegions.end());
+                UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+                UnicornEmu::NotifyMappedRegionsMutated();
             }
             UnicornMem::Untrack(PeerStackBase);
             UnicornMem::Untrack(PeerKpcrBase);

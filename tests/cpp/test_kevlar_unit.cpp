@@ -286,6 +286,11 @@ void TestWhpDynLoadAndBackendPolicy() {
     CHECK(Parsed.Contains("supports_xsave_state"));
     CHECK(Parsed.Contains("smoke_partition_ok"));
     CHECK(Parsed.GetString("reason") == P1.Reason);
+    if (P1.Available) {
+        const WhpProbeResult& P3 = ProbeWithSmokePartition();
+        CHECK(&P3 == &P1);
+        CHECK(P3.SmokePartitionOk);
+    }
 
     BackendMode Mode = BackendMode::Unicorn;
     CHECK(ParseBackendMode("unicorn", Mode) && Mode == BackendMode::Unicorn);

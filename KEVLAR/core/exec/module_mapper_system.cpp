@@ -95,6 +95,7 @@ uint64_t UnicornEmu::MapStubModule(const char* Name, uint64_t ClaimedImageSize) 
     {
         std::unique_lock<std::shared_mutex> RLock(RegionsLock);
         MappedRegions.push_back({ UcBase, StubSize, HostBuf, StubName, UC_PROT_ALL });
+        NotifyMappedRegionsMutated();
     }
     UnicornMem::TrackExistingOwnedVirtualAlloc(UcBase, HostBuf, StubSize, StubName.c_str());
 

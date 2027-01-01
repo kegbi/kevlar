@@ -10,6 +10,7 @@ namespace WhpDynLoad {
 namespace {
 
 std::once_flag gProbeOnce;
+std::once_flag gSmokeProbeOnce;
 WhpApi gApi{};
 WhpProbeResult gProbe{};
 
@@ -227,8 +228,21 @@ void RunProbeLocked() {
         gProbe.ProcessorClockFrequency = ProcClk;
     }
 
+    // Fast capability-only probe: skip creating a throwaway smoke partition on normal runs.
+    // Call ProbeWithSmokePartition() (used by --whp-check) to run the full smoke partition test.
+    gProbe.SmokePartitionOk = false;
+    gProbe.SmokePartitionHr = 0;
+    gProbe.Available = true;
+    gProbe.Reason = "ok";
+}
+
+void RunSmokePartitionLocked() {
+    if (!gProbe.Available || !gApi.CreatePartition || !gApi.SetPartitionProperty ||
+        !gApi.SetupPartition || !gApi.DeletePartition) {
+        return;
+    }
     WHV_PARTITION_HANDLE Part = nullptr;
-    Hr = gApi.CreatePartition(&Part);
+    HRESULT Hr = gApi.CreatePartition(&Part);
     if (FAILED(Hr) || !Part) {
         gProbe.SmokePartitionOk = false;
         gProbe.SmokePartitionHr = (int32_t)Hr;
@@ -288,6 +302,12 @@ void RunProbeLocked() {
 
 const WhpProbeResult& Probe() {
     std::call_once(gProbeOnce, RunProbeLocked);
+    return gProbe;
+}
+
+const WhpProbeResult& ProbeWithSmokePartition() {
+    (void)Probe();
+    std::call_once(gSmokeProbeOnce, RunSmokePartitionLocked);
     return gProbe;
 }
 

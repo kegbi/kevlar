@@ -179,6 +179,7 @@ struct BackendSelection {
 };
 
 const WhpProbeResult& Probe();
+const WhpProbeResult& ProbeWithSmokePartition();
 const WhpApi* GetApi();
 std::string FormatProbeJson(const WhpProbeResult& R);
 

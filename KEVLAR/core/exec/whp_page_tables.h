@@ -3,6 +3,7 @@
 #include "core/exec/whp_dynload.h"
 #include "core/memory/dirty_page_tracker.h"
 
+#include <atomic>
 #include <cstdint>
 #include <shared_mutex>
 #include <unordered_map>
@@ -96,6 +97,8 @@ private:
     uint64_t AllocPtFrame();
     uint64_t* PtFramePtr(uint64_t FrameGpa) const noexcept;
     bool TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte = nullptr) const;
+    bool SplitLargePdeLocked(uint64_t PageVa);
+    bool Map2mPde(uint64_t LargeVa, uint64_t LargeGpa, uint32_t UcPerms, bool ForceRo = false);
     bool Map4kPte(uint64_t PageVa, uint64_t PageGpa, uint32_t UcPerms, bool ForceNonExec = false, bool ForceRo = false);
     void Unmap4kPte(uint64_t PageVa);
     static uint32_t ComputeGpaFlags(
@@ -113,7 +116,8 @@ private:
     uint64_t MaxPtFrames_ = kWhpPtPoolSizeBytes / 0x1000ULL;
     uint64_t NextGuestGpa_ = kWhpGuestRamBaseGpa;
     uint64_t LastProtEpoch_ = 0;
-    uint64_t LastEraseEpoch_ = 0;
+    std::atomic<uint64_t> LastEraseEpoch_{ 0 };
+    std::atomic<uint64_t> LastMutationEpoch_{ 0 };
     bool UseHwDirtyTracking_ = false;
     bool EnableRxDirtyFallback_ = false;
     std::unordered_map<uint64_t, MappedRegionEntry> ActiveRegions_;

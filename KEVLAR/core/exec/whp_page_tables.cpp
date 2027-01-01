@@ -15,10 +15,14 @@ namespace {
 
 constexpr uint64_t kPageSize = 0x1000ULL;
 constexpr uint64_t kPageMask = ~0xFFFULL;
+constexpr uint64_t kLargePageSize = 0x200000ULL;
+constexpr uint64_t kLargePageMask = ~0x1FFFFFULL;
 constexpr uint64_t kPteAddrMask = 0x000FFFFFFFFFF000ULL;
+constexpr uint64_t kLargePageAddrMask = 0x000FFFFFFFE00000ULL;
 constexpr uint64_t kPtePresent  = (1ULL << 0);
 constexpr uint64_t kPteWritable = (1ULL << 1);
 constexpr uint64_t kPteUser     = (1ULL << 2);
+constexpr uint64_t kPtePs       = (1ULL << 7);
 constexpr uint64_t kPteNx       = (1ULL << 63);
 
 inline uint64_t AlignDown4K(uint64_t V) noexcept { return V & kPageMask; }
@@ -65,7 +69,8 @@ bool WhpGpaPageTableManager::Initialize(const WhpDynLoad::WhpApi& Api, WHV_PARTI
     NextPtFrame_ = 1;
     NextGuestGpa_ = kWhpGuestRamBaseGpa;
     LastProtEpoch_ = 0;
-    LastEraseEpoch_ = 0;
+    LastEraseEpoch_.store(0, std::memory_order_release);
+    LastMutationEpoch_.store(0, std::memory_order_release);
 
     const WHV_MAP_GPA_RANGE_FLAGS Flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
     const HRESULT Hr = Api.MapGpaRange(Part, PtPool_, kWhpPtPoolBaseGpa, kWhpPtPoolSizeBytes, Flags);
@@ -99,6 +104,9 @@ void WhpGpaPageTableManager::Shutdown(const WhpDynLoad::WhpApi* Api, WHV_PARTITI
     }
     NextPtFrame_ = 1;
     NextGuestGpa_ = kWhpGuestRamBaseGpa;
+    LastProtEpoch_ = 0;
+    LastEraseEpoch_.store(0, std::memory_order_release);
+    LastMutationEpoch_.store(0, std::memory_order_release);
 }
 
 uint64_t WhpGpaPageTableManager::AllocPtFrame() {
@@ -119,6 +127,74 @@ uint64_t* WhpGpaPageTableManager::PtFramePtr(uint64_t FrameGpa) const noexcept {
     return reinterpret_cast<uint64_t*>(PtPool_ + (FrameGpa - kWhpPtPoolBaseGpa));
 }
 
+bool WhpGpaPageTableManager::SplitLargePdeLocked(uint64_t PageVa) {
+    if (!PtPool_) return false;
+    uint64_t* Pml4 = PtFramePtr(kWhpPtPoolBaseGpa);
+    const size_t I4 = static_cast<size_t>((PageVa >> 39) & 0x1FFULL);
+    if (!(Pml4[I4] & kPtePresent)) return true;
+    uint64_t* Pdpt = PtFramePtr(Pml4[I4] & kPteAddrMask);
+    const size_t I3 = static_cast<size_t>((PageVa >> 30) & 0x1FFULL);
+    if (!Pdpt || !(Pdpt[I3] & kPtePresent)) return true;
+    uint64_t* Pd = PtFramePtr(Pdpt[I3] & kPteAddrMask);
+    const size_t I2 = static_cast<size_t>((PageVa >> 21) & 0x1FFULL);
+    if (!Pd || !(Pd[I2] & kPtePresent) || !(Pd[I2] & kPtePs)) return true;
+
+    const uint64_t OldPde = Pd[I2];
+    const uint64_t BaseGpa = OldPde & kLargePageAddrMask;
+    const uint64_t PreservedFlags = OldPde & (kPtePresent | kPteWritable | kPteUser | kPteNx);
+    const uint64_t NewPtGpa = AllocPtFrame();
+    if (!NewPtGpa) return false;
+    uint64_t* NewPt = PtFramePtr(NewPtGpa);
+    for (uint64_t I = 0; I < 512ULL; ++I) {
+        NewPt[I] = (BaseGpa + (I << 12)) | PreservedFlags;
+    }
+    const bool User = (OldPde & kPteUser) != 0;
+    Pd[I2] = NewPtGpa | kPtePresent | kPteWritable | (User ? kPteUser : 0ULL);
+    return true;
+}
+
+bool WhpGpaPageTableManager::Map2mPde(uint64_t LargeVa, uint64_t LargeGpa, uint32_t UcPerms, bool ForceRo) {
+    if (!PtPool_) return false;
+    const bool User = IsUserVa(LargeVa);
+    const uint64_t DirFlags = kPtePresent | kPteWritable | (User ? kPteUser : 0ULL);
+
+    uint64_t* Pml4 = PtFramePtr(kWhpPtPoolBaseGpa);
+    const size_t I4 = static_cast<size_t>((LargeVa >> 39) & 0x1FFULL);
+    const size_t I3 = static_cast<size_t>((LargeVa >> 30) & 0x1FFULL);
+    const size_t I2 = static_cast<size_t>((LargeVa >> 21) & 0x1FFULL);
+
+    if (!(Pml4[I4] & kPtePresent)) {
+        const uint64_t Next = AllocPtFrame();
+        if (!Next) return false;
+        Pml4[I4] = Next | DirFlags;
+    } else if (User) {
+        Pml4[I4] |= kPteUser;
+    }
+    uint64_t* Pdpt = PtFramePtr(Pml4[I4] & kPteAddrMask);
+    if (!Pdpt) return false;
+    if (!(Pdpt[I3] & kPtePresent)) {
+        const uint64_t Next = AllocPtFrame();
+        if (!Next) return false;
+        Pdpt[I3] = Next | DirFlags;
+    } else if (User) {
+        Pdpt[I3] |= kPteUser;
+    }
+    uint64_t* Pd = PtFramePtr(Pdpt[I3] & kPteAddrMask);
+    if (!Pd) return false;
+
+    const bool CanRead = (UcPerms & UC_PROT_READ) != 0 || ForceRo;
+    if (!CanRead && (UcPerms & (UC_PROT_WRITE | UC_PROT_EXEC)) == 0) {
+        Pd[I2] = 0;
+        return true;
+    }
+    uint64_t Entry = (LargeGpa & kLargePageAddrMask) | kPtePresent | kPtePs;
+    if (User) Entry |= kPteUser;
+    if (!ForceRo && (UcPerms & UC_PROT_WRITE) != 0) Entry |= kPteWritable;
+    if ((UcPerms & UC_PROT_EXEC) == 0) Entry |= kPteNx;
+    Pd[I2] = Entry;
+    return true;
+}
+
 bool WhpGpaPageTableManager::Map4kPte(
     uint64_t PageVa,
     uint64_t PageGpa,
@@ -127,6 +203,7 @@ bool WhpGpaPageTableManager::Map4kPte(
     bool ForceRo)
 {
     if (!PtPool_) return false;
+    if (!SplitLargePdeLocked(PageVa)) return false;
     const bool User = IsUserVa(PageVa);
     const uint64_t DirFlags = kPtePresent | kPteWritable | (User ? kPteUser : 0ULL);
 
@@ -195,6 +272,9 @@ void WhpGpaPageTableManager::Unmap4kPte(uint64_t PageVa) {
     uint64_t* Pd = PtFramePtr(Pdpt[I3] & kPteAddrMask);
     const size_t I2 = static_cast<size_t>((PageVa >> 21) & 0x1FFULL);
     if (!Pd || !(Pd[I2] & kPtePresent)) return;
+    if (Pd[I2] & kPtePs) {
+        if (!SplitLargePdeLocked(PageVa)) return;
+    }
     uint64_t* Pt = PtFramePtr(Pd[I2] & kPteAddrMask);
     const size_t I1 = static_cast<size_t>((PageVa >> 12) & 0x1FFULL);
     if (Pt) Pt[I1] = 0;
@@ -242,6 +322,16 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
 {
     if (OutPtesInvalidated) *OutPtesInvalidated = false;
     if (!Part || !Api.MapGpaRange) return false;
+
+    // Fast-skip when neither MappedRegions mutations nor erases occurred since last sync.
+    const uint64_t CurMutEpoch = UnicornEmu::RegionsMutationEpoch.load(std::memory_order_acquire);
+    const uint64_t CurEraseEpoch = UnicornEmu::RegionsEraseEpoch.load(std::memory_order_acquire);
+    if (PtPool_ &&
+        CurMutEpoch == LastMutationEpoch_.load(std::memory_order_acquire) &&
+        CurEraseEpoch == LastEraseEpoch_.load(std::memory_order_acquire)) {
+        return true;
+    }
+
     std::vector<MemoryRegion> Snapshot;
     {
         std::shared_lock<std::shared_mutex> Guard(UnicornEmu::RegionsLock);
@@ -254,8 +344,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     EnableRxDirtyFallback_ = EnableRxDirtyFallback;
     bool Invalidated = false;
 
-    const uint64_t CurEraseEpoch = UnicornEmu::RegionsEraseEpoch.load(std::memory_order_acquire);
-    if (CurEraseEpoch != LastEraseEpoch_) {
+    if (CurEraseEpoch != LastEraseEpoch_.load(std::memory_order_acquire)) {
         std::unordered_set<uint64_t> LiveBases;
         LiveBases.reserve(Snapshot.size());
         for (const auto& R : Snapshot) {
@@ -277,7 +366,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
                 ++It;
             }
         }
-        LastEraseEpoch_ = CurEraseEpoch;
+        LastEraseEpoch_.store(CurEraseEpoch, std::memory_order_release);
     }
 
     const bool HasProtOverrides = UnicornMem::HasProtectionOverrides();
@@ -320,6 +409,9 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
         if (AliasIt != HostPtrToGpa_.end() && !IsInterceptExec && !IsReadOnly) {
             GpaBase = AliasIt->second;
         } else {
+            if (Size >= kLargePageSize && !IsInterceptExec && !IsReadOnly) {
+                NextGuestGpa_ = (NextGuestGpa_ + (kLargePageSize - 1ULL)) & kLargePageMask;
+            }
             GpaBase = NextGuestGpa_;
             NextGuestGpa_ += Size + kPageSize; // 4 KB guard gap between GPA ranges
             HRESULT Hr = Api.MapGpaRange(
@@ -342,12 +434,24 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
             }
         }
 
-        for (uint64_t Off = 0; Off < Size; Off += kPageSize) {
+        for (uint64_t Off = 0; Off < Size; ) {
             const uint64_t PageVa = Base + Off;
+            if (!IsInterceptExec && !IsReadOnly && !HasProtOverrides &&
+                (PageVa & (kLargePageSize - 1ULL)) == 0 &&
+                ((GpaBase + Off) & (kLargePageSize - 1ULL)) == 0 &&
+                (Size - Off) >= kLargePageSize &&
+                !IsReadOnlyKusdGva(PageVa) &&
+                !(PageVa <= KUSD_BASE_UC && PageVa + kLargePageSize > KUSD_BASE_UC) &&
+                !(PageVa <= KUSD_USER_BASE_UC && PageVa + kLargePageSize > KUSD_USER_BASE_UC)) {
+                Map2mPde(PageVa, GpaBase + Off, R.Perms, false);
+                Off += kLargePageSize;
+                continue;
+            }
             const uint32_t PagePerms = HasProtOverrides
                 ? UnicornMem::GetPageProtection(PageVa, R.Perms)
                 : R.Perms;
             Map4kPte(PageVa, GpaBase + Off, PagePerms, /*ForceNonExec=*/false, IsReadOnly || IsReadOnlyKusdGva(PageVa));
+            Off += kPageSize;
         }
 
         MappedRegionEntry Entry{};
@@ -364,26 +468,43 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
         ActiveRegions_[Base] = Entry;
     }
 
+    LastMutationEpoch_.store(CurMutEpoch, std::memory_order_release);
     if (OutPtesInvalidated) *OutPtesInvalidated = Invalidated;
     return true;
 }
 
 bool WhpGpaPageTableManager::RefreshProtections() {
-    std::unique_lock<std::shared_mutex> Lock(Mu_);
-    if (!PtPool_) return false;
-    const uint64_t CurEpoch = UnicornMem::GetProtectionEpoch();
-    if (CurEpoch == LastProtEpoch_) return false;
-    LastProtEpoch_ = CurEpoch;
-
-    for (const auto& [Base, Entry] : ActiveRegions_) {
-        (void)Base;
-        for (uint64_t Off = 0; Off < Entry.Size; Off += kPageSize) {
-            const uint64_t PageVa = Entry.UcBase + Off;
-            const uint32_t PagePerms = UnicornMem::GetPageProtection(PageVa, Entry.BasePerms);
-            Map4kPte(PageVa, Entry.GpaBase + Off, PagePerms, false, Entry.IsReadOnly || IsReadOnlyKusdGva(PageVa));
+    std::vector<UnicornMem::ProtSpan> Spans;
+    bool NeedsFullRefresh = false;
+    {
+        std::unique_lock<std::shared_mutex> Lock(Mu_);
+        if (!PtPool_) return false;
+        if (!UnicornMem::CollectProtRangesSince(LastProtEpoch_, Spans, NeedsFullRefresh)) {
+            return false;
         }
+        if (NeedsFullRefresh) {
+            for (const auto& [Base, Entry] : ActiveRegions_) {
+                (void)Base;
+                for (uint64_t Off = 0; Off < Entry.Size; Off += kPageSize) {
+                    const uint64_t PageVa = Entry.UcBase + Off;
+                    const uint32_t PagePerms = UnicornMem::GetPageProtection(PageVa, Entry.BasePerms);
+                    Map4kPte(PageVa, Entry.GpaBase + Off, PagePerms, false, Entry.IsReadOnly || IsReadOnlyKusdGva(PageVa));
+                }
+            }
+            return true;
+        }
+        bool AnyUpdated = false;
+        for (const auto& S : Spans) {
+            for (uint64_t PageVa = AlignDown4K(S.Start); PageVa < S.End; PageVa += kPageSize) {
+                uint64_t Gpa = 0;
+                if (TranslateGvaLocked(PageVa, Gpa)) {
+                    Map4kPte(PageVa, Gpa & kPageMask, S.Perms, false, IsReadOnlyKusdGva(PageVa));
+                    AnyUpdated = true;
+                }
+            }
+        }
+        return AnyUpdated;
     }
-    return true;
 }
 
 bool WhpGpaPageTableManager::ApplyPageOverride(
@@ -451,6 +572,11 @@ bool WhpGpaPageTableManager::TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, 
     uint64_t* Pd = PtFramePtr(Pdpt[I3] & kPteAddrMask);
     const size_t I2 = static_cast<size_t>((Gva >> 21) & 0x1FFULL);
     if (!Pd || !(Pd[I2] & kPtePresent)) return false;
+    if (Pd[I2] & kPtePs) {
+        if (OutPte) *OutPte = Pd[I2];
+        OutGpa = (Pd[I2] & kLargePageAddrMask) | (Gva & (kLargePageSize - 1ULL));
+        return true;
+    }
     uint64_t* Pt = PtFramePtr(Pd[I2] & kPteAddrMask);
     const size_t I1 = static_cast<size_t>((Gva >> 12) & 0x1FFULL);
     if (!Pt || !(Pt[I1] & kPtePresent)) return false;

@@ -195,7 +195,7 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             return Res;
         }
         if (Arg == "--whp-check") {
-            const auto& ProbeRes = WhpDynLoad::Probe();
+            const auto& ProbeRes = WhpDynLoad::ProbeWithSmokePartition();
             fprintf(stdout, "%s", WhpDynLoad::FormatProbeJson(ProbeRes).c_str());
             Res.Status = ParseStatus::ExitOk;
             Res.ExitCode = ProbeRes.Available ? 0 : 2;

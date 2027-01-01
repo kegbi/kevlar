@@ -90,10 +90,15 @@ void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_
     }
     {
         std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
+        bool AnyUpdated = false;
         for (auto& R : UnicornEmu::MappedRegions) {
-            if (R.UcBase >= Start && (R.UcBase + R.Size) <= End) {
+            if (R.UcBase >= Start && (R.UcBase + R.Size) <= End && R.Perms != Perms) {
                 R.Perms = Perms;
+                AnyUpdated = true;
             }
+        }
+        if (AnyUpdated) {
+            UnicornEmu::NotifyMappedRegionsMutated();
         }
     }
 
@@ -202,6 +207,32 @@ void UnicornMem::ResetAllPageProtections() {
 
 uint64_t UnicornMem::GetProtectionEpoch() {
     return gProtEpoch.load(std::memory_order_acquire);
+}
+
+bool UnicornMem::CollectProtRangesSince(
+    uint64_t& InOutSeenEpoch,
+    std::vector<ProtSpan>& OutSpans,
+    bool& OutNeedsFullRefresh)
+{
+    OutSpans.clear();
+    OutNeedsFullRefresh = false;
+    std::shared_lock<std::shared_mutex> PLock(gProtLock);
+    const uint64_t TargetEpoch = gProtEpoch.load(std::memory_order_acquire);
+    if (TargetEpoch == InOutSeenEpoch) {
+        return false;
+    }
+    if (InOutSeenEpoch == 0 || TargetEpoch < InOutSeenEpoch) {
+        InOutSeenEpoch = TargetEpoch;
+        OutNeedsFullRefresh = true;
+        return true;
+    }
+    for (const auto& [Base, Info] : gProtRanges) {
+        if (Info.Epoch > InOutSeenEpoch) {
+            OutSpans.push_back({ Base, Base + Info.Size, Info.Perms });
+        }
+    }
+    InOutSeenEpoch = TargetEpoch;
+    return !OutSpans.empty();
 }
 
 bool UnicornMem::SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, uint64_t CurrentPc) {

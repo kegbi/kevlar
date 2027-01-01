@@ -267,6 +267,7 @@ uint64_t ProcessVmManager::MapAlias(void* HostBuf, uint64_t Size, bool UserMode,
     {
         std::unique_lock<std::shared_mutex> RLock(UnicornEmu::RegionsLock);
         UnicornEmu::MappedRegions.push_back({ AliasVa, AlignedSize, HostBuf, "IoOrMdlAlias", Perms });
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     if (Perms != UC_PROT_ALL) {
         UnicornMem::SetPageProtection(Uc, AliasVa, AlignedSize, Perms);
@@ -324,6 +325,7 @@ uint64_t ProcessVmManager::MapPagesAlias(const std::vector<void*>& HostPages, bo
         for (size_t I = 0; I < HostPages.size(); ++I) {
             UnicornEmu::MappedRegions.push_back({ AliasVa + ((uint64_t)I << 12), 0x1000, HostPages[I], "IoOrMdlAliasPage", Perms });
         }
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     if (Perms != UC_PROT_ALL) UnicornMem::SetPageProtection(Uc, AliasVa, AlignedSize, Perms);
     {
@@ -363,6 +365,8 @@ void ProcessVmManager::UnmapAlias(uint64_t AliasBase) {
                     return R.UcBase >= AlignedBase && R.UcBase < AlignedBase + Size;
                 }),
             UnicornEmu::MappedRegions.end());
+        UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+        UnicornEmu::NotifyMappedRegionsMutated();
     }
     UnicornMem::ClearPageProtection(AlignedBase, Size);
     auto UnmapOnEngine = [&](uc_engine* TargetUc) {

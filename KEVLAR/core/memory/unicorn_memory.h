@@ -63,6 +63,12 @@ void ClearPageProtection(uint64_t UcAddr, uint64_t Size, bool NotifyPt = true);
 bool HasProtectionOverrides();
 void ResetAllPageProtections();
 uint64_t GetProtectionEpoch();
+struct ProtSpan {
+    uint64_t Start = 0;
+    uint64_t End = 0;
+    uint32_t Perms = UC_PROT_ALL;
+};
+bool CollectProtRangesSince(uint64_t& InOutSeenEpoch, std::vector<ProtSpan>& OutSpans, bool& OutNeedsFullRefresh);
 bool SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, uint64_t CurrentPc = 0);
 void ApplyProtectionOverridesToNewEngine(uc_engine* Uc, uint64_t RegionBase, uint64_t RegionSize);
 void ExportPoolMetadata(std::ostream& Out, uint32_t& OutCount);

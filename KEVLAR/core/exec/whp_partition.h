@@ -61,6 +61,7 @@ private:
     WhpDynLoad::WhpApi Api_{};
     WHV_PARTITION_HANDLE Part_ = nullptr;
     uint32_t VpCount_ = 0;
+    uint32_t VpCreatedMask_ = 0;
     uint32_t VpInUseMask_ = 0;
     bool Initialized_ = false;
     bool UseHwDirtyTracking_ = false;

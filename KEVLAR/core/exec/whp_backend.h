@@ -107,6 +107,7 @@ private:
     uint64_t LocalTlbEpoch_ = 0;
     // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
     uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
+    uint16_t CachedMxCsrMask_ = 0xFFFFu;
     const std::atomic<bool>* ExternalStopFlag_ = nullptr;
     std::atomic<bool> StopRequested_{ false };
     std::string LastSwitchReason_;

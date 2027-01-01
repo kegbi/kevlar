@@ -119,6 +119,10 @@ void BuildSysModFuncCache();
 extern std::shared_mutex EngineLock;
 extern std::shared_mutex RegionsLock;
 extern std::atomic<uint64_t> RegionsEraseEpoch;
+extern std::atomic<uint64_t> RegionsMutationEpoch;
+inline void NotifyMappedRegionsMutated() noexcept {
+    RegionsMutationEpoch.fetch_add(1, std::memory_order_release);
+}
 extern uint64_t VirtualTsc;
 extern uint64_t TscIncrement;
 

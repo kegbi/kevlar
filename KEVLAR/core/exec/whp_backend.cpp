@@ -651,10 +651,11 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
         WHV_REGISTER_NAME MxName = WHvX64RegisterXmmControlStatus;
         WHV_REGISTER_VALUE MxVal{};
         if (GetVpRegs(&MxName, 1, &MxVal)) {
-            MxVal.XmmControlStatus.XmmStatusControl = State.MxCsr;
-            if (MxVal.XmmControlStatus.XmmStatusControlMask == 0) {
-                MxVal.XmmControlStatus.XmmStatusControlMask = 0xFFFFu;
+            if (MxVal.XmmControlStatus.XmmStatusControlMask != 0) {
+                CachedMxCsrMask_ = MxVal.XmmControlStatus.XmmStatusControlMask;
             }
+            MxVal.XmmControlStatus.XmmStatusControl = State.MxCsr;
+            MxVal.XmmControlStatus.XmmStatusControlMask = CachedMxCsrMask_;
             SetVpRegs(&MxName, 1, &MxVal);
         }
     }
@@ -725,74 +726,108 @@ bool WhpBackend::SyncCoreRegsFromShadow(bool SyncRip) {
 
 bool WhpBackend::SyncFullStateToShadow(uint64_t OverrideRip) const {
     if (!ShadowUc_) return false;
-    if (!SyncCoreRegsToShadow(OverrideRip)) return false;
-    static constexpr WHV_REGISTER_NAME kExtraNames[] = {
+    static constexpr WHV_REGISTER_NAME kFullNames[45] = {
+        WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRdx,
+        WHvX64RegisterRsi, WHvX64RegisterRdi, WHvX64RegisterRbp, WHvX64RegisterRsp,
+        WHvX64RegisterR8,  WHvX64RegisterR9,  WHvX64RegisterR10, WHvX64RegisterR11,
+        WHvX64RegisterR12, WHvX64RegisterR13, WHvX64RegisterR14, WHvX64RegisterR15,
+        WHvX64RegisterRip, WHvX64RegisterRflags, WHvX64RegisterCr8,
+        WHvX64RegisterGs,  WHvX64RegisterFs,  WHvX64RegisterCs,
         WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3,
         WHvX64RegisterDr6, WHvX64RegisterDr7, WHvX64RegisterXmmControlStatus,
+        WHvX64RegisterXmm0,  WHvX64RegisterXmm1,  WHvX64RegisterXmm2,  WHvX64RegisterXmm3,
+        WHvX64RegisterXmm4,  WHvX64RegisterXmm5,  WHvX64RegisterXmm6,  WHvX64RegisterXmm7,
+        WHvX64RegisterXmm8,  WHvX64RegisterXmm9,  WHvX64RegisterXmm10, WHvX64RegisterXmm11,
+        WHvX64RegisterXmm12, WHvX64RegisterXmm13, WHvX64RegisterXmm14, WHvX64RegisterXmm15,
     };
-    static constexpr int kExtraUcIds[] = {
+    static constexpr int kDrUcIds[6] = {
         UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
         UC_X86_REG_DR6, UC_X86_REG_DR7,
     };
-    WHV_REGISTER_VALUE ExtraVals[7]{};
-    if (GetVpRegs(kExtraNames, 7, ExtraVals)) {
-        for (size_t I = 0; I < 6; ++I) {
-            uint64_t V = ExtraVals[I].Reg64;
-            uc_reg_write(ShadowUc_, kExtraUcIds[I], &V);
-        }
-        uint32_t MxCsr = ExtraVals[6].XmmControlStatus.XmmStatusControl;
-        uc_reg_write(ShadowUc_, UC_X86_REG_MXCSR, &MxCsr);
+    WHV_REGISTER_VALUE Vals[45]{};
+    if (!GetVpRegs(kFullNames, 45, Vals)) return false;
+
+    for (size_t I = 0; I < 16; ++I) {
+        uint64_t V = Vals[I].Reg64;
+        uc_reg_write(ShadowUc_, MapGprToUc(I), &V);
     }
-    WHV_REGISTER_NAME XmmNames[16];
-    WHV_REGISTER_VALUE XmmVals[16]{};
-    for (size_t I = 0; I < 16; ++I) XmmNames[I] = MapXmmToWhp(I);
-    if (GetVpRegs(XmmNames, 16, XmmVals)) {
-        for (size_t I = 0; I < 16; ++I) {
-            uc_reg_write(ShadowUc_, UC_X86_REG_XMM0 + static_cast<int>(I), &XmmVals[I].Reg128);
-        }
+    uint64_t Rip = OverrideRip ? OverrideRip : Vals[16].Reg64;
+    uint64_t Rflags = Vals[17].Reg64;
+    uint64_t Cr8 = Vals[18].Reg64;
+    uint64_t GsBase = Vals[19].Segment.Base;
+    uint64_t FsBase = Vals[20].Segment.Base;
+    uint16_t CsSel = Vals[21].Segment.Selector;
+    uc_reg_write(ShadowUc_, UC_X86_REG_RIP, &Rip);
+    uc_reg_write(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
+    uc_reg_write(ShadowUc_, UC_X86_REG_CR8, &Cr8);
+    uc_reg_write(ShadowUc_, UC_X86_REG_GS_BASE, &GsBase);
+    uc_reg_write(ShadowUc_, UC_X86_REG_FS_BASE, &FsBase);
+    uc_reg_write(ShadowUc_, UC_X86_REG_CS, &CsSel);
+    UnicornEmu::SetEngineIrql(ShadowUc_, static_cast<uint8_t>(Cr8 & 0xFFu));
+
+    for (size_t I = 0; I < 6; ++I) {
+        uint64_t V = Vals[22 + I].Reg64;
+        uc_reg_write(ShadowUc_, kDrUcIds[I], &V);
+    }
+    uint32_t MxCsr = Vals[28].XmmControlStatus.XmmStatusControl;
+    uc_reg_write(ShadowUc_, UC_X86_REG_MXCSR, &MxCsr);
+    for (size_t I = 0; I < 16; ++I) {
+        uc_reg_write(ShadowUc_, UC_X86_REG_XMM0 + static_cast<int>(I), &Vals[29 + I].Reg128);
     }
     return true;
 }
 
 bool WhpBackend::SyncFullStateFromShadow(bool SyncRip) {
     if (!ShadowUc_) return false;
-    if (!SyncCoreRegsFromShadow(SyncRip)) return false;
-    static constexpr WHV_REGISTER_NAME kDrNames[] = {
+    static constexpr WHV_REGISTER_NAME kDrNames[6] = {
         WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3,
         WHvX64RegisterDr6, WHvX64RegisterDr7,
     };
-    static constexpr int kDrUcIds[] = {
+    static constexpr int kDrUcIds[6] = {
         UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
         UC_X86_REG_DR6, UC_X86_REG_DR7,
     };
-    WHV_REGISTER_VALUE DrVals[6]{};
+    WHV_REGISTER_NAME Names[42];
+    WHV_REGISTER_VALUE Vals[42]{};
+    uint32_t N = 0;
+    for (size_t I = 0; I < 16; ++I) {
+        uint64_t V = 0;
+        uc_reg_read(ShadowUc_, MapGprToUc(I), &V);
+        Names[N] = MapGprToWhp(I);
+        Vals[N].Reg64 = V;
+        ++N;
+    }
+    if (SyncRip) {
+        uint64_t Rip = 0;
+        uc_reg_read(ShadowUc_, UC_X86_REG_RIP, &Rip);
+        Names[N] = WHvX64RegisterRip;
+        Vals[N].Reg64 = Rip;
+        ++N;
+    }
+    uint64_t Rflags = 0, Cr8 = 0;
+    uc_reg_read(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
+    uc_reg_read(ShadowUc_, UC_X86_REG_CR8, &Cr8);
+    Names[N] = WHvX64RegisterRflags; Vals[N].Reg64 = Rflags | 0x2ULL; ++N;
+    Names[N] = WHvX64RegisterCr8;    Vals[N].Reg64 = Cr8; ++N;
     for (size_t I = 0; I < 6; ++I) {
         uint64_t V = 0;
         uc_reg_read(ShadowUc_, kDrUcIds[I], &V);
-        DrVals[I].Reg64 = V;
+        Names[N] = kDrNames[I];
+        Vals[N].Reg64 = V;
+        ++N;
     }
-    SetVpRegs(kDrNames, 6, DrVals);
-    {
-        WHV_REGISTER_NAME MxName = WHvX64RegisterXmmControlStatus;
-        WHV_REGISTER_VALUE MxVal{};
-        if (GetVpRegs(&MxName, 1, &MxVal)) {
-            uint32_t MxCsr = 0x1F80u;
-            uc_reg_read(ShadowUc_, UC_X86_REG_MXCSR, &MxCsr);
-            MxVal.XmmControlStatus.XmmStatusControl = MxCsr;
-            if (MxVal.XmmControlStatus.XmmStatusControlMask == 0) {
-                MxVal.XmmControlStatus.XmmStatusControlMask = 0xFFFFu;
-            }
-            SetVpRegs(&MxName, 1, &MxVal);
-        }
-    }
-    WHV_REGISTER_NAME XmmNames[16];
-    WHV_REGISTER_VALUE XmmVals[16]{};
+    uint32_t MxCsr = 0x1F80u;
+    uc_reg_read(ShadowUc_, UC_X86_REG_MXCSR, &MxCsr);
+    Names[N] = WHvX64RegisterXmmControlStatus;
+    Vals[N].XmmControlStatus.XmmStatusControl = MxCsr;
+    Vals[N].XmmControlStatus.XmmStatusControlMask = CachedMxCsrMask_ ? CachedMxCsrMask_ : 0xFFFFu;
+    ++N;
     for (size_t I = 0; I < 16; ++I) {
-        XmmNames[I] = MapXmmToWhp(I);
-        uc_reg_read(ShadowUc_, UC_X86_REG_XMM0 + static_cast<int>(I), &XmmVals[I].Reg128);
+        Names[N] = MapXmmToWhp(I);
+        uc_reg_read(ShadowUc_, UC_X86_REG_XMM0 + static_cast<int>(I), &Vals[N].Reg128);
+        ++N;
     }
-    SetVpRegs(XmmNames, 16, XmmVals);
-    return true;
+    return SetVpRegs(Names, N, Vals);
 }
 
 } // namespace KevlarBackend

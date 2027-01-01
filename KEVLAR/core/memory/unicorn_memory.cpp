@@ -162,10 +162,12 @@ namespace UnicornMem {
                     R.Name = Name;
                     R.Perms = Perms;
                     UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+                    UnicornEmu::NotifyMappedRegionsMutated();
                     return;
                 }
             }
             UnicornEmu::MappedRegions.push_back({ Base, Size, HostPtr, Name, Perms });
+            UnicornEmu::NotifyMappedRegionsMutated();
         }
 
         void RemoveFromMappedRegions(uint64_t Base) {
@@ -177,6 +179,7 @@ namespace UnicornMem {
                 UnicornEmu::MappedRegions.end());
             if (UnicornEmu::MappedRegions.size() != OldSize) {
                 UnicornEmu::RegionsEraseEpoch.fetch_add(1, std::memory_order_release);
+                UnicornEmu::NotifyMappedRegionsMutated();
             }
         }
 

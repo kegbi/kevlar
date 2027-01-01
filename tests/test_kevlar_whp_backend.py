@@ -268,9 +268,11 @@ def _build_whp_hybrid_handoff_sys() -> bytes:
         asm.lea_reg_rva(RCX, 0x3000)
         asm.emit(b"\x0F\x10\x01")  # movups xmm0, [rcx]
 
-        # Read self-ref PXE slot (triggers #PF on WHP -> SwitchToUnicorn "selfref_or_pfndb_access")
+        # Read self-ref PXE slot (read-only bounce-step stays on WHP), then write it back
+        # (triggers write #PF -> SwitchToUnicorn "selfref_or_pfndb_access").
         asm.mov_reg_imm64(RCX, 0xFFFFF6FB7DBEDF68)
         asm.emit(b"\x48\x8B\x11")  # mov rdx, [rcx]
+        asm.emit(b"\x48\x89\x11")  # mov [rcx], rdx
 
         # Verify R12, R13, and XMM0 survived the handoff
         asm.mov_reg_imm64(RAX, 0xCAFEBABE12345678)
@@ -385,6 +387,29 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertGreaterEqual(ba["switches"], 1)
             self.assertEqual(sum_a["final_regs"]["r12"], sum_u["final_regs"]["r12"])
             self.assertEqual(sum_a["final_regs"]["r13"], sum_u["final_regs"]["r13"])
+
+    def test_whp_selfref_read_stays_on_whp(self) -> None:
+        """Read-only PXE_SELFMAP probe bounce-steps on ShadowUc and stays on WHP (switches=0)."""
+        def code(asm: Asm64, _iat: dict[str, int]) -> int:
+            ep = asm.rva
+            asm.mov_reg_imm64(RCX, 0xFFFFF6FB7DBEDF68)
+            asm.emit(b"\x48\x8B\x11")  # mov rdx, [rcx]
+            asm.mov_reg_imm64(R12, 0x80000000001AD063)
+            asm.emit(b"\x4C\x39\xE2")  # cmp rdx, r12
+            asm.jz("ok")
+            asm.mov_reg_imm64(RAX, 0xC0000E0A)
+            asm.ret()
+            asm.label("ok")
+            asm.xor_reg_reg(RAX)
+            asm.ret()
+            return ep
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys([], code), ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
 
     def test_whp_watchdog_cancellation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
