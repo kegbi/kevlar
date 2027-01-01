@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Integration tests for Phase D: WHP hardware backend, SEH, hybrid Unicorn handoff, watchdog, and compute benchmark."""
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from _synth_pe64 import (
+    Asm64,
+    KevlarTestBase,
+    RAX,
+    RBX,
+    RCX,
+    RDX,
+    RDI,
+    RSI,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+    build_synthetic_sys,
+)
+
+
+def _whp_available(exe: Path) -> bool:
+    cp = subprocess.run(
+        [str(exe), "--whp-check"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+    return cp.returncode == 0
+
+
+def _build_whp_kernel_parity_sys() -> bytes:
+    """Exercise kernel APIs, GS:[0x30], KUSD read, CR8, CPUID, RDTSC/RDTSCP, RDMSR (native + #GP), and PCI IN."""
+    data = bytearray(0x200)
+    # UNICODE_STRING for L"\\Device\\KevlarWhp"
+    dev_name = "\\Device\\KevlarWhp".encode("utf-16-le")
+    data[0x00 : len(dev_name)] = dev_name
+    imports = ["ExAllocatePoolWithTag", "RtlInitUnicodeString", "IoCreateDevice"]
+
+    def code(asm: Asm64, iat: dict[str, int]) -> int:
+        ep = asm.rva
+        asm.push_reg(RBX)
+        asm.push_reg(RSI)
+        asm.push_reg(R12)
+        asm.push_reg(R13)
+        asm.sub_rsp(0x48)
+
+        asm.mov_reg_reg(RSI, RCX)  # DriverObject
+
+        # 1) ExAllocatePoolWithTag(NonPagedPool=0, 0x200, 'PHWK')
+        asm.xor_reg_reg(RCX)
+        asm.mov_reg_imm64(RDX, 0x200)
+        asm.mov_reg_imm64(R8, 0x4B574850)
+        asm.call_iat(iat["ExAllocatePoolWithTag"])
+        asm.test_rax_rax()
+        asm.jz("fail_alloc")
+        asm.mov_reg_reg(RBX, RAX)
+        # Write sentinel pattern into newly allocated pool (verifies SyncRegions after sentinel!)
+        asm.mov_reg_imm64(RAX, 0x1122334455667788)
+        asm.emit(b"\x48\x89\x03")  # mov [rbx], rax
+        asm.emit(b"\x48\x8B\x0B")  # mov rcx, [rbx]
+        asm.cmp_rax_reg(RCX)
+        asm.jnz("fail_pool")
+
+        # 2) RtlInitUnicodeString + IoCreateDevice
+        asm.lea_reg_rva(RCX, 0x3080)  # UNICODE_STRING dest
+        asm.lea_reg_rva(RDX, 0x3000)  # L"\\Device\\KevlarWhp"
+        asm.call_iat(iat["RtlInitUnicodeString"])
+
+        asm.mov_reg_reg(RCX, RSI)
+        asm.xor_reg_reg(RDX)
+        asm.lea_reg_rva(R8, 0x3080)
+        asm.mov_reg_imm64(R9, 0x22)
+        asm.mov_reg_imm64(RAX, 0)
+        asm.mov_rsp_off_reg(0x20, RAX)  # DeviceCharacteristics = 0
+        asm.mov_rsp_off_reg(0x28, RAX)  # Exclusive = 0
+        asm.lea_reg_rva(RAX, 0x30A0)    # &DeviceObject
+        asm.mov_rsp_off_reg(0x30, RAX)
+        asm.call_iat(iat["IoCreateDevice"])
+        asm.emit(b"\x85\xC0")  # test eax, eax
+        asm.jnz("fail_dev")
+
+        # 3) GS:[0x18] (KPCR->Self) non-null
+        asm.emit(b"\x65\x48\x8B\x04\x25\x18\x00\x00\x00")
+        asm.test_rax_rax()
+        asm.jz("fail_gs")
+        asm.mov_reg_reg(R10, RAX)  # keep in caller-saved R10 for final_regs assertion
+
+        # 4) KUSD read (NtBuildNumber @ +0x260)
+        asm.mov_reg_imm64(RCX, 0xFFFFF78000000260)
+        asm.emit(b"\x8B\x01")  # mov eax, [rcx]
+        asm.emit(b"\x85\xC0")  # test eax, eax
+        asm.jz("fail_kusd")
+
+        # 5) Native MOV CR8 raise/read/restore
+        asm.emit(b"\x44\x0F\x20\xC1")  # mov rcx, cr8
+        asm.mov_reg_imm64(RAX, 2)
+        asm.emit(b"\x44\x0F\x22\xC0")  # mov cr8, rax
+        asm.emit(b"\x44\x0F\x20\xC0")  # mov rax, cr8
+        asm.emit(b"\x83\xF8\x02")      # cmp eax, 2
+        asm.jnz("fail_cr8")
+        asm.emit(b"\x44\x0F\x22\xC1")  # mov cr8, rcx
+
+        # 6) CPUID leaf 0
+        asm.xor_reg_reg(RAX)
+        asm.xor_reg_reg(RCX)
+        asm.emit(b"\x0F\xA2")  # cpuid
+        asm.emit(b"\x85\xC0")  # test eax, eax
+        asm.jz("fail_cpuid")
+
+        # 7) RDTSC + RDTSCP monotonic
+        asm.emit(b"\x0F\x31")              # rdtsc
+        asm.emit(b"\x48\xC1\xE2\x20")      # shl rdx, 32
+        asm.emit(b"\x48\x09\xD0")          # or rax, rdx
+        asm.mov_reg_reg(R13, RAX)
+        asm.emit(b"\x0F\x01\xF9")          # rdtscp
+        asm.emit(b"\x48\xC1\xE2\x20")      # shl rdx, 32
+        asm.emit(b"\x48\x09\xD0")          # or rax, rdx
+        asm.emit(b"\x4C\x39\xE8")          # cmp rax, r13
+        asm.emit(b"\x72\x02")              # jb skip
+        asm.emit(b"\x90\x90")
+
+        # 8) RDMSR: 0xC0000080 (EFER, LME+LMA set) + #GP-trapped 0x1A0 / 0x3A
+        asm.mov_reg_imm64(RCX, 0xC0000080)
+        asm.emit(b"\x0F\x32")  # rdmsr
+        asm.emit(b"\x25\x00\x05\x00\x00")  # and eax, 0x500
+        asm.cmp_eax_imm32(0x500)
+        asm.jnz("fail_efer")
+        asm.mov_reg_imm64(RCX, 0x1A0)
+        asm.emit(b"\x0F\x32")  # rdmsr 0x1A0 (#GP fallback on AMD)
+        asm.mov_reg_imm64(RCX, 0x3A)
+        asm.emit(b"\x0F\x32")  # rdmsr 0x3A (#GP fallback on AMD)
+
+        # 9) PCI config space OUT 0xCF8 / IN 0xCFC (non-string I/O)
+        asm.mov_reg_imm64(RDX, 0xCF8)
+        asm.mov_reg_imm64(RAX, 0x80000000)
+        asm.emit(b"\xEF")  # out dx, eax
+        asm.mov_reg_imm64(RDX, 0xCFC)
+        asm.emit(b"\xED")  # in eax, dx
+        asm.mov_reg_reg(R13, RAX)
+
+        asm.xor_reg_reg(RAX)
+        asm.jmp_label("done")
+
+        for name, code_val in (
+            ("fail_alloc", 0xC0001001),
+            ("fail_pool",  0xC0001002),
+            ("fail_dev",   0xC0001003),
+            ("fail_gs",    0xC0001004),
+            ("fail_kusd",  0xC0001005),
+            ("fail_cr8",   0xC0001006),
+            ("fail_cpuid", 0xC0001007),
+            ("fail_efer",  0xC0001008),
+        ):
+            asm.label(name)
+            asm.mov_reg_imm64(RAX, code_val)
+            asm.jmp_label("done")
+
+        asm.label("done")
+        asm.add_rsp(0x48)
+        asm.pop_reg(R13)
+        asm.pop_reg(R12)
+        asm.pop_reg(RSI)
+        asm.pop_reg(RBX)
+        asm.ret()
+        return ep
+
+    return build_synthetic_sys(imports, code, bytes(data))
+
+
+def _build_whp_seh_sys() -> bytes:
+    """Trigger #UD and a read-only KUSD #PF caught by x64 scope-table SEH handlers (seh_count == 2)."""
+    imports = ["__C_specific_handler"]
+
+    def code(asm: Asm64, iat: dict[str, int]) -> int:
+        ep = asm.rva
+        asm.sub_rsp(0x28)
+        asm.xor_reg_reg(R12)
+
+        # Scope 1: #UD
+        asm.label("try1_begin")
+        asm.emit(b"\x0F\x0B")  # ud2
+        asm.label("try1_end")
+        asm.jmp_label("fail")
+
+        asm.label("except1")
+        asm.emit(b"\x49\xFF\xC4")  # inc r12
+
+        # Scope 2: read-only KUSD write -> #PF
+        asm.label("try2_begin")
+        asm.mov_reg_imm64(RCX, 0xFFFFF7800000026C)
+        asm.emit(b"\xC7\x01\x99\x00\x00\x00")  # mov dword ptr [rcx], 0x99
+        asm.label("try2_end")
+        asm.jmp_label("fail")
+
+        asm.label("except2")
+        asm.emit(b"\x49\xFF\xC4")  # inc r12
+        asm.emit(b"\x49\x83\xFC\x02")  # cmp r12, 2
+        asm.jnz("fail")
+        asm.xor_reg_reg(RAX)
+        asm.add_rsp(0x28)
+        asm.ret()
+
+        asm.label("fail")
+        asm.mov_reg_imm64(RAX, 0xC0001100)
+        asm.add_rsp(0x28)
+        asm.ret()
+        asm.label("func_end")
+
+        # Real __C_specific_handler thunk (jmp qword ptr [iat.__C_specific_handler])
+        asm.label("csh_thunk")
+        rel = iat["__C_specific_handler"] - (asm.rva + 6)
+        asm.emit(b"\xFF\x25" + struct.pack("<i", rel))
+        return ep
+
+    def unwind(asm: Asm64, _iat: dict[str, int], unw_rva: int) -> tuple[bytes, list[tuple[int, int, int]]]:
+        # UNWIND_INFO with UNW_FLAG_EHANDLER (0x01), 1 unwind code (UWOP_ALLOC_SMALL 0x28 -> opinfo=4)
+        # Handler RVA points to csh_thunk so ClassifyLanguageHandler detects CSpecificHandler.
+        # ScopeTable: count=2 entries
+        unw = bytearray()
+        unw += struct.pack("<BBBB", (1 << 3) | 1, 4, 1, 0)  # Version=1, Flags=EHANDLER, SizeOfProlog=4, Count=1
+        unw += struct.pack("<BB", 4, (4 << 4) | 2)          # CodeOffset=4, UWOP_ALLOC_SMALL, OpInfo=4 (40 bytes)
+        unw += struct.pack("<H", 0)                         # pad to 4-byte align
+        unw += struct.pack("<I", asm.labels["csh_thunk"])   # ExceptionHandler RVA -> __C_specific_handler thunk
+        unw += struct.pack("<I", 2)                         # ScopeRecord count
+        unw += struct.pack(
+            "<IIII",
+            asm.labels["try1_begin"],
+            asm.labels["try1_end"],
+            1,  # EXCEPTION_EXECUTE_HANDLER
+            asm.labels["except1"],
+        )
+        unw += struct.pack(
+            "<IIII",
+            asm.labels["try2_begin"],
+            asm.labels["try2_end"],
+            1,
+            asm.labels["except2"],
+        )
+        return bytes(unw), [(0x1000, asm.labels["func_end"], unw_rva)]
+
+    return build_synthetic_sys(imports, code, unwind_builder=unwind)
+
+
+def _build_whp_hybrid_handoff_sys() -> bytes:
+    """Seed R12/R13/XMM0 on WHP, read self-ref PML4 slot to trigger WHP->Unicorn handoff, return regs intact."""
+    data = bytearray(0x40)
+    struct.pack_into("<QQ", data, 0x00, 0x1122334455667788, 0x99AABBCCDDEEFF00)
+
+    def code(asm: Asm64, _iat: dict[str, int]) -> int:
+        ep = asm.rva
+        asm.mov_reg_imm64(R12, 0xCAFEBABE12345678)
+        asm.mov_reg_imm64(R13, 0x0123456789ABCDEF)
+        asm.lea_reg_rva(RCX, 0x3000)
+        asm.emit(b"\x0F\x10\x01")  # movups xmm0, [rcx]
+
+        # Read self-ref PXE slot (triggers #PF on WHP -> SwitchToUnicorn "selfref_or_pfndb_access")
+        asm.mov_reg_imm64(RCX, 0xFFFFF6FB7DBEDF68)
+        asm.emit(b"\x48\x8B\x11")  # mov rdx, [rcx]
+
+        # Verify R12, R13, and XMM0 survived the handoff
+        asm.mov_reg_imm64(RAX, 0xCAFEBABE12345678)
+        asm.cmp_rax_reg(R12)
+        asm.jnz("fail")
+        asm.mov_reg_imm64(RAX, 0x0123456789ABCDEF)
+        asm.cmp_rax_reg(R13)
+        asm.jnz("fail")
+        asm.lea_reg_rva(RCX, 0x3020)
+        asm.emit(b"\x0F\x11\x01")  # movups [rcx], xmm0
+        asm.emit(b"\x48\x8B\x01")  # mov rax, [rcx]
+        asm.mov_reg_imm64(R8, 0x1122334455667788)
+        asm.cmp_rax_reg(R8)
+        asm.jnz("fail")
+        asm.emit(b"\x48\x8B\x41\x08")  # mov rax, [rcx+8]
+        asm.mov_reg_imm64(R8, 0x99AABBCCDDEEFF00)
+        asm.cmp_rax_reg(R8)
+        asm.jnz("fail")
+
+        asm.xor_reg_reg(RAX)
+        asm.ret()
+        asm.label("fail")
+        asm.mov_reg_imm64(RAX, 0xC0001200)
+        asm.ret()
+        return ep
+
+    return build_synthetic_sys([], code, bytes(data))
+
+
+def _build_infinite_loop_sys() -> bytes:
+    def code(asm: Asm64, _iat: dict[str, int]) -> int:
+        ep = asm.rva
+        asm.label("spin")
+        asm.emit(b"\x90\xEB\xFD")  # nop; jmp spin
+        return ep
+
+    return build_synthetic_sys([], code)
+
+
+def _build_compute_bench_sys(iters: int = 100_000_000) -> bytes:
+    """100M-iteration xorshift/multiply loop storing final checksum in R12."""
+    def code(asm: Asm64, _iat: dict[str, int]) -> int:
+        ep = asm.rva
+        asm.mov_reg_imm64(RCX, iters)
+        asm.mov_reg_imm64(RAX, 0x9E3779B97F4A7C15)
+        asm.mov_reg_imm64(R8, 0xBF58476D1CE4E5B9)
+        asm.label("loop")
+        asm.emit(b"\x48\x89\xC2")          # mov rdx, rax
+        asm.emit(b"\x48\xC1\xE2\x0D")      # shl rdx, 13
+        asm.emit(b"\x48\x31\xD0")          # xor rax, rdx
+        asm.emit(b"\x48\x89\xC2")          # mov rdx, rax
+        asm.emit(b"\x48\xC1\xEA\x07")      # shr rdx, 7
+        asm.emit(b"\x48\x31\xD0")          # xor rax, rdx
+        asm.emit(b"\x49\x0F\xAF\xC0")      # imul rax, r8
+        asm.emit(b"\x48\xFF\xC9")          # dec rcx
+        asm.emit(b"\x75\xE3")              # jnz loop
+        asm.mov_reg_reg(R12, RAX)
+        asm.xor_reg_reg(RAX)
+        asm.ret()
+        return ep
+
+    return build_synthetic_sys([], code)
+
+
+class TestKevlarWhpBackend(KevlarTestBase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        assert cls.kevlar_exe is not None
+        if not _whp_available(cls.kevlar_exe):
+            raise unittest.SkipTest("WHP is unavailable on this host (--whp-check returned non-zero)")
+
+    def test_whp_native_kernel_and_api_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), _build_whp_kernel_parity_sys(), ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+            self.assertEqual(int(summary["final_regs"]["r10"], 16), 0xFFFFF80200000000)
+            self.assertGreaterEqual(len(summary["cpuid_probes"]), 1)
+            msrs = {int(m["msr"], 16) for m in summary["rdmsr_probes"]}
+            self.assertTrue({0x1A0, 0x3A}.issubset(msrs), f"expected #GP-trapped MSRs 0x1A0/0x3A in {msrs}")
+
+    def test_whp_seh_dispatch_ud_and_pf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), _build_whp_seh_sys(), ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["seh_count"], 2)
+
+    def test_whp_hybrid_handoff_to_unicorn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drv = _build_whp_hybrid_handoff_sys()
+
+            u_dir = root / "unicorn"
+            u_dir.mkdir()
+            cp_u, sum_u = self.run_kevlar(u_dir, drv, ["--backend", "unicorn"])
+            self.assertEqual(cp_u.returncode, 0, cp_u.stdout + cp_u.stderr)
+            self.assertEqual(int(sum_u["driver_entry_status"], 16), 0, json.dumps(sum_u, indent=2))
+
+            a_dir = root / "auto"
+            a_dir.mkdir()
+            cp_a, sum_a = self.run_kevlar(a_dir, drv, ["--backend", "auto"])
+            self.assertEqual(cp_a.returncode, 0, cp_a.stdout + cp_a.stderr)
+            self.assertEqual(int(sum_a["driver_entry_status"], 16), 0, json.dumps(sum_a, indent=2))
+            ba = sum_a["backend"]
+            self.assertEqual(ba["requested"], "auto")
+            self.assertEqual(ba["active"], "unicorn")
+            self.assertGreaterEqual(ba["switches"], 1)
+            self.assertEqual(sum_a["final_regs"]["r12"], sum_u["final_regs"]["r12"])
+            self.assertEqual(sum_a["final_regs"]["r13"], sum_u["final_regs"]["r13"])
+
+    def test_whp_watchdog_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = time.monotonic()
+            cp, summary = self.run_kevlar(
+                Path(tmp),
+                _build_infinite_loop_sys(),
+                ["--backend", "whp", "--max-seconds", "1"],
+                timeout_sec=15,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 8.0, f"watchdog took too long: {elapsed:.2f}s")
+            self.assertEqual(summary["stop_reason"], "max_seconds", cp.stdout + cp.stderr)
+
+    def test_whp_vertical_slice_compute_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drv = _build_compute_bench_sys(100_000_000)
+
+            def bench(label: str, extra: list[str]) -> tuple[float, str]:
+                d = root / label
+                d.mkdir()
+                t0 = time.perf_counter()
+                cp, summary = self.run_kevlar(d, drv, extra, timeout_sec=120)
+                dt = time.perf_counter() - t0
+                self.assertEqual(cp.returncode, 0, f"{label}: {cp.stdout}\n{cp.stderr}")
+                self.assertEqual(int(summary["driver_entry_status"], 16), 0)
+                return dt, summary["final_regs"]["r12"]
+
+            t_uni, r12_uni = bench("unicorn", ["--backend", "unicorn"])
+            t_ftcg, r12_ftcg = bench("fast_tcg", ["--backend", "unicorn", "--fast-tcg"])
+            t_whp, r12_whp = bench("whp", ["--backend", "whp"])
+
+            print(
+                f"\n[BENCH 100M xorshift] unicorn={t_uni:.3f}s  fast_tcg={t_ftcg:.3f}s  "
+                f"whp={t_whp:.3f}s  r12={r12_whp}"
+            )
+            self.assertEqual(r12_whp, r12_uni)
+            self.assertEqual(r12_ftcg, r12_uni)
+            self.assertLess(t_whp, t_uni, f"Expected WHP ({t_whp:.3f}s) < Unicorn ({t_uni:.3f}s)")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/unicorn_backend.h"
+#include "core/exec/whp_backend.h"
 #include "core/exec/x64_regs.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
@@ -268,8 +269,84 @@ static void RunEmulationLoopGuarded(
 static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) {
     EmulationLoopResult R = {};
     R.Ok = true;
-    KevlarBackend::UnicornBackend Backend(Uc);
-    RunEmulationLoopGuarded(Backend, Uc, EntryPoint, R);
+    KevlarBackend::UnicornBackend UcBackend(Uc);
+
+    if (KevlarGlobal::UseWhpBackend && Uc == UnicornEmu::PrimaryEngine) {
+        KevlarBackend::WhpBackend Whp(Uc, KevlarGlobal::WhpAllowFallbackToUnicorn, 1);
+        if (!Whp.Initialize()) {
+            const std::string Reason = Whp.LastInitError().empty() ? "whp_init_failed" : Whp.LastInitError();
+            if (KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                Logger::Log("{YEL}[BACKEND] whp init failed (%s); falling back to unicorn{RESET}\n", Reason.c_str());
+                KevlarTelemetry::IncrementBackendSwitches();
+                KevlarTelemetry::SetBackendActive("unicorn", Reason);
+                RunEmulationLoopGuarded(UcBackend, Uc, EntryPoint, R);
+                return R;
+            }
+            Logger::Log("{RED}[BACKEND] whp init failed: %s{RESET}\n", Reason.c_str());
+            KevlarGlobal::SetStopReason("whp_init_failed");
+            R.Ok = false;
+            return R;
+        }
+
+        KevlarBackend::GuestCpuState InitState{};
+        if (!UcBackend.ExportState(InitState) || !Whp.ImportState(InitState)) {
+            const char* Reason = "whp_state_import_failed";
+            if (KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                Logger::Log("{YEL}[BACKEND] %s; falling back to unicorn{RESET}\n", Reason);
+                KevlarTelemetry::IncrementBackendSwitches();
+                KevlarTelemetry::SetBackendActive("unicorn", Reason);
+                RunEmulationLoopGuarded(UcBackend, Uc, EntryPoint, R);
+                return R;
+            }
+            KevlarGlobal::SetStopReason(Reason);
+            R.Ok = false;
+            return R;
+        }
+
+        Logger::Log("{GRN}[BACKEND] Executing on WHP (entry=0x%llx, until=0x%llx, hw_dirty=%d){RESET}\n",
+            (unsigned long long)EntryPoint, (unsigned long long)SENTINEL_RET_ADDR,
+            Whp.UseHwDirtyTracking() ? 1 : 0);
+
+        const KevlarBackend::RunSliceResult Slice = Whp.RunSlice(EntryPoint, SENTINEL_RET_ADDR, 0, 0);
+
+        KevlarBackend::GuestCpuState OutState{};
+        if (Whp.ExportState(OutState)) {
+            // Preserve Unicorn's existing segments/tables/MSRs where WHP didn't alter them,
+            // while transferring live GPRs, RIP, RFLAGS, CRs, DRs, FS/GS bases, XCR0, XMM/XSAVE.
+            UcBackend.ImportState(OutState);
+        }
+
+        if (Slice.Reason == KevlarBackend::RunExitReason::Completed) {
+            R.Ok = true;
+            return R;
+        }
+        if (Slice.Reason == KevlarBackend::RunExitReason::Stopped || KevlarGlobal::StopRequested) {
+            R.Ok = false;
+            return R;
+        }
+        if (Slice.Reason == KevlarBackend::RunExitReason::SwitchToUnicorn &&
+            KevlarGlobal::WhpAllowFallbackToUnicorn) {
+            const char* Reason = Slice.Detail ? Slice.Detail : Whp.LastSwitchReason().c_str();
+            const uint64_t HandoffRip = Slice.ExitRip ? Slice.ExitRip : EntryPoint;
+            Logger::Log("{YEL}[BACKEND] WHP -> Unicorn handoff at RIP=0x%llx (reason=%s){RESET}\n",
+                (unsigned long long)HandoffRip, (Reason && Reason[0]) ? Reason : "switch");
+            KevlarTelemetry::IncrementBackendSwitches();
+            KevlarTelemetry::SetBackendActive("unicorn", (Reason && Reason[0]) ? Reason : "switch");
+            RunEmulationLoopGuarded(UcBackend, Uc, HandoffRip, R);
+            return R;
+        }
+
+        Logger::Log("{RED}[WHP] Execution stopped: reason=%u rip=0x%llx err=0x%x detail=%s{RESET}\n",
+            (unsigned)Slice.Reason, (unsigned long long)Slice.ExitRip, Slice.RawErrorCode,
+            Slice.Detail ? Slice.Detail : "");
+        if (!KevlarGlobal::StopRequested) {
+            KevlarGlobal::SetStopReason(Slice.Detail ? Slice.Detail : "whp_error");
+        }
+        R.Ok = false;
+        return R;
+    }
+
+    RunEmulationLoopGuarded(UcBackend, Uc, EntryPoint, R);
     return R;
 }
 

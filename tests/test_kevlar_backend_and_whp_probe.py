@@ -197,17 +197,20 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
                 self.assertIn("incompatible", cp.stderr.lower())
                 self.assertIn(needle, cp.stderr)
 
-            # Plain --backend whp also fails cleanly until Phase D execution engine exists.
-            cp_whp = self._run_raw(exe, ["--out-dir", str(out_dir), "--backend", "whp", str(drv)], cwd)
-            self.assertEqual(cp_whp.returncode, 1)
-            self.assertTrue(
-                "not yet implemented" in cp_whp.stderr.lower() or "unavailable" in cp_whp.stderr.lower(),
-                cp_whp.stderr,
-            )
+            # Plain --backend whp succeeds when WHP is available, or fails fast when unavailable.
+            cp_probe = self._run_raw(exe, ["--whp-check", "--out-dir", str(out_dir)], cwd)
+            whp_avail = (cp_probe.returncode == 0)
+            cp_whp = self._run_raw(exe, ["--batch", "--out-dir", str(out_dir), "--backend", "whp", str(drv)], cwd)
+            if whp_avail:
+                self.assertEqual(cp_whp.returncode, 0, cp_whp.stdout + cp_whp.stderr)
+            else:
+                self.assertEqual(cp_whp.returncode, 1)
+                self.assertIn("unavailable", cp_whp.stderr.lower(), cp_whp.stderr)
 
-            self.assertFalse(out_dir.exists())
-            self.assertFalse((exe.parent / "pdb_cache").exists())
-            self.assertFalse((exe.parent / "kevlar.log").exists())
+            if not whp_avail:
+                self.assertFalse(out_dir.exists())
+                self.assertFalse((exe.parent / "pdb_cache").exists())
+                self.assertFalse((exe.parent / "kevlar.log").exists())
 
     def test_backend_telemetry_and_auto_fallback_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,10 +234,15 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
             self.assertEqual(cp_a.returncode, 0, cp_a.stdout + cp_a.stderr)
             ba = sum_a["backend"]
             self.assertEqual(ba["requested"], "auto")
-            self.assertEqual(ba["active"], "unicorn")
-            self.assertTrue(ba["fast_tcg"])
-            self.assertTrue(ba["fallback_reason"])
-            self.assertEqual(ba["switches"], 0)
+            if ba["whp_available"]:
+                self.assertEqual(ba["active"], "whp")
+                self.assertFalse(ba["fast_tcg"])
+                self.assertEqual(ba["switches"], 0)
+            else:
+                self.assertEqual(ba["active"], "unicorn")
+                self.assertTrue(ba["fast_tcg"])
+                self.assertTrue(ba["fallback_reason"])
+                self.assertEqual(ba["switches"], 0)
 
             an_dir = root / "auto_no_fast"
             an_dir.mkdir()

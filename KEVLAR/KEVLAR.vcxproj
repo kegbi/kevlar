@@ -129,6 +129,9 @@
     <ClCompile Include="core\exec\unicorn_engine_util.cpp" />
     <ClCompile Include="core\exec\unicorn_backend.cpp" />
     <ClCompile Include="core\exec\whp_dynload.cpp" />
+    <ClCompile Include="core\exec\whp_page_tables.cpp" />
+    <ClCompile Include="core\exec\whp_backend.cpp" />
+    <ClCompile Include="core\exec\whp_exit_dispatch.cpp" />
     <ClCompile Include="core\exec\emulation_loop.cpp">
       <ExceptionHandling>Async</ExceptionHandling>
     </ClCompile>
@@ -331,6 +334,9 @@
     <ClInclude Include="core\exec\cpu_backend.h" />
     <ClInclude Include="core\exec\unicorn_backend.h" />
     <ClInclude Include="core\exec\whp_dynload.h" />
+    <ClInclude Include="core\exec\whp_page_tables.h" />
+    <ClInclude Include="core\exec\whp_backend.h" />
+    <ClInclude Include="core\exec\whp_exit_dispatch.h" />
     <ClInclude Include="core\exec\x64_regs.h" />
     <ClInclude Include="core\exec\instruction_emulator.h" />
     <ClInclude Include="core\exec\insn_emulator_internal.h" />

@@ -43,6 +43,15 @@ void SetBackendInfo(const BackendTelemetry& Info) {
     S.Backend = Info;
 }
 
+void SetBackendActive(const std::string& Active, const std::string& FallbackReason) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.Backend.Active = Active;
+    if (!FallbackReason.empty()) {
+        S.Backend.FallbackReason = FallbackReason;
+    }
+}
+
 void IncrementBackendSwitches() {
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);

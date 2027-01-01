@@ -531,7 +531,7 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
 
         const auto Sel = WhpDynLoad::ResolveBackendSelection(
-            ReqMode, Flags, WhpDynLoad::Probe(), /*WhpExecutionImplemented=*/false);
+            ReqMode, Flags, WhpDynLoad::Probe(), /*WhpExecutionImplemented=*/true);
         if (!Sel.Ok) {
             fprintf(stderr, "%s\n", Sel.ErrorMessage.c_str());
             Res.Status = ParseStatus::ExitError;
@@ -539,6 +539,8 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
             return Res;
         }
         KevlarGlobal::FastTcgMode = Sel.EnableFastTcg;
+        KevlarGlobal::UseWhpBackend = (Sel.Active == WhpDynLoad::BackendMode::Whp);
+        KevlarGlobal::WhpAllowFallbackToUnicorn = (ReqMode == WhpDynLoad::BackendMode::Auto);
     }
 
     return Res;

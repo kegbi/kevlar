@@ -209,6 +209,7 @@ void RecordFinalRegs(const std::array<uint64_t, 18>& Regs);
 void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size, bool IsWrite, uint64_t Value, uint64_t CallerRva);
 void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAddr, uint64_t Size, uint64_t BytesTransferred, uint32_t Status, uint64_t CallerRva);
 void SetBackendInfo(const BackendTelemetry& Info);
+void SetBackendActive(const std::string& Active, const std::string& FallbackReason = {});
 void IncrementBackendSwitches();
 void SetReplayDirtyStats(const ReplayDirtyTelemetry& Stats);
 

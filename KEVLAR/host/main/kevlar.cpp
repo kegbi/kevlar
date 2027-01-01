@@ -19,6 +19,7 @@
 #include "host/main/kevlar_cli.h"
 #include "host/main/kevlar_vreg_seed.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_backend.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
@@ -232,11 +233,13 @@ int main(int Argc, char* Argv[]) {
                 Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
                 Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
                 const auto Sel = WhpDynLoad::ResolveBackendSelection(
-                    ReqMode, Flags, ProbeRes, /*WhpExecutionImplemented=*/false);
+                    ReqMode, Flags, ProbeRes, /*WhpExecutionImplemented=*/true);
                 Bt.Active = WhpDynLoad::BackendModeName(Sel.Active);
                 Bt.FallbackReason = Sel.FallbackReason;
                 Bt.FastTcg = Sel.EnableFastTcg;
                 Bt.Switches = Sel.Switches;
+                KevlarGlobal::UseWhpBackend = (Sel.Active == WhpDynLoad::BackendMode::Whp);
+                KevlarGlobal::WhpAllowFallbackToUnicorn = (ReqMode == WhpDynLoad::BackendMode::Auto);
                 if (ReqMode == WhpDynLoad::BackendMode::Auto && Sel.Active == WhpDynLoad::BackendMode::Unicorn) {
                     Logger::Log("{YEL}[BACKEND] auto -> unicorn (reason=%s, fast_tcg=%d){RESET}\n",
                         Sel.FallbackReason.c_str(), Sel.EnableFastTcg ? 1 : 0);
@@ -484,13 +487,17 @@ int main(int Argc, char* Argv[]) {
                         }
                     }
                     UnicornEmu::StopAllActiveTransientEngines();
+                    KevlarBackend::CancelAllActiveWhpBackends();
                     if (UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
                     for (int WaitIdx = 0; WaitIdx < 20 && Ctx->Active.load(std::memory_order_acquire); ++WaitIdx) {
                         if (Ctx->StopEvent && WaitForSingleObject(Ctx->StopEvent, 10) == WAIT_OBJECT_0)
                             break;
                         if (!Ctx->StopEvent) Sleep(10);
                     }
-                    if (Ctx->Active.load(std::memory_order_acquire) && UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
+                    if (Ctx->Active.load(std::memory_order_acquire)) {
+                        KevlarBackend::CancelAllActiveWhpBackends();
+                        if (UnicornEmu::PrimaryEngine) uc_emu_stop(UnicornEmu::PrimaryEngine);
+                    }
                     break;
                 }
             }

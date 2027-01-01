@@ -1,0 +1,105 @@
+#pragma once
+
+#include "core/exec/cpu_backend.h"
+#include "core/exec/whp_dynload.h"
+#include "core/exec/whp_page_tables.h"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+
+struct uc_struct;
+typedef struct uc_struct uc_engine;
+
+namespace KevlarBackend {
+
+class WhpBackend final : public ICpuBackend {
+public:
+    explicit WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback = true, uint32_t VpCount = 1);
+    ~WhpBackend() override;
+
+    WhpBackend(const WhpBackend&) = delete;
+    WhpBackend& operator=(const WhpBackend&) = delete;
+
+    bool Initialize();
+    void Shutdown();
+    bool IsInitialized() const noexcept { return Initialized_; }
+
+    const char* Name() const noexcept override { return "whp"; }
+    bool ReadReg(CpuReg Reg, uint64_t& OutVal) const override;
+    bool WriteReg(CpuReg Reg, uint64_t Val) override;
+    bool ReadGprs(std::array<uint64_t, 16>& Out) const override;
+    bool WriteGprs(const std::array<uint64_t, 16>& In) override;
+    bool ReadMem(uint64_t GuestVa, void* OutBuf, size_t Size) const override;
+    bool WriteMem(uint64_t GuestVa, const void* InBuf, size_t Size) override;
+    bool MapHostMemory(uint64_t GuestAddr, uint64_t Size, MemProt Prot, void* HostPtr) override;
+    bool UnmapMemory(uint64_t GuestAddr, uint64_t Size) override;
+    bool ProtectMemory(uint64_t GuestAddr, uint64_t Size, MemProt Prot) override;
+    RunSliceResult RunSlice(uint64_t StartRip, uint64_t UntilRip, uint64_t TimeoutUs, size_t MaxInsns) override;
+    void Stop() override;
+    void FlushTlb() override;
+    bool ExportState(GuestCpuState& Out) const override;
+    bool ImportState(const GuestCpuState& State) override;
+    void* NativeHandle() const noexcept override { return Part_; }
+
+    // WHP-specific helpers for WhpExitDispatch and replay reset.
+    const WhpDynLoad::WhpApi& GetApi() const noexcept { return Api_; }
+    WHV_PARTITION_HANDLE GetPartition() const noexcept { return Part_; }
+    uc_engine* GetShadowUc() const noexcept { return ShadowUc_; }
+    WhpGpaPageTableManager& GetPtMgr() noexcept { return PtMgr_; }
+    const WhpGpaPageTableManager& GetPtMgr() const noexcept { return PtMgr_; }
+    bool UseHwDirtyTracking() const noexcept { return UseHwDirtyTracking_; }
+    bool EnableRxDirtyFallback() const noexcept { return EnableRxDirtyFallback_; }
+    bool AllowUnicornFallback() const noexcept { return AllowUnicornFallback_; }
+    bool IsStopRequested() const noexcept { return StopRequested_.load(std::memory_order_acquire); }
+    const std::string& LastSwitchReason() const noexcept { return LastSwitchReason_; }
+    void SetLastSwitchReason(const char* Reason) { LastSwitchReason_ = Reason ? Reason : ""; }
+    const std::string& LastInitError() const noexcept { return LastInitError_; }
+
+    bool SyncRegions();
+    uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);
+
+    // Fast VP0 register helpers used by exit dispatcher.
+    bool GetVpU64(WHV_REGISTER_NAME Name, uint64_t& Out) const;
+    bool SetVpU64(WHV_REGISTER_NAME Name, uint64_t Val);
+    bool GetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, WHV_REGISTER_VALUE* Vals) const;
+    bool SetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, const WHV_REGISTER_VALUE* Vals);
+
+    // Synchronize state between WHP VP0 and ShadowUc for legacy Unicorn hook callbacks.
+    bool SyncCoreRegsToShadow(uint64_t OverrideRip = 0) const;
+    bool SyncCoreRegsFromShadow(bool SyncRip = true);
+    bool SyncFullStateToShadow(uint64_t OverrideRip = 0) const;
+    bool SyncFullStateFromShadow(bool SyncRip = true);
+
+private:
+    uint64_t SanitizeCr4(uint64_t RequestedCr4);
+    bool ReadXsaveToState(GuestCpuState& Out) const;
+    bool WriteXsaveFromState(const GuestCpuState& State);
+    void ReadXmmRegsToState(GuestCpuState& Out) const;
+    void WriteXmmRegsFromState(const GuestCpuState& State);
+
+    uc_engine* ShadowUc_ = nullptr;
+    bool AllowUnicornFallback_ = true;
+    uint32_t VpCount_ = 1;
+    WhpDynLoad::WhpApi Api_{};
+    WHV_PARTITION_HANDLE Part_ = nullptr;
+    bool Initialized_ = false;
+    bool Registered_ = false;
+    bool UseHwDirtyTracking_ = false;
+    bool EnableRxDirtyFallback_ = false;
+    bool SupportsVpStateXsave_ = false;
+    bool SupportsLegacyXsave_ = false;
+    bool SupportsRdtscExit_ = false;
+    uint64_t LogicalCr3_ = 0x1AD002ULL;
+    // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
+    uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
+    std::atomic<bool> StopRequested_{ false };
+    std::string LastSwitchReason_;
+    std::string LastInitError_;
+    WhpGpaPageTableManager PtMgr_;
+};
+
+// Called from watchdog thread on --max-seconds expiration.
+void CancelAllActiveWhpBackends();
+
+} // namespace KevlarBackend
