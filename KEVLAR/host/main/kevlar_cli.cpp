@@ -154,7 +154,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --test-unload                     Invoke DriverObject->DriverUnload after DriverEntry/replay\n");
     fprintf(stdout, "  --fast-tcg                        Skip global UC_HOOK_BLOCK to enable TCG block chaining\n");
     fprintf(stdout, "  --no-fast-tcg                     Disable TCG block chaining (even under --backend auto)\n");
-    fprintf(stdout, "  --backend <unicorn|auto|whp>      Select CPU backend (default: unicorn)\n");
+    fprintf(stdout, "  --backend <unicorn|auto|whp>      Select CPU backend (default: auto; unicorn forces Unicorn 2)\n");
     fprintf(stdout, "  --whp-check                       Probe Windows Hypervisor Platform availability and exit\n");
     fprintf(stdout, "  --host-step-simd                  Opt-in native host CPU stepping for unhandled SIMD/BMI opcodes\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
@@ -509,8 +509,8 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         return Res;
     }
 
-    if (KevlarGlobal::RequestedBackend != "unicorn") {
-        WhpDynLoad::BackendMode ReqMode = WhpDynLoad::BackendMode::Unicorn;
+    {
+        WhpDynLoad::BackendMode ReqMode = WhpDynLoad::BackendMode::Auto;
         (void)WhpDynLoad::ParseBackendMode(KevlarGlobal::RequestedBackend.c_str(), ReqMode);
         WhpDynLoad::BackendFlagRequirements Flags{};
         Flags.Diag = UnicornEmu::DiagnosticHooksEnabled;
@@ -526,6 +526,8 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
         Flags.WatchDrvWrites = KevlarGlobal::WatchDrvWrites;
         Flags.Gdb = KevlarGlobal::GdbPort > 0;
         Flags.TimingModel = !KevlarGlobal::TimingModelJsonPath.empty();
+        Flags.HasStopRva = KevlarGlobal::HasStopRva;
+        Flags.HostStepSimd = KevlarGlobal::HostStepSimdEnabled;
         Flags.ExplicitFastTcg = KevlarGlobal::FastTcgExplicitOn;
         Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
         Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();

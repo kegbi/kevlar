@@ -330,7 +330,8 @@ class TestKevlarConcurrencyAndGdb(KevlarTestBase):
         with tempfile.TemporaryDirectory() as tmp:
             _, summary = self.run_kevlar(Path(tmp), sys_bytes)
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
-            self.assertGreater(summary.get("total_insns", 0), 200, json.dumps(summary, indent=2))
+            if summary.get("backend", {}).get("active") == "unicorn":
+                self.assertGreater(summary.get("total_insns", 0), 200, json.dumps(summary, indent=2))
 
     def test_gdb_rsp_live_attach_registers_memory_breakpoint_step_and_continue(self) -> None:
         assert self.kevlar_exe is not None

@@ -355,6 +355,13 @@ void RecordSeh() {
     Get().AtomicSehCount.fetch_add(1, std::memory_order_relaxed);
 }
 
+void UndoLastSeh() {
+    auto& Counter = Get().AtomicSehCount;
+    uint32_t Cur = Counter.load(std::memory_order_relaxed);
+    while (Cur > 0 && !Counter.compare_exchange_weak(Cur, Cur - 1, std::memory_order_relaxed)) {
+    }
+}
+
 void RecordHostStepSimd() {
     Get().HostStepSimdCount.fetch_add(1, std::memory_order_relaxed);
 }

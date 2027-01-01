@@ -10,7 +10,7 @@
 
 namespace KevlarBackend {
 
-inline constexpr uint64_t kWhpPtPoolBaseGpa   = 0x00100000ULL;
+inline constexpr uint64_t kWhpPtPoolBaseGpa   = 0x001AD000ULL;
 inline constexpr uint64_t kWhpPtPoolSizeBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB (4096 4 KB PT frames)
 inline constexpr uint64_t kWhpGuestRamBaseGpa = 0x04000000ULL;
 inline constexpr uint64_t kWhpSysModSpanBytes = 0x80000000ULL;
@@ -34,10 +34,21 @@ public:
         const WhpDynLoad::WhpApi& Api,
         WHV_PARTITION_HANDLE Part,
         bool UseHwDirtyTracking,
-        bool EnableRxDirtyFallback = false);
+        bool EnableRxDirtyFallback = false,
+        bool* OutPtesInvalidated = nullptr);
 
     // Re-applies per-page PTE protection overrides from UnicornMem if protection epoch changed.
-    void RefreshProtections();
+    // Returns true if any PTEs were updated.
+    bool RefreshProtections();
+
+    // Applies a single-page PTE override (unmap or remap to HostPage) for self-ref PTE write-through.
+    bool ApplyPageOverride(
+        const WhpDynLoad::WhpApi& Api,
+        WHV_PARTITION_HANDLE Part,
+        uint64_t PageVa,
+        bool Present,
+        void* HostPage,
+        uint32_t UcPerms);
 
     bool TranslateGva(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte = nullptr) const;
     bool UpdatePageProtection(uint64_t PageVa, uint32_t UcPerms);

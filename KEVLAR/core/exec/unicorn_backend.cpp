@@ -269,18 +269,26 @@ bool UnicornBackend::ExportState(GuestCpuState& Out) const {
     Out.Xcr0 = InsnEmulator::GetEngineXcr0(Uc);
     uc_reg_read(Uc, UC_X86_REG_MXCSR, &Out.MxCsr);
 
+    auto ReadMsrOrGlobal = [&](uint32_t MsrId, uint64_t& OutVal) {
+        uint64_t Stored = 0;
+        if (UnicornEmu::TryGetMsrValue(Uc, MsrId, Stored)) {
+            OutVal = Stored;
+            return;
+        }
+        (void)ReadMsr(Uc, MsrId, OutVal);
+    };
     (void)ReadMsr(Uc, 0xC0000080u, Out.Efer);
-    (void)ReadMsr(Uc, 0xC0000081u, Out.Star);
-    (void)ReadMsr(Uc, 0xC0000082u, Out.Lstar);
-    (void)ReadMsr(Uc, 0xC0000083u, Out.Cstar);
-    (void)ReadMsr(Uc, 0xC0000084u, Out.Sfmask);
-    (void)ReadMsr(Uc, 0xC0000102u, Out.KernelGsBase);
-    (void)ReadMsr(Uc, 0xC0000103u, Out.TscAux);
+    ReadMsrOrGlobal(0xC0000081u, Out.Star);
+    ReadMsrOrGlobal(0xC0000082u, Out.Lstar);
+    ReadMsrOrGlobal(0xC0000083u, Out.Cstar);
+    ReadMsrOrGlobal(0xC0000084u, Out.Sfmask);
+    ReadMsrOrGlobal(0xC0000102u, Out.KernelGsBase);
+    ReadMsrOrGlobal(0xC0000103u, Out.TscAux);
     (void)ReadMsr(Uc, 0x1Bu, Out.ApicBase);
-    (void)ReadMsr(Uc, 0x277u, Out.Pat);
-    (void)ReadMsr(Uc, 0x174u, Out.SysenterCs);
-    (void)ReadMsr(Uc, 0x175u, Out.SysenterEsp);
-    (void)ReadMsr(Uc, 0x176u, Out.SysenterEip);
+    ReadMsrOrGlobal(0x277u, Out.Pat);
+    ReadMsrOrGlobal(0x174u, Out.SysenterCs);
+    ReadMsrOrGlobal(0x175u, Out.SysenterEsp);
+    ReadMsrOrGlobal(0x176u, Out.SysenterEip);
 
     bool YmmOk = true;
     for (int I = 0; I < 16; ++I) {
@@ -349,18 +357,23 @@ bool UnicornBackend::ImportState(const GuestCpuState& State) {
         uc_reg_write(Uc, UC_X86_REG_IDTR, &Idtr);
     }
 
+    auto SyncMsrBack = [&](uint32_t Id, uint64_t Val, bool SkipIfZero) {
+        if (SkipIfZero && Val == 0) return;
+        (void)WriteMsr(Uc, Id, Val);
+        (void)UnicornEmu::TrySetMsrValue(Uc, Id, Val);
+    };
     if (State.Efer != 0) (void)WriteMsr(Uc, 0xC0000080u, State.Efer);
-    if (State.Star != 0) (void)WriteMsr(Uc, 0xC0000081u, State.Star);
-    if (State.Lstar != 0) (void)WriteMsr(Uc, 0xC0000082u, State.Lstar);
-    if (State.Cstar != 0) (void)WriteMsr(Uc, 0xC0000083u, State.Cstar);
-    if (State.Sfmask != 0) (void)WriteMsr(Uc, 0xC0000084u, State.Sfmask);
-    if (State.KernelGsBase != 0) (void)WriteMsr(Uc, 0xC0000102u, State.KernelGsBase);
-    (void)WriteMsr(Uc, 0xC0000103u, State.TscAux);
+    SyncMsrBack(0xC0000081u, State.Star, true);
+    SyncMsrBack(0xC0000082u, State.Lstar, true);
+    SyncMsrBack(0xC0000083u, State.Cstar, true);
+    SyncMsrBack(0xC0000084u, State.Sfmask, true);
+    SyncMsrBack(0xC0000102u, State.KernelGsBase, true);
+    SyncMsrBack(0xC0000103u, State.TscAux, false);
     if (State.ApicBase != 0) (void)WriteMsr(Uc, 0x1Bu, State.ApicBase);
-    if (State.Pat != 0) (void)WriteMsr(Uc, 0x277u, State.Pat);
-    (void)WriteMsr(Uc, 0x174u, State.SysenterCs);
-    (void)WriteMsr(Uc, 0x175u, State.SysenterEsp);
-    (void)WriteMsr(Uc, 0x176u, State.SysenterEip);
+    SyncMsrBack(0x277u, State.Pat, true);
+    SyncMsrBack(0x174u, State.SysenterCs, false);
+    SyncMsrBack(0x175u, State.SysenterEsp, false);
+    SyncMsrBack(0x176u, State.SysenterEip, false);
 
     InsnEmulator::SetEngineXcr0(Uc, State.Xcr0);
     uint32_t Mx = State.MxCsr;

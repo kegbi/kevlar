@@ -2,6 +2,7 @@
 #include "mm_virtual.h"
 #include "api/nt/nt_memory.h"
 #include "core/memory/guest_page_tables.h"
+#include "core/exec/whp_backend.h"
 #include "host/config/kevlar_telemetry.h"
 #include <PEMapper/pefile.h>
 #include <cctype>
@@ -667,6 +668,9 @@ PVOID h_MmMapLockedPagesWithReservedMapping(PVOID MappingAddress, ULONG PoolTag,
     }
     if (DirectAliased && PinnedSrc) {
         ProcessVmManager::PinHostBuffer(PinnedSrc);
+        for (uint64_t Off = 0; Off < SpanSize; Off += 0x1000ULL) {
+            KevlarBackend::NotifyWhpPageOverride(MappingPageBase + Off, true, (uint8_t*)HostPageSrc + Off, UC_PROT_ALL);
+        }
     }
 
     void* HostDst = OrigMappingHost ? ((uint8_t*)OrigMappingHost + HostMdl->ByteOffset) : UnicornMem::UcToHost((uint64_t)Ret);
@@ -706,9 +710,14 @@ void h_MmUnmapReservedMapping(PVOID BaseAddress, ULONG PoolTag, PMDL MemoryDescr
             uc_engine* Uc = UnicornThread::GetCurrentEngine();
             if (!Uc) Uc = UnicornEmu::PrimaryEngine;
             if (Uc && Rec.OrigMappingHost && Rec.MappedSpanSize > 0) {
-                std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
-                uc_mem_unmap(Uc, Rec.MappingPageBase, Rec.MappedSpanSize);
-                uc_mem_map_ptr(Uc, Rec.MappingPageBase, Rec.MappedSpanSize, UC_PROT_ALL, Rec.OrigMappingHost);
+                {
+                    std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
+                    uc_mem_unmap(Uc, Rec.MappingPageBase, Rec.MappedSpanSize);
+                    uc_mem_map_ptr(Uc, Rec.MappingPageBase, Rec.MappedSpanSize, UC_PROT_ALL, Rec.OrigMappingHost);
+                }
+                for (uint64_t Off = 0; Off < Rec.MappedSpanSize; Off += 0x1000ULL) {
+                    KevlarBackend::NotifyWhpPageOverride(Rec.MappingPageBase + Off, true, (uint8_t*)Rec.OrigMappingHost + Off, UC_PROT_ALL);
+                }
             }
             if (Rec.PinnedSrcPage) {
                 ProcessVmManager::UnpinHostBuffer(Rec.PinnedSrcPage);

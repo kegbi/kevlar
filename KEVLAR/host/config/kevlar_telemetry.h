@@ -78,7 +78,7 @@ struct KstructAccessRecord { std::string StructName; uint64_t Offset = 0; uint32
 struct MmCopyRecord { bool IsPhysical = false; uint64_t SourceAddr = 0, TargetAddr = 0, Size = 0, BytesTransferred = 0, CallerRva = 0; uint32_t Status = 0; };
 
 struct BackendTelemetry {
-    std::string Requested = "unicorn";
+    std::string Requested = "auto";
     std::string Active = "unicorn";
     bool WhpAvailable = false;
     std::string WhpProbeReason = "not_probed";
@@ -201,6 +201,7 @@ void RecordCallback(const char* Kind, uint64_t CallbackAddr, uint64_t CallerRva,
 void RecordVfsPath(const std::wstring& Path);
 void RecordVregPath(const std::wstring& Path);
 void RecordSeh();
+void UndoLastSeh();
 void RecordHostStepSimd();
 void RecordIoctlReplay(const IoctlReplayRecord& Rec);
 void RecordBb(uint64_t Rip, uint64_t Rva, uint32_t Size, uint32_t Capacity);

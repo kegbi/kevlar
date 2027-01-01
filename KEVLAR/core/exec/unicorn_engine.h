@@ -300,6 +300,7 @@ uint32_t ReadSyntheticPciConfigBytes(uint32_t Bus, uint32_t Dev, uint32_t Func, 
 void ResetPortIoState();
 PendingSehResume& GetPendingSehResume();
 bool ConsumePendingSehResume(uc_engine* Uc, uint64_t& OutTargetRip);
+void ClassifyGpException(uc_engine* Uc, uint64_t Rip, uint32_t& OutCode, uint64_t& OutFaultAddr, uint64_t& OutAccessType);
 extern bool DiagnosticHooksEnabled;
 extern bool SehDispatchEnabled;
 extern bool ModuleReadLoggingEnabled;

@@ -1,6 +1,7 @@
 #include "core/memory/unicorn_memory.h"
 #include "core/memory/guest_page_tables.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_backend.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -120,6 +121,7 @@ void UnicornMem::SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_
         }
     }
     GuestPageTables::NotifyVaRangeChanged(Start, End);
+    KevlarBackend::NotifyWhpMemoryLayoutChanged();
 }
 
 void UnicornMem::SetLogicalPageProtection(uint64_t UcAddr, uint64_t Size, uint32_t Perms) {

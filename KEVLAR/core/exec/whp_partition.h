@@ -4,6 +4,7 @@
 #include "core/exec/whp_page_tables.h"
 #include "core/memory/dirty_page_tracker.h"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -30,7 +31,11 @@ public:
     void CancelVp(uint32_t VpIndex);
     void CancelAllVps();
 
-    bool SyncRegions();
+    bool SyncRegions(bool* OutPtesInvalidated = nullptr);
+    void NotifyMemoryLayoutChanged();
+    void NotifyPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32_t UcPerms);
+    uint64_t GetTlbEpoch() const noexcept { return TlbEpoch_.load(std::memory_order_acquire); }
+    void BumpTlbEpoch() noexcept { TlbEpoch_.fetch_add(1, std::memory_order_acq_rel); }
     uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);
     void ClearDirtyBitmaps();
 
@@ -49,7 +54,7 @@ private:
     WhpSharedPartition() = default;
     ~WhpSharedPartition();
 
-    bool ConfigureAndCreateVps(const WhpDynLoad::WhpProbeResult& ProbeRes, uint32_t RequestedVps, std::string& OutErr);
+    bool ConfigureAndCreateVps(const WhpDynLoad::WhpProbeResult& ProbeRes, uint32_t RequestedVps, std::string& OutErr, bool EnableMsrActionList = true);
 
     mutable std::shared_mutex PartLock_;
     std::mutex VpLock_;
@@ -63,6 +68,7 @@ private:
     bool SupportsVpStateXsave_ = false;
     bool SupportsLegacyXsave_ = false;
     bool SupportsRdtscExit_ = false;
+    std::atomic<uint64_t> TlbEpoch_{ 0 };
     WhpGpaPageTableManager PtMgr_;
 };
 

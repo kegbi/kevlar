@@ -259,41 +259,47 @@ class TestMmSectionAndFileInfo(KevlarTestBase):
 
         def build_code(a: Asm64, iat: dict[str, int]) -> int:
             _prolog(a)
-            # KUSD.ProcessorFeatures[39] (AVX) == 0
+            # Load KUSD.ProcessorFeatures[39] (AVX) into R13 and [40] (AVX2) into R14
             a.mov_reg_imm64(R12, KUSD_VA + 0x274)
-            a.emit(b"\x41\x0F\xB6\x44\x24\x27")  # [39]
-            _fail_if_ne_imm32(a, 0, 1)
-            # KUSD.ProcessorFeatures[40] (AVX2) == 0
-            a.emit(b"\x41\x0F\xB6\x44\x24\x28")  # [40]
-            _fail_if_ne_imm32(a, 0, 2)
+            a.emit(b"\x45\x0F\xB6\x6C\x24\x27")  # movzx r13d, byte ptr [r12+39]
+            a.emit(b"\x45\x0F\xB6\x74\x24\x28")  # movzx r14d, byte ptr [r12+40]
 
-            # CPUID leaf 1 ECX bit 28 (AVX) == 0
+            # CPUID leaf 1 ECX bit 28 (AVX) must equal KUSD.ProcessorFeatures[39]
             a.mov_reg_imm64(RAX, 1)
             a.xor_reg_reg(RCX)
             a.emit(b"\x0F\xA2")
             a.emit(b"\x89\xC8")
             a.emit(b"\xC1\xE8\x1C")
             a.emit(b"\x83\xE0\x01")
-            _fail_if_ne_imm32(a, 0, 3)
+            a.emit(b"\x44\x39\xE8")  # cmp eax, r13d
+            a.jz("avx_coherent")
+            a.mov_reg_imm64(RAX, 0xC0006001)
+            a.jmp_label("epilog")
+            a.label("avx_coherent")
 
-            # CPUID leaf 7 subleaf 0 EBX bit 5 (AVX2) == 0
+            # CPUID leaf 7 subleaf 0 EBX bit 5 (AVX2) must equal KUSD.ProcessorFeatures[40]
             a.mov_reg_imm64(RAX, 7)
             a.xor_reg_reg(RCX)
             a.emit(b"\x0F\xA2")
             a.emit(b"\x89\xD8")
             a.emit(b"\xC1\xE8\x05")
             a.emit(b"\x83\xE0\x01")
-            _fail_if_ne_imm32(a, 0, 4)
+            a.emit(b"\x44\x39\xF0")  # cmp eax, r14d
+            a.jz("avx2_coherent")
+            a.mov_reg_imm64(RAX, 0xC0006002)
+            a.jmp_label("epilog")
+            a.label("avx2_coherent")
 
             a.xor_reg_reg(RAX)
             _epilog(a)
             return 0x1000
 
         sys_bytes = build_synthetic_sys(imports, build_code)
-        with tempfile.TemporaryDirectory() as tmp:
-            _, summary = self.run_kevlar(Path(tmp), sys_bytes)
-            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
-            self.assertEqual(summary["unimplemented_stubs"], [])
+        for label, extra in (("auto", []), ("unicorn", ["--backend", "unicorn"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, summary = self.run_kevlar(Path(tmp), sys_bytes, extra_args=extra)
+                self.assertEqual(int(summary["driver_entry_status"], 16), 0, f"{label}: {json.dumps(summary, indent=2)}")
+                self.assertEqual(summary["unimplemented_stubs"], [])
 
     def test_mm_create_section_sec_image_no_execute_on_execute_handle(self) -> None:
         imports = [

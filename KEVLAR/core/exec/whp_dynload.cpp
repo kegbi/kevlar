@@ -87,7 +87,9 @@ const char* FindWhpIncompatibleFlag(const BackendFlagRequirements& Flags, const 
     if (Flags.ProfileKstruct) return "--profile-kstruct";
     if (Flags.WatchDrvWrites) return "--watch-drv-writes";
     if (Flags.Gdb) return "--gdb";
-    if (Flags.WatchRvaCount > 4) return "--watch-rva(>4)";
+    if (Flags.HasStopRva) return "--stop-rva";
+    if (Flags.HostStepSimd) return "--host-step-simd";
+    if (Flags.WatchRvaCount > 0) return "--watch-rva";
     if (Flags.TimingModel && !ProbeResult.SupportsRdtscExit) return "--timing-model";
     return nullptr;
 }
@@ -104,7 +106,8 @@ bool HasBlockHookOrInspectFlag(const BackendFlagRequirements& Flags) {
            Flags.MaxInsns ||
            Flags.ProfileKstruct ||
            Flags.WatchDrvWrites ||
-           Flags.Gdb;
+           Flags.Gdb ||
+           Flags.HasStopRva;
 }
 
 void RunProbeLocked() {

@@ -205,46 +205,43 @@ int main(int Argc, char* Argv[]) {
 
     {
         KevlarTelemetry::BackendTelemetry Bt;
+        const auto& ProbeRes = WhpDynLoad::Probe();
         Bt.Requested = KevlarGlobal::RequestedBackend;
-        Bt.Active = "unicorn";
-        Bt.FastTcg = KevlarGlobal::FastTcgMode;
-        if (KevlarGlobal::RequestedBackend != "unicorn" || !KevlarGlobal::SummaryJsonPath.empty()) {
-            const auto& ProbeRes = WhpDynLoad::Probe();
-            Bt.WhpAvailable = ProbeRes.Available;
-            Bt.WhpProbeReason = ProbeRes.Reason;
-            if (KevlarGlobal::RequestedBackend != "unicorn") {
-                WhpDynLoad::BackendMode ReqMode = WhpDynLoad::BackendMode::Unicorn;
-                (void)WhpDynLoad::ParseBackendMode(KevlarGlobal::RequestedBackend.c_str(), ReqMode);
-                WhpDynLoad::BackendFlagRequirements Flags{};
-                Flags.Diag = UnicornEmu::DiagnosticHooksEnabled;
-                Flags.ModReads = UnicornEmu::ModuleReadLoggingEnabled;
-                Flags.Trace = !KevlarGlobal::TraceOutPath.empty();
-                Flags.CheckTrace = !KevlarGlobal::CheckTracePath.empty();
-                Flags.AflBitmap = !KevlarGlobal::AflBitmapPath.empty();
-                Flags.CoverageOut = !KevlarGlobal::CoverageOutPath.empty();
-                Flags.CoverageBase = !KevlarGlobal::CoverageBasePath.empty();
-                Flags.BbRing = KevlarGlobal::BbRingCapacity > 0;
-                Flags.MaxInsns = KevlarGlobal::MaxInsns > 0;
-                Flags.ProfileKstruct = !KevlarGlobal::ProfileKstructPath.empty();
-                Flags.WatchDrvWrites = KevlarGlobal::WatchDrvWrites;
-                Flags.Gdb = KevlarGlobal::GdbPort > 0;
-                Flags.TimingModel = !KevlarGlobal::TimingModelJsonPath.empty();
-                Flags.ExplicitFastTcg = KevlarGlobal::FastTcgExplicitOn;
-                Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
-                Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
-                const auto Sel = WhpDynLoad::ResolveBackendSelection(
-                    ReqMode, Flags, ProbeRes, /*WhpExecutionImplemented=*/true);
-                Bt.Active = WhpDynLoad::BackendModeName(Sel.Active);
-                Bt.FallbackReason = Sel.FallbackReason;
-                Bt.FastTcg = Sel.EnableFastTcg;
-                Bt.Switches = Sel.Switches;
-                KevlarGlobal::UseWhpBackend = (Sel.Active == WhpDynLoad::BackendMode::Whp);
-                KevlarGlobal::WhpAllowFallbackToUnicorn = (ReqMode == WhpDynLoad::BackendMode::Auto);
-                if (ReqMode == WhpDynLoad::BackendMode::Auto && Sel.Active == WhpDynLoad::BackendMode::Unicorn) {
-                    Logger::Log("{YEL}[BACKEND] auto -> unicorn (reason=%s, fast_tcg=%d){RESET}\n",
-                        Sel.FallbackReason.c_str(), Sel.EnableFastTcg ? 1 : 0);
-                }
-            }
+        Bt.WhpAvailable = ProbeRes.Available;
+        Bt.WhpProbeReason = ProbeRes.Reason;
+
+        WhpDynLoad::BackendMode ReqMode = WhpDynLoad::BackendMode::Auto;
+        (void)WhpDynLoad::ParseBackendMode(KevlarGlobal::RequestedBackend.c_str(), ReqMode);
+        WhpDynLoad::BackendFlagRequirements Flags{};
+        Flags.Diag = UnicornEmu::DiagnosticHooksEnabled;
+        Flags.ModReads = UnicornEmu::ModuleReadLoggingEnabled;
+        Flags.Trace = !KevlarGlobal::TraceOutPath.empty();
+        Flags.CheckTrace = !KevlarGlobal::CheckTracePath.empty();
+        Flags.AflBitmap = !KevlarGlobal::AflBitmapPath.empty();
+        Flags.CoverageOut = !KevlarGlobal::CoverageOutPath.empty();
+        Flags.CoverageBase = !KevlarGlobal::CoverageBasePath.empty();
+        Flags.BbRing = KevlarGlobal::BbRingCapacity > 0;
+        Flags.MaxInsns = KevlarGlobal::MaxInsns > 0;
+        Flags.ProfileKstruct = !KevlarGlobal::ProfileKstructPath.empty();
+        Flags.WatchDrvWrites = KevlarGlobal::WatchDrvWrites;
+        Flags.Gdb = KevlarGlobal::GdbPort > 0;
+        Flags.TimingModel = !KevlarGlobal::TimingModelJsonPath.empty();
+        Flags.HasStopRva = KevlarGlobal::HasStopRva;
+        Flags.HostStepSimd = KevlarGlobal::HostStepSimdEnabled;
+        Flags.ExplicitFastTcg = KevlarGlobal::FastTcgExplicitOn;
+        Flags.ExplicitNoFastTcg = KevlarGlobal::FastTcgExplicitOff;
+        Flags.WatchRvaCount = KevlarGlobal::WatchRvas.size();
+        const auto Sel = WhpDynLoad::ResolveBackendSelection(
+            ReqMode, Flags, ProbeRes, /*WhpExecutionImplemented=*/true);
+        Bt.Active = WhpDynLoad::BackendModeName(Sel.Active);
+        Bt.FallbackReason = Sel.FallbackReason;
+        Bt.FastTcg = Sel.EnableFastTcg;
+        Bt.Switches = Sel.Switches;
+        KevlarGlobal::UseWhpBackend = (Sel.Active == WhpDynLoad::BackendMode::Whp);
+        KevlarGlobal::WhpAllowFallbackToUnicorn = (ReqMode == WhpDynLoad::BackendMode::Auto);
+        if (ReqMode == WhpDynLoad::BackendMode::Auto && Sel.Active == WhpDynLoad::BackendMode::Unicorn) {
+            Logger::Log("{YEL}[BACKEND] auto -> unicorn (reason=%s, fast_tcg=%d){RESET}\n",
+                Sel.FallbackReason.c_str(), Sel.EnableFastTcg ? 1 : 0);
         }
         KevlarTelemetry::SetBackendInfo(Bt);
     }

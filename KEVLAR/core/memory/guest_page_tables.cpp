@@ -1,5 +1,6 @@
 #include "include/unaligned_io.h"
 #include "core/memory/guest_page_tables_internal.h"
+#include "core/exec/whp_backend.h"
 #include <PEMapper/pefile.h>
 #include <algorithm>
 #include <cstring>
@@ -299,6 +300,7 @@ void ApplyPteValueToEngine(uc_engine* Uc, uint64_t TargetPageVa, uint64_t NewPte
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         uc_mem_unmap(Uc, TargetPageVa, 0x1000ULL);
         uc_ctl_remove_cache(Uc, TargetPageVa, TargetPageVa + 0x1000ULL);
+        KevlarBackend::NotifyWhpPageOverride(TargetPageVa, false, nullptr, 0);
         return;
     }
 
@@ -326,6 +328,7 @@ void ApplyPteValueToEngine(uc_engine* Uc, uint64_t TargetPageVa, uint64_t NewPte
     uc_mem_unmap(Uc, TargetPageVa, 0x1000ULL);
     uc_mem_map_ptr(Uc, TargetPageVa, 0x1000ULL, NewPerms, NewHostPage);
     uc_ctl_remove_cache(Uc, TargetPageVa, TargetPageVa + 0x1000ULL);
+    KevlarBackend::NotifyWhpPageOverride(TargetPageVa, true, NewHostPage, NewPerms);
 }
 
 void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t NewPde) {

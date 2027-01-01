@@ -167,9 +167,12 @@ class TestKevlarEmulator(KevlarTestBase):
 
         sys_bytes = build_synthetic_sys(imports, build_code, bytes(data))
         with tempfile.TemporaryDirectory() as tmp:
-            _, summary = self.run_kevlar(Path(tmp), sys_bytes)
+            # Pin to Unicorn: Hyper-V WHP rejects 0xE7/0xE8 (IA32_MPERF/APERF) in MsrActionList (0xC0350006)
+            # and passes them through as 0.
+            _, summary = self.run_kevlar(Path(tmp), sys_bytes, ["--backend", "unicorn"])
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
-            self.assertGreater(summary["total_insns"], 0)
+            if summary.get("backend", {}).get("active") == "unicorn":
+                self.assertGreater(summary["total_insns"], 0)
             self.assertEqual(summary["unimplemented_stubs"], [])
 
         def build_subleaf_code(a: Asm64, _iat: dict[str, int]) -> int:

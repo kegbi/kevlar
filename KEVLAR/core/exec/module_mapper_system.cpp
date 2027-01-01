@@ -2,6 +2,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/timing_spoof.h"
+#include "core/exec/whp_dynload.h"
 #include <Logger/Logger.h>
 #include <PEMapper/pefile.h>
 #include <SymParser/symparser.hpp>
@@ -286,6 +287,15 @@ uint64_t UnicornEmu::MapKuserSharedData() {
             if (auto L7 = Prof.CpuidSubLeaves.find(0x07ULL << 32); L7 != Prof.CpuidSubLeaves.end()) {
                 Kusd[0x274 + 22] = (L7->second[1] & (1u << 0)) ? 1u : 0u;  // RDWRFSGSBASE
                 Kusd[0x274 + 40] = (L7->second[1] & (1u << 5)) ? 1u : 0u;  // AVX2
+            }
+        } else if (KevlarGlobal::UseWhpBackend) {
+            WHV_PROCESSOR_XSAVE_FEATURES XsaveCaps{};
+            XsaveCaps.AsUINT64 = WhpDynLoad::Probe().XsaveFeatures;
+            if (XsaveCaps.AvxSupport) {
+                Kusd[0x274 + 39] = 1u; // AVX (matches WHP XCR0=0x7 and CPUID(1).ECX[28])
+                if (XsaveCaps.Avx2Support) {
+                    Kusd[0x274 + 40] = 1u; // AVX2 (matches WHP CPUID(7,0).EBX[5])
+                }
             }
         }
 

@@ -525,7 +525,9 @@ class TestKevlarPagingPhysmemInsn(KevlarTestBase):
             save_dir = tpath / "save_run"
             snap_dir = tpath / "snap"
             save_dir.mkdir()
-            _, summary = self.run_kevlar(save_dir, sys_bytes, extra_args=["--save-snapshot", str(snap_dir)])
+            _, summary = self.run_kevlar(
+                save_dir, sys_bytes, extra_args=["--backend", "unicorn", "--save-snapshot", str(snap_dir)]
+            )
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
             self.assertEqual(summary["seh_count"], 0, json.dumps(summary, indent=2))
 
@@ -534,7 +536,7 @@ class TestKevlarPagingPhysmemInsn(KevlarTestBase):
             cp_load, sum_load = self.run_kevlar(
                 load_dir,
                 sys_bytes,
-                extra_args=["--load-snapshot", str(snap_dir), "--test-unload"],
+                extra_args=["--backend", "unicorn", "--load-snapshot", str(snap_dir), "--test-unload"],
             )
             self.assertTrue(sum_load["driver_unload_executed"], json.dumps(sum_load, indent=2))
             self.assertEqual(sum_load["seh_count"], 0, json.dumps(sum_load, indent=2))

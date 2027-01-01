@@ -332,7 +332,9 @@ void ResumeAfterSehDispatch(uc_engine* Uc, bool ResetOldException = false) {
     uc_emu_stop(Uc);
 }
 
-void ClassifyGpException(uc_engine* Uc, uint64_t Rip, uint32_t& OutCode, uint64_t& OutFaultAddr, uint64_t& OutAccessType) {
+} // namespace
+
+void UnicornEmu::ClassifyGpException(uc_engine* Uc, uint64_t Rip, uint32_t& OutCode, uint64_t& OutFaultAddr, uint64_t& OutAccessType) {
     OutCode = STATUS_ACCESS_VIOLATION_EX;
     OutFaultAddr = 0xFFFFFFFFFFFFFFFFULL;
     OutAccessType = 0ULL;
@@ -407,7 +409,6 @@ void ClassifyGpException(uc_engine* Uc, uint64_t Rip, uint32_t& OutCode, uint64_
         }
     }
 }
-} // namespace
 
 void UnicornEmu::Hooks::OnInterrupt(uc_engine* Uc, uint32_t IntNo, void* UserData) {
     (void)UserData;
@@ -695,7 +696,7 @@ void UnicornEmu::Hooks::OnInterrupt(uc_engine* Uc, uint32_t IntNo, void* UserDat
         uint32_t GpCode = STATUS_ACCESS_VIOLATION_EX;
         uint64_t GpFaultAddr = 0xFFFFFFFFFFFFFFFFULL;
         uint64_t GpAccessType = 0ULL;
-        ClassifyGpException(Uc, Rip, GpCode, GpFaultAddr, GpAccessType);
+        UnicornEmu::ClassifyGpException(Uc, Rip, GpCode, GpFaultAddr, GpAccessType);
         Logger::Log("{MAG}GPF (INT 0x%x) at RIP=0x%llx -> code=0x%08x - attempting SEH dispatch{RESET}\n", IntNo, Rip, GpCode);
         if (SehDispatch::DispatchException(Uc, GpCode, GpFaultAddr, GpAccessType)) {
             ResumeAfterSehDispatch(Uc, true);

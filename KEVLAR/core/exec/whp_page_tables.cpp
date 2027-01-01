@@ -237,8 +237,10 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     const WhpDynLoad::WhpApi& Api,
     WHV_PARTITION_HANDLE Part,
     bool UseHwDirtyTracking,
-    bool EnableRxDirtyFallback)
+    bool EnableRxDirtyFallback,
+    bool* OutPtesInvalidated)
 {
+    if (OutPtesInvalidated) *OutPtesInvalidated = false;
     if (!Part || !Api.MapGpaRange) return false;
     std::vector<MemoryRegion> Snapshot;
     {
@@ -250,6 +252,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     if (!PtPool_) return false;
     UseHwDirtyTracking_ = UseHwDirtyTracking;
     EnableRxDirtyFallback_ = EnableRxDirtyFallback;
+    bool Invalidated = false;
 
     const uint64_t CurEraseEpoch = UnicornEmu::RegionsEraseEpoch.load(std::memory_order_acquire);
     if (CurEraseEpoch != LastEraseEpoch_) {
@@ -268,6 +271,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
                     Api.UnmapGpaRange(Part, Old.GpaBase, Old.Size);
                     HostPtrToGpa_.erase(Old.HostPtr);
                 }
+                Invalidated = true;
                 It = ActiveRegions_.erase(It);
             } else {
                 ++It;
@@ -299,6 +303,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
                 Api.UnmapGpaRange(Part, Old.GpaBase, Old.Size);
                 HostPtrToGpa_.erase(Old.HostPtr);
             }
+            Invalidated = true;
             ActiveRegions_.erase(Existing);
         }
 
@@ -359,15 +364,15 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
         ActiveRegions_[Base] = Entry;
     }
 
-    LastProtEpoch_ = UnicornMem::GetProtectionEpoch();
+    if (OutPtesInvalidated) *OutPtesInvalidated = Invalidated;
     return true;
 }
 
-void WhpGpaPageTableManager::RefreshProtections() {
+bool WhpGpaPageTableManager::RefreshProtections() {
     std::unique_lock<std::shared_mutex> Lock(Mu_);
-    if (!PtPool_) return;
+    if (!PtPool_) return false;
     const uint64_t CurEpoch = UnicornMem::GetProtectionEpoch();
-    if (CurEpoch == LastProtEpoch_) return;
+    if (CurEpoch == LastProtEpoch_) return false;
     LastProtEpoch_ = CurEpoch;
 
     for (const auto& [Base, Entry] : ActiveRegions_) {
@@ -378,6 +383,61 @@ void WhpGpaPageTableManager::RefreshProtections() {
             Map4kPte(PageVa, Entry.GpaBase + Off, PagePerms, false, Entry.IsReadOnly || IsReadOnlyKusdGva(PageVa));
         }
     }
+    return true;
+}
+
+bool WhpGpaPageTableManager::ApplyPageOverride(
+    const WhpDynLoad::WhpApi& Api,
+    WHV_PARTITION_HANDLE Part,
+    uint64_t PageVa,
+    bool Present,
+    void* HostPage,
+    uint32_t UcPerms)
+{
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    if (!PtPool_) return false;
+    const uint64_t Aligned = AlignDown4K(PageVa);
+    if (!Present || !HostPage) {
+        Unmap4kPte(Aligned);
+        return true;
+    }
+
+    const auto* TargetPtr = static_cast<const uint8_t*>(HostPage);
+    uint64_t Gpa = 0;
+    bool FoundGpa = false;
+    for (const auto& [Base, Entry] : ActiveRegions_) {
+        (void)Base;
+        if (!Entry.HostPtr || Entry.Size == 0) continue;
+        const auto* RegStart = static_cast<const uint8_t*>(Entry.HostPtr);
+        const auto* RegEnd = RegStart + Entry.Size;
+        if (TargetPtr >= RegStart && TargetPtr < RegEnd) {
+            Gpa = Entry.GpaBase + static_cast<uint64_t>(TargetPtr - RegStart);
+            FoundGpa = true;
+            break;
+        }
+    }
+
+    if (!FoundGpa) {
+        if (!Part || !Api.MapGpaRange) return false;
+        auto AliasIt = HostPtrToGpa_.find(HostPage);
+        if (AliasIt != HostPtrToGpa_.end()) {
+            Gpa = AliasIt->second;
+            FoundGpa = true;
+        } else {
+            Gpa = NextGuestGpa_;
+            NextGuestGpa_ += 0x2000ULL;
+            const WHV_MAP_GPA_RANGE_FLAGS Flags =
+                WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+            if (FAILED(Api.MapGpaRange(Part, HostPage, Gpa, kPageSize, Flags))) {
+                return false;
+            }
+            HostPtrToGpa_[HostPage] = Gpa;
+            FoundGpa = true;
+        }
+    }
+
+    if (!FoundGpa) return false;
+    return Map4kPte(Aligned, Gpa & kPageMask, UcPerms, false, IsReadOnlyKusdGva(Aligned));
 }
 
 bool WhpGpaPageTableManager::TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte) const {

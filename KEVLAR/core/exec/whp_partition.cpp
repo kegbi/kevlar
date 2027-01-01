@@ -23,7 +23,8 @@ bool WhpSharedPartition::IsInitialized() const noexcept {
 bool WhpSharedPartition::ConfigureAndCreateVps(
     const WhpDynLoad::WhpProbeResult& ProbeRes,
     uint32_t RequestedVps,
-    std::string& OutErr)
+    std::string& OutErr,
+    bool EnableMsrActionList)
 {
     HRESULT Hr = Api_.CreatePartition(&Part_);
     if (FAILED(Hr) || !Part_) {
@@ -87,10 +88,37 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         Logger::Log("{YEL}[WHP] SetX64MsrExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
     }
 
+    bool AppliedMsrActionList = false;
+    if (EnableMsrActionList) {
+        // Intercept GP/Fixed PMCs. Note: Hyper-V WHP rejects 0xE7/0xE8 (IA32_MPERF/APERF)
+        // at SetupPartition with 0xC0350006, so they are intentionally excluded.
+        static constexpr uint32_t kInterceptMsrs[] = {
+            0xC1u, 0xC2u, 0xC3u, 0xC4u,
+            0x309u, 0x30Au, 0x30Bu,
+        };
+        WHV_MSR_ACTION_ENTRY MsrActions[sizeof(kInterceptMsrs) / sizeof(kInterceptMsrs[0])]{};
+        for (size_t I = 0; I < (sizeof(kInterceptMsrs) / sizeof(kInterceptMsrs[0])); ++I) {
+            MsrActions[I].Index = kInterceptMsrs[I];
+            MsrActions[I].ReadAction = WHvMsrActionExit;
+            MsrActions[I].WriteAction = WHvMsrActionExit;
+            MsrActions[I].Reserved = 0;
+        }
+        Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeMsrActionList, MsrActions, sizeof(MsrActions));
+        if (SUCCEEDED(Hr)) {
+            AppliedMsrActionList = true;
+        } else {
+            Logger::Log("{YEL}[WHP] MsrActionList rejected hr=0x%08lX; continuing without PMC intercepts{RESET}\n", Hr);
+        }
+    }
+
     Hr = Api_.SetupPartition(Part_);
     if (FAILED(Hr)) {
         Api_.DeletePartition(Part_);
         Part_ = nullptr;
+        if (AppliedMsrActionList) {
+            Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with MsrActionList; retrying without it{RESET}\n", Hr);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, false);
+        }
         char Buf[64] = {};
         std::snprintf(Buf, sizeof(Buf), "setup_partition_failed_0x%08lx", (unsigned long)Hr);
         OutErr = Buf;
@@ -253,17 +281,45 @@ void WhpSharedPartition::CancelVp(uint32_t VpIndex) {
 }
 
 void WhpSharedPartition::CancelAllVps() {
+    uint32_t ActiveMask = 0;
+    {
+        std::lock_guard<std::mutex> VpGuard(VpLock_);
+        ActiveMask = VpInUseMask_;
+    }
     std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
     if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor) return;
     for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-        Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+        if ((ActiveMask & (1u << Vp)) != 0u) {
+            Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+        }
     }
 }
 
-bool WhpSharedPartition::SyncRegions() {
+bool WhpSharedPartition::SyncRegions(bool* OutPtesInvalidated) {
     std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
     if (!Initialized_ || !Part_) return false;
-    return PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_);
+    return PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_, OutPtesInvalidated);
+}
+
+void WhpSharedPartition::NotifyMemoryLayoutChanged() {
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_ || !Part_) return;
+        PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_, nullptr);
+        PtMgr_.RefreshProtections();
+    }
+    BumpTlbEpoch();
+    CancelAllVps();
+}
+
+void WhpSharedPartition::NotifyPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32_t UcPerms) {
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_ || !Part_) return;
+        PtMgr_.ApplyPageOverride(Api_, Part_, PageVa, Present, HostPage, UcPerms);
+    }
+    BumpTlbEpoch();
+    CancelAllVps();
 }
 
 uint64_t WhpSharedPartition::QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker) {

@@ -64,6 +64,8 @@ public:
     const std::string& LastInitError() const noexcept { return LastInitError_; }
 
     bool SyncRegions();
+    bool SyncTlbEpochIfNeeded();
+    uint64_t GetLogicalCr3() const noexcept { return LogicalCr3_; }
     uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);
 
     // Fast VP0 register helpers used by exit dispatcher.
@@ -100,6 +102,7 @@ private:
     bool SupportsLegacyXsave_ = false;
     bool SupportsRdtscExit_ = false;
     uint64_t LogicalCr3_ = 0x1AD002ULL;
+    uint64_t LocalTlbEpoch_ = 0;
     // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
     uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
     const std::atomic<bool>* ExternalStopFlag_ = nullptr;
@@ -112,6 +115,9 @@ private:
 void CancelAllActiveWhpBackends();
 // Called when terminating a specific worker thread.
 void CancelWhpBackendsForOsTid(DWORD OsTid);
+// Called by UnicornMem::SetPageProtection and GuestPageTables::ApplyPteValueToEngine for cross-VP TLB shootdown.
+void NotifyWhpMemoryLayoutChanged();
+void NotifyWhpPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32_t UcPerms);
 
 // Thread-local marker indicating the current host thread is actively dispatching a WHP VP.
 bool IsCurrentThreadRunningWhp() noexcept;

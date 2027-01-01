@@ -261,6 +261,20 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
             self.assertFalse(bat["fast_tcg"])
             self.assertEqual(bat["fallback_reason"], "flag_requires_unicorn:--trace")
 
+            # Default (no --backend flag) is now "auto".
+            def_dir = root / "default_backend"
+            def_dir.mkdir()
+            cp_def, sum_def = self.run_kevlar(def_dir, ret0, [])
+            self.assertEqual(cp_def.returncode, 0, cp_def.stdout + cp_def.stderr)
+            bd = sum_def["backend"]
+            self.assertEqual(bd["requested"], "auto")
+            if bd["whp_available"]:
+                self.assertEqual(bd["active"], "whp")
+                self.assertFalse(bd["fast_tcg"])
+            else:
+                self.assertEqual(bd["active"], "unicorn")
+                self.assertTrue(bd["fast_tcg"])
+
     def test_fast_tcg_privileged_and_vex_opcodes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cp, summary = self.run_kevlar(Path(tmp), _build_fast_tcg_privileged_sys(), ["--fast-tcg"])

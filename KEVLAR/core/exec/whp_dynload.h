@@ -159,6 +159,8 @@ struct BackendFlagRequirements {
     bool WatchDrvWrites = false;
     bool Gdb = false;
     bool TimingModel = false;
+    bool HasStopRva = false;
+    bool HostStepSimd = false;
     bool ExplicitFastTcg = false;
     bool ExplicitNoFastTcg = false;
     size_t WatchRvaCount = 0;

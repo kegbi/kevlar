@@ -352,7 +352,7 @@ void TestWhpDynLoadAndBackendPolicy() {
         F = {};
         F.WatchRvaCount = 5;
         S = ResolveBackendSelection(BackendMode::Auto, F, FakeAvail, true);
-        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "flag_requires_unicorn:--watch-rva(>4)");
+        CHECK(S.Ok && S.Active == BackendMode::Unicorn && S.EnableFastTcg && S.FallbackReason == "flag_requires_unicorn:--watch-rva");
     }
 
     // Explicit whp fails fast on incompatible flag, unavailable host, or pending Phase D.
