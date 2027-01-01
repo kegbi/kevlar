@@ -58,8 +58,41 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, RunSliceResult& OutStop)
         }
     }
 
+    // Emulate the 3-byte SEH trampoline natively (FF D0 = call rax; CC = int3) without Unicorn handoff.
     if (EffGva == EXCEPTION_TRAMPOLINE_UC) {
-        OutStop = SwitchOrError(B, EffGva, RunExitReason::Exception, 0, "seh_filter_dispatch");
+        uint64_t Rax = 0, Rsp = 0;
+        if (B.GetVpU64(WHvX64RegisterRax, Rax) && B.GetVpU64(WHvX64RegisterRsp, Rsp)) {
+            const uint64_t RetAddr = EXCEPTION_TRAMPOLINE_UC + 2ULL;
+            Rsp -= 8ULL;
+            if (B.WriteMem(Rsp, &RetAddr, 8)) {
+                B.SetVpU64(WHvX64RegisterRsp, Rsp);
+                B.SetVpU64(WHvX64RegisterRip, Rax);
+                return false;
+            }
+        }
+        OutStop = SwitchOrError(B, EffGva, RunExitReason::Exception, 0, "seh_trampoline_failed");
+        return true;
+    }
+
+    if (EffGva >= EXCEPTION_TRAMPOLINE_UC + 1ULL && EffGva <= EXCEPTION_TRAMPOLINE_UC + 4ULL &&
+        SehDispatch::IsPendingFilterDispatch()) {
+        if (!B.SyncFullStateToShadow(EffGva)) {
+            OutStop = SwitchOrError(B, EffGva, RunExitReason::Exception, 3, "shadow_sync_failed");
+            return true;
+        }
+        if (SehDispatch::CompleteFilterDispatch(Uc)) {
+            B.SyncRegions();
+            B.GetPtMgr().RefreshProtections();
+            uint64_t ResumeRip = 0;
+            if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
+                B.SyncFullStateFromShadow(false);
+                B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+                return false;
+            }
+            B.SyncFullStateFromShadow(true);
+            return false;
+        }
+        OutStop = SwitchOrError(B, EffGva, RunExitReason::Exception, 3, "seh_filter_complete_failed");
         return true;
     }
 
@@ -79,10 +112,7 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, RunSliceResult& OutStop)
 
     if (SehDispatch::IsPendingFilterDispatch()) {
         B.SyncFullStateFromShadow(true);
-        uint64_t ShadowRip = EffGva;
-        uc_reg_read(Uc, UC_X86_REG_RIP, &ShadowRip);
-        OutStop = SwitchOrError(B, ShadowRip, RunExitReason::Exception, 0, "seh_filter_dispatch");
-        return true;
+        return false;
     }
 
     uint64_t ResumeRip = 0;
@@ -372,12 +402,11 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
     const uint64_t ParamAddr = (Vec == 14) ? FaultAddr : Rip;
 
     if (SehDispatch::DispatchException(Uc, ExCode, ParamAddr, AccessType)) {
-        if (SehDispatch::IsPendingFilterDispatch()) {
-            B.SyncFullStateFromShadow(true);
-            uint64_t ShadowRip = Rip;
-            uc_reg_read(Uc, UC_X86_REG_RIP, &ShadowRip);
-            OutStop = SwitchOrError(B, ShadowRip, RunExitReason::Exception, Vec, "seh_filter_dispatch");
-            return true;
+        uint64_t ResumeRip = 0;
+        if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
+            B.SyncFullStateFromShadow(false);
+            B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+            return false;
         }
         B.SyncFullStateFromShadow(true);
         return false;

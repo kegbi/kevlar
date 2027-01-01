@@ -604,6 +604,144 @@ class TestKevlarWhpBackend(KevlarTestBase):
                 data_cnt, pool_cnt, marker = struct.unpack_from("<III", raw, 0)
                 self.assertEqual((data_cnt, pool_cnt, marker), (1, 1, 0x11223344))
 
+    def test_whp_seh_filter_and_finally_native(self) -> None:
+        """Exercise guest SEH filters (0, 1, -1) and __finally funclet natively on WHP with zero Unicorn switches."""
+        imports = ["__C_specific_handler"]
+        data = bytearray(0x40)
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.label("fn_begin")
+            a.sub_rsp(0x28)
+            a.label("prolog_end")
+
+            # Outer try: catches ud2 after inner filter returns CONTINUE_SEARCH (0) and __finally runs
+            a.label("try_outer_begin")
+            a.label("try_search_begin")
+            a.emit(b"\x0F\x0B")  # ud2
+            a.label("try_search_end")
+            a.jmp_label("fail")
+            a.label("try_outer_end")
+
+            a.label("except_outer")
+            # Second try: filter returns CONTINUE_EXECUTION (-1) after advancing ContextRecord->Rip by +2
+            a.label("try_cont_begin")
+            a.emit(b"\x0F\x0B")  # ud2 (skipped by filter_continue_exec)
+            a.label("try_cont_end")
+
+            # Check all 4 marker bits == 0xF (keep in caller-saved R10)
+            a.lea_reg_rva(RCX, 0x3000)
+            a.emit(b"\x4C\x8B\x11")         # mov r10, [rcx]
+            a.emit(b"\x49\x83\xFA\x0F")     # cmp r10, 0x0F
+            a.jnz("fail")
+            a.xor_reg_reg(RAX)
+            a.add_rsp(0x28)
+            a.ret()
+
+            a.label("fail")
+            a.mov_reg_imm64(RAX, 0xC0001400)
+            a.add_rsp(0x28)
+            a.ret()
+            a.label("fn_end")
+
+            # filter_continue_search(PEXCEPTION_POINTERS rcx, PVOID rdx): check ExceptionCode==0xC000001D, bit 0x1, ret 0
+            a.label("filter_continue_search")
+            a.emit(b"\x48\x8B\x01")          # rax = ExPtrs->ExceptionRecord
+            a.emit(b"\x8B\x00")              # eax = ExceptionCode
+            a.cmp_eax_imm32(0xC000001D)
+            a.jnz("fcs_bad")
+            a.lea_reg_rva(R8, 0x3000)
+            a.emit(b"\x49\x83\x08\x01")      # or qword ptr [r8], 0x1
+            a.xor_reg_reg(RAX)               # EXCEPTION_CONTINUE_SEARCH (0)
+            a.ret()
+            a.label("fcs_bad")
+            a.mov_reg_imm64(RAX, 1)
+            a.ret()
+
+            # finally_funclet(BOOLEAN AbnormalTermination cl, PVOID EstablisherFrame rdx): check cl!=0, bit 0x2
+            a.label("finally_funclet")
+            a.emit(b"\x84\xC9")              # test cl, cl
+            a.jz("fin_skip")
+            a.lea_reg_rva(R8, 0x3000)
+            a.emit(b"\x49\x83\x08\x02")      # or qword ptr [r8], 0x2
+            a.label("fin_skip")
+            a.ret()
+
+            # filter_execute_handler(rcx, rdx): bit 0x4, ret 1
+            a.label("filter_execute_handler")
+            a.lea_reg_rva(R8, 0x3000)
+            a.emit(b"\x49\x83\x08\x04")      # or qword ptr [r8], 0x4
+            a.mov_reg_imm64(RAX, 1)          # EXCEPTION_EXECUTE_HANDLER (1)
+            a.ret()
+
+            # filter_continue_exec(rcx, rdx): ContextRecord->Rip += 2, bit 0x8, ret -1
+            a.label("filter_continue_exec")
+            a.emit(b"\x48\x8B\x41\x08")      # rax = ExPtrs->ContextRecord
+            a.emit(b"\x48\x83\x80\xF8\x00\x00\x00\x02")  # add qword ptr [rax+0xF8], 2
+            a.lea_reg_rva(R8, 0x3000)
+            a.emit(b"\x49\x83\x08\x08")      # or qword ptr [r8], 0x8
+            a.mov_reg_imm64(RAX, 0xFFFFFFFFFFFFFFFF)  # EXCEPTION_CONTINUE_EXECUTION (-1)
+            a.ret()
+
+            # Real __C_specific_handler thunk
+            a.label("csh_thunk")
+            rel = iat["__C_specific_handler"] - (a.rva + 6)
+            a.emit(b"\xFF\x25" + struct.pack("<i", rel))
+            return ep
+
+        def unwind(a: Asm64, _iat: dict[str, int], unw_rva: int) -> tuple[bytes, list[tuple[int, int, int]]]:
+            unw = bytearray()
+            unw += struct.pack("<BBBB", (3 << 3) | 1, 4, 1, 0)  # Version=1, Flags=EHANDLER|UHANDLER (3), prolog=4, 1 code
+            unw += struct.pack("<BB", 4, (4 << 4) | 2)          # UWOP_ALLOC_SMALL 0x28
+            unw += struct.pack("<H", 0)
+            unw += struct.pack("<I", a.labels["csh_thunk"])
+            unw += struct.pack("<I", 4)
+            # 1: inner filter returning EXCEPTION_CONTINUE_SEARCH (0)
+            unw += struct.pack(
+                "<IIII",
+                a.labels["try_search_begin"],
+                a.labels["try_search_end"],
+                a.labels["filter_continue_search"],
+                a.labels["fail"],
+            )
+            # 2: __finally funclet (JumpTarget == 0)
+            unw += struct.pack(
+                "<IIII",
+                a.labels["try_search_begin"],
+                a.labels["try_search_end"],
+                a.labels["finally_funclet"],
+                0,
+            )
+            # 3: outer filter returning EXCEPTION_EXECUTE_HANDLER (1)
+            unw += struct.pack(
+                "<IIII",
+                a.labels["try_outer_begin"],
+                a.labels["try_outer_end"],
+                a.labels["filter_execute_handler"],
+                a.labels["except_outer"],
+            )
+            # 4: continue-execution filter returning EXCEPTION_CONTINUE_EXECUTION (-1)
+            unw += struct.pack(
+                "<IIII",
+                a.labels["try_cont_begin"],
+                a.labels["try_cont_end"],
+                a.labels["filter_continue_exec"],
+                a.labels["fail"],
+            )
+            return bytes(unw), [(a.labels["fn_begin"], a.labels["fn_end"], unw_rva)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(
+                Path(tmp),
+                build_synthetic_sys(imports, code, bytes(data), unwind_builder=unwind),
+                ["--backend", "whp"],
+            )
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+            self.assertEqual(int(summary["final_regs"]["r10"], 16), 0x0F)
+
 
 if __name__ == "__main__":
     unittest.main()
