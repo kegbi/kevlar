@@ -406,7 +406,7 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
         }
 
         std::memset(&Ex, 0, sizeof(Ex));
-        const HRESULT Hr = Api.RunVirtualProcessor(Part, 0, &Ex, sizeof(Ex));
+        const HRESULT Hr = Api.RunVirtualProcessor(Part, Backend.GetVpIndex(), &Ex, sizeof(Ex));
         if (FAILED(Hr)) {
             return SwitchOrError(Backend, StartRip, RunExitReason::Error, static_cast<uint32_t>(Hr), "run_vp_failed");
         }

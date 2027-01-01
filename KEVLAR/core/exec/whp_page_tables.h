@@ -4,6 +4,7 @@
 #include "core/memory/dirty_page_tracker.h"
 
 #include <cstdint>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,9 @@ public:
         WHV_PARTITION_HANDLE Part,
         KevlarMem::DirtyPageTracker& Tracker);
 
+    // Clears existing WHP hardware dirty bitmaps without marking any tracker (used at checkpoint).
+    void ClearDirtyBitmaps(const WhpDynLoad::WhpApi& Api, WHV_PARTITION_HANDLE Part);
+
     // Promotes an RX-mapped GPA page to RWX (fallback dirty tracking) and marks it dirty.
     bool HandleRxWriteFault(
         const WhpDynLoad::WhpApi& Api,
@@ -80,6 +84,7 @@ private:
 
     uint64_t AllocPtFrame();
     uint64_t* PtFramePtr(uint64_t FrameGpa) const noexcept;
+    bool TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte = nullptr) const;
     bool Map4kPte(uint64_t PageVa, uint64_t PageGpa, uint32_t UcPerms, bool ForceNonExec = false, bool ForceRo = false);
     void Unmap4kPte(uint64_t PageVa);
     static uint32_t ComputeGpaFlags(
@@ -91,6 +96,7 @@ private:
         bool& OutReadOnly,
         bool& OutTrackDirtyHw);
 
+    mutable std::shared_mutex Mu_;
     uint8_t* PtPool_ = nullptr;
     uint64_t NextPtFrame_ = 1; // Frame 0 is PML4
     uint64_t MaxPtFrames_ = kWhpPtPoolSizeBytes / 0x1000ULL;

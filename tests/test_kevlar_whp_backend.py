@@ -426,6 +426,184 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(r12_ftcg, r12_uni)
             self.assertLess(t_whp, t_uni, f"Expected WHP ({t_whp:.3f}s) < Unicorn ({t_uni:.3f}s)")
 
+    def test_whp_multi_vcpu_worker_thread_and_dpc_callback(self) -> None:
+        """Exercise PsCreateSystemThread worker + KeInsertQueueDpc GuestCallbackSession on shared WHP VPs."""
+        imports = [
+            "PsCreateSystemThread",
+            "PsTerminateSystemThread",
+            "ObReferenceObjectByHandle",
+            "ObfDereferenceObject",
+            "ZwClose",
+            "KeInitializeEvent",
+            "KeSetEvent",
+            "KeWaitForSingleObject",
+            "KeInitializeDpc",
+            "KeInsertQueueDpc",
+            "KeFlushQueuedDpcs",
+        ]
+        data = bytearray(0x200)
+        # data+0x00: KEVENT (0x20 bytes)
+        # data+0x40: KDPC (0x40 bytes)
+        # data+0x80: HANDLE thread_handle
+        # data+0x88: PVOID thread_obj
+        # data+0x90: uint64 worker_result
+        # data+0x98: uint64 dpc_result
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.push_reg(RBX)
+            a.push_reg(RSI)
+            a.sub_rsp(0x58)
+
+            # KeInitializeEvent(&ev, NotificationEvent=0, FALSE)
+            a.lea_reg_rva(RCX, 0x3000)
+            a.xor_reg_reg(RDX)
+            a.xor_reg_reg(R8)
+            a.call_iat(iat["KeInitializeEvent"])
+
+            # KeInitializeDpc(&dpc, dpc_routine, &dpc_result)
+            a.lea_reg_rva(RCX, 0x3040)
+            a.lea_reg_label(RDX, "dpc_routine")
+            a.lea_reg_rva(R8, 0x3098)
+            a.call_iat(iat["KeInitializeDpc"])
+
+            # KeInsertQueueDpc(&dpc, 0x1111, 0x2222)
+            a.lea_reg_rva(RCX, 0x3040)
+            a.mov_reg_imm64(RDX, 0x1111)
+            a.mov_reg_imm64(R8, 0x2222)
+            a.call_iat(iat["KeInsertQueueDpc"])
+            a.call_iat(iat["KeFlushQueuedDpcs"])
+
+            # PsCreateSystemThread(&handle, 0x1FFFFF, NULL, NULL, NULL, worker_routine, &worker_result)
+            a.lea_reg_rva(RCX, 0x3080)
+            a.mov_reg_imm64(RDX, 0x1FFFFF)
+            a.xor_reg_reg(R8)
+            a.xor_reg_reg(R9)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)  # ClientId = NULL
+            a.lea_reg_label(RAX, "worker_routine")
+            a.mov_rsp_off_reg(0x28, RAX)  # StartRoutine
+            a.lea_reg_rva(RAX, 0x3090)
+            a.mov_rsp_off_reg(0x30, RAX)  # StartContext = &worker_result
+            a.call_iat(iat["PsCreateSystemThread"])
+            a.emit(b"\x85\xC0")
+            a.jnz("fail_create")
+
+            # Wait on event signaled by worker
+            a.lea_reg_rva(RCX, 0x3000)
+            a.xor_reg_reg(RDX)
+            a.xor_reg_reg(R8)
+            a.xor_reg_reg(R9)
+            a.xor_reg_reg(RAX)
+            a.mov_rsp_off_reg(0x20, RAX)  # Timeout = NULL
+            a.call_iat(iat["KeWaitForSingleObject"])
+
+            # Close thread handle
+            a.lea_reg_rva(RCX, 0x3080)
+            a.emit(b"\x48\x8B\x09")
+            a.call_iat(iat["ZwClose"])
+
+            # Verify worker_result == 0xCAFE5566778899AA and dpc_result == 0x3333
+            a.lea_reg_rva(RCX, 0x3090)
+            a.emit(b"\x48\x8B\x01")
+            a.mov_reg_imm64(R8, 0xCAFE5566778899AA)
+            a.cmp_rax_reg(R8)
+            a.jnz("fail_worker")
+
+            a.lea_reg_rva(RCX, 0x3098)
+            a.emit(b"\x48\x8B\x01")
+            a.mov_reg_imm64(R8, 0x3333)
+            a.cmp_rax_reg(R8)
+            a.jnz("fail_dpc")
+
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+            a.label("fail_create")
+            a.mov_reg_imm64(RAX, 0xC0001301)
+            a.jmp_label("epilog")
+            a.label("fail_worker")
+            a.mov_reg_imm64(RAX, 0xC0001302)
+            a.jmp_label("epilog")
+            a.label("fail_dpc")
+            a.mov_reg_imm64(RAX, 0xC0001303)
+            a.label("epilog")
+            a.add_rsp(0x58)
+            a.pop_reg(RSI)
+            a.pop_reg(RBX)
+            a.ret()
+
+            # worker_routine(PVOID StartContext)
+            a.label("worker_routine")
+            a.sub_rsp(0x28)
+            a.mov_reg_imm64(RAX, 0xCAFE5566778899AA)
+            a.emit(b"\x48\x89\x01")  # *StartContext = 0xCAFE5566778899AA
+            a.lea_reg_rva(RCX, 0x3000)
+            a.xor_reg_reg(RDX)
+            a.xor_reg_reg(R8)
+            a.call_iat(iat["KeSetEvent"])
+            a.xor_reg_reg(RCX)
+            a.call_iat(iat["PsTerminateSystemThread"])
+            a.add_rsp(0x28)
+            a.ret()
+
+            # dpc_routine(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArg1, PVOID SystemArg2)
+            a.label("dpc_routine")
+            a.emit(b"\x4D\x01\xC8")  # add r8, r9 (0x1111 + 0x2222 = 0x3333)
+            a.emit(b"\x4C\x89\x02")  # *(uint64_t*)rdx = r8
+            a.ret()
+            return ep
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys(imports, code, bytes(data)), ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+
+    def test_whp_dirty_page_replay_hw_bitmap(self) -> None:
+        """Exercise hardware dirty-bitmap checkpoint/auto_reset/restore on WHP during IOCTL replay."""
+        from test_kevlar_dirty_page_replay import IOCTL_BUMP_STATE, _build_stateful_ioctl_sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            replay_path = root / "replay.json"
+            replay_path.write_text(
+                json.dumps(
+                    {
+                        "device": "\\Device\\KevlarDirtyReplay",
+                        "ops": [
+                            {"op": "create"},
+                            {"op": "checkpoint_state", "auto_reset": True},
+                            {"op": "ioctl", "ioctl": hex(IOCTL_BUMP_STATE), "out_len": 16},
+                            {"op": "ioctl", "ioctl": hex(IOCTL_BUMP_STATE), "out_len": 16},
+                            {"op": "ioctl", "ioctl": hex(IOCTL_BUMP_STATE), "out_len": 16},
+                            {"op": "close"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cp, summary = self.run_kevlar(
+                root,
+                _build_stateful_ioctl_sys(),
+                ["--backend", "whp", "--replay-ioctl", str(replay_path)],
+            )
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+            rd = summary["replay_dirty_reset"]
+            self.assertGreaterEqual(rd["checkpoints"], 1)
+            self.assertGreaterEqual(rd["restores"], 3)
+            self.assertGreaterEqual(rd["pages_restored"], 3)
+            ioctls = [r for r in summary["ioctl_replay_results"] if r["op"] == "ioctl"]
+            self.assertEqual(len(ioctls), 3)
+            for rec in ioctls:
+                self.assertEqual(int(rec["status"], 16), 0)
+                raw = bytes.fromhex(rec["output_head_hex"])
+                data_cnt, pool_cnt, marker = struct.unpack_from("<III", raw, 0)
+                self.assertEqual((data_cnt, pool_cnt, marker), (1, 1, 0x11223344))
+
 
 if __name__ == "__main__":
     unittest.main()

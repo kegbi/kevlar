@@ -2,7 +2,9 @@
 
 #include "core/exec/unicorn_backend.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_partition.h"
 #include "core/memory/unicorn_memory.h"
+#include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 
 #include <Logger/Logger.h>
@@ -144,6 +146,10 @@ bool TryHandleDirtyReplayOp(
             static WriteHookFn WriteHookPtr = OnPrimaryDirtyMemWrite;
             uc_hook_add(Uc, &State.PrimaryWriteHook, UC_HOOK_MEM_WRITE, (void*)WriteHookPtr, nullptr, 1, 0);
         }
+        if (KevlarGlobal::UseWhpBackend) {
+            (void)State.Tracker.CaptureEagerBaseline();
+            KevlarBackend::WhpSharedPartition::Instance().ClearDirtyBitmaps();
+        }
         KevlarMem::SetActiveWriteHookTracker(&State.Tracker);
 
         const uint64_t TrackedPages = State.Tracker.GetTrackedPageCount();
@@ -166,6 +172,9 @@ bool TryHandleDirtyReplayOp(
             Rec.ElapsedMs = ElapsedMsSince(T0, Freq);
             KevlarTelemetry::RecordIoctlReplay(Rec);
             return true;
+        }
+        if (KevlarGlobal::UseWhpBackend) {
+            KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(State.Tracker);
         }
         bool TouchedExec = false;
         const uint64_t Restored = State.Tracker.RestoreDirtyPages(&TouchedExec);
@@ -190,6 +199,9 @@ bool TryHandleDirtyReplayOp(
     }
 
     // dirty_page_stats
+    if (KevlarGlobal::UseWhpBackend) {
+        KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(State.Tracker);
+    }
     const auto St = State.Tracker.GetStats();
     FlushTelemetry(State);
     Rec.Status = 0u;
@@ -209,6 +221,9 @@ bool TryHandleDirtyReplayOp(
 void MaybeAutoResetAfterOp(uc_engine* Uc, const std::string& Op, ReplayDirtyState& State) {
     if (!State.Active || !State.AutoReset) return;
     if (Op != "ioctl" && Op != "read" && Op != "write") return;
+    if (KevlarGlobal::UseWhpBackend) {
+        KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(State.Tracker);
+    }
     bool TouchedExec = false;
     const uint64_t Restored = State.Tracker.RestoreDirtyPages(&TouchedExec);
     if (TouchedExec && Uc) {

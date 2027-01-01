@@ -129,6 +129,9 @@
     <ClCompile Include="core\exec\whp_page_tables.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\whp_partition.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exec\whp_backend.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
@@ -645,6 +648,9 @@
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_page_tables.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\whp_partition.h">
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_backend.h">

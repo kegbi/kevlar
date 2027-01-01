@@ -1,6 +1,9 @@
 #include "include/unaligned_io.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/unicorn_backend.h"
+#include "core/exec/whp_backend.h"
+#include "core/exec/whp_partition.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/memory/unicorn_memory.h"
@@ -10,6 +13,7 @@
 #include "core/debug/gdb_stub.h"
 #include "api/nt/nt_memory.h"
 #include "host/config/config.h"
+#include "host/config/kevlar_telemetry.h"
 #include "host/providers/ntoskrnl_provider.h"
 #include <Logger/Logger.h>
 #include <algorithm>
@@ -79,6 +83,7 @@ void UnicornEmu::DrainTransientEnginePool() {
 }
 
 void UnicornEmu::StopAllActiveTransientEngines() {
+    KevlarBackend::CancelAllActiveWhpBackends();
     std::lock_guard<std::mutex> G(gTransientEnginesMu);
     for (const auto& Entry : gActiveTransientEngines) {
         if (Entry.first) uc_emu_stop(Entry.first);
@@ -87,6 +92,7 @@ void UnicornEmu::StopAllActiveTransientEngines() {
 
 void UnicornEmu::StopTransientEnginesForOsTid(DWORD OsTid) {
     if (OsTid == 0) return;
+    KevlarBackend::CancelWhpBackendsForOsTid(OsTid);
     std::lock_guard<std::mutex> G(gTransientEnginesMu);
     for (const auto& Entry : gActiveTransientEngines) {
         if (Entry.first && Entry.second == OsTid) {
@@ -430,7 +436,50 @@ bool UnicornEmu::GuestCallbackSession::Call(
 
     uint64_t CurRip = RoutineUc;
     bool Ok = true;
-    for (;;) {
+    bool SkipUnicornLoop = false;
+
+    if (KevlarGlobal::UseWhpBackend && !GdbStub::IsActive() &&
+        ProcessVmManager::GetCurrentProcessSpaceUc() == 0 &&
+        GuestPageTables::GetCr3OverrideEpoch() == 0 &&
+        !IsCancelled()) {
+        KevlarBackend::UnicornBackend UcBackend(CallUc);
+        KevlarBackend::WhpBackend Whp(CallUc, KevlarGlobal::WhpAllowFallbackToUnicorn, /*PreferVp0=*/false);
+        if (Whp.Initialize()) {
+            KevlarBackend::GuestCpuState InitState{};
+            if (UcBackend.ExportState(InitState) && Whp.ImportState(InitState)) {
+                const auto Slice = Whp.RunSlice(CurRip, SENTINEL_RET_ADDR, 0, 0);
+                KevlarBackend::GuestCpuState OutState{};
+                if (Whp.ExportState(OutState)) {
+                    UcBackend.ImportState(OutState);
+                }
+                if (auto* Tracker = KevlarMem::GetActiveWriteHookTracker()) {
+                    KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(*Tracker);
+                }
+                if (Slice.Reason == KevlarBackend::RunExitReason::Completed) {
+                    Ok = true;
+                    SkipUnicornLoop = true;
+                } else if (Slice.Reason == KevlarBackend::RunExitReason::Stopped || IsCancelled()) {
+                    Ok = false;
+                    SkipUnicornLoop = true;
+                } else if (Slice.Reason == KevlarBackend::RunExitReason::SwitchToUnicorn &&
+                           KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                    if (Slice.ExitRip != 0) CurRip = Slice.ExitRip;
+                    KevlarTelemetry::IncrementBackendSwitches();
+                } else {
+                    Ok = false;
+                    SkipUnicornLoop = true;
+                }
+            } else if (!KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                Ok = false;
+                SkipUnicornLoop = true;
+            }
+        } else if (!KevlarGlobal::WhpAllowFallbackToUnicorn) {
+            Ok = false;
+            SkipUnicornLoop = true;
+        }
+    }
+
+    for (; !SkipUnicornLoop;) {
         if (IsCancelled()) {
             Ok = false;
             break;

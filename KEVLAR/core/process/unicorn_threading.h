@@ -34,6 +34,7 @@ struct ThreadContext {
     std::atomic<bool> Terminated{ false };
     std::atomic<bool> ForceAbort{ false };
     std::atomic<bool> Finished{ false };
+    std::atomic<uint32_t> ActiveWhpVp{ 0xFFFFFFFFu };
     bool Running = false;
 };
 

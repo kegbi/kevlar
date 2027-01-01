@@ -1,5 +1,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/whp_backend.h"
+#include "core/exec/whp_partition.h"
 #include "core/exec/timing_spoof.h"
 #include "core/exec/sse2_fastpath.h"
 #include "host/config/kevlar_telemetry.h"
@@ -219,6 +221,7 @@ bool UnicornEmu::Initialize() {
 
 void UnicornEmu::Shutdown() {
     KevlarGlobal::StopRequested = true;
+    KevlarBackend::CancelAllActiveWhpBackends();
     KeDrainAllTimersAndDpcs(2000);
     DrainKernelWorkItems(2000);
     {
@@ -235,6 +238,7 @@ void UnicornEmu::Shutdown() {
         }
     }
     DrainTransientEnginePool();
+    KevlarBackend::WhpSharedPartition::Instance().Shutdown();
     GdbStub::DetachEngine(PrimaryEngine);
     if (PrimaryEngine) {
         uc_close(PrimaryEngine);

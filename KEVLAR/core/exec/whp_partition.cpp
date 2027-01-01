@@ -1,0 +1,281 @@
+#include "core/exec/whp_partition.h"
+
+#include <Logger/Logger.h>
+
+#include <cstdio>
+
+namespace KevlarBackend {
+
+WhpSharedPartition& WhpSharedPartition::Instance() {
+    static WhpSharedPartition sInstance;
+    return sInstance;
+}
+
+WhpSharedPartition::~WhpSharedPartition() {
+    Shutdown();
+}
+
+bool WhpSharedPartition::IsInitialized() const noexcept {
+    std::shared_lock<std::shared_mutex> Lock(PartLock_);
+    return Initialized_;
+}
+
+bool WhpSharedPartition::ConfigureAndCreateVps(
+    const WhpDynLoad::WhpProbeResult& ProbeRes,
+    uint32_t RequestedVps,
+    std::string& OutErr)
+{
+    HRESULT Hr = Api_.CreatePartition(&Part_);
+    if (FAILED(Hr) || !Part_) {
+        char Buf[64] = {};
+        std::snprintf(Buf, sizeof(Buf), "create_partition_failed_0x%08lx", (unsigned long)Hr);
+        OutErr = Buf;
+        return false;
+    }
+
+    WHV_PARTITION_PROPERTY Prop{};
+    Prop.ProcessorCount = RequestedVps;
+    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeProcessorCount, &Prop, sizeof(Prop));
+    if (FAILED(Hr)) {
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        char Buf[64] = {};
+        std::snprintf(Buf, sizeof(Buf), "set_processor_count_%u_failed_0x%08lx", RequestedVps, (unsigned long)Hr);
+        OutErr = Buf;
+        return false;
+    }
+
+    WHV_EXTENDED_VM_EXITS Ext{};
+    Ext.ExceptionExit = 1;
+    Ext.X64CpuidExit = 1;
+    Ext.X64MsrExit = 1;
+    if (SupportsRdtscExit_) {
+        Ext.X64RdtscExit = 1;
+    }
+    Prop = {};
+    Prop.ExtendedVmExits.AsUINT64 = Ext.AsUINT64 & ProbeRes.ExtendedVmExits;
+    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeExtendedVmExits, &Prop, sizeof(Prop));
+    if (FAILED(Hr)) {
+        Logger::Log("{YEL}[WHP] SetExtendedVmExits failed hr=0x%08lX (val=0x%llx){RESET}\n",
+            Hr, (unsigned long long)Prop.ExtendedVmExits.AsUINT64);
+    }
+
+    const uint64_t WantExc =
+        (1ULL << 0)  | // #DE
+        (1ULL << 1)  | // #DB
+        (1ULL << 3)  | // #BP
+        (1ULL << 6)  | // #UD
+        (1ULL << 13) | // #GP
+        (1ULL << 14) | // #PF
+        (1ULL << 17) | // #AC
+        (1ULL << 19);  // #XM
+    Prop = {};
+    Prop.ExceptionExitBitmap = WantExc & ProbeRes.ExceptionExitBitmap;
+    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeExceptionExitBitmap, &Prop, sizeof(Prop));
+    if (FAILED(Hr)) {
+        Logger::Log("{YEL}[WHP] SetExceptionExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
+    }
+
+    WHV_X64_MSR_EXIT_BITMAP Msr{};
+    Msr.UnhandledMsrs = 1;
+    Msr.TscMsrRead = 1;
+    Msr.TscMsrWrite = 1;
+    Prop = {};
+    Prop.X64MsrExitBitmap.AsUINT64 = Msr.AsUINT64 & ProbeRes.X64MsrExitBitmap;
+    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeX64MsrExitBitmap, &Prop, sizeof(Prop));
+    if (FAILED(Hr)) {
+        Logger::Log("{YEL}[WHP] SetX64MsrExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
+    }
+
+    Hr = Api_.SetupPartition(Part_);
+    if (FAILED(Hr)) {
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        char Buf[64] = {};
+        std::snprintf(Buf, sizeof(Buf), "setup_partition_failed_0x%08lx", (unsigned long)Hr);
+        OutErr = Buf;
+        return false;
+    }
+
+    uint32_t Created = 0;
+    for (uint32_t Vp = 0; Vp < RequestedVps; ++Vp) {
+        Hr = Api_.CreateVirtualProcessor(Part_, Vp, 0);
+        if (FAILED(Hr)) {
+            for (uint32_t D = 0; D < Created; ++D) {
+                if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, D);
+            }
+            Api_.DeletePartition(Part_);
+            Part_ = nullptr;
+            char Buf[64] = {};
+            std::snprintf(Buf, sizeof(Buf), "create_vp_%u_failed_0x%08lx", Vp, (unsigned long)Hr);
+            OutErr = Buf;
+            return false;
+        }
+        ++Created;
+    }
+    VpCount_ = Created;
+    return true;
+}
+
+bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (Initialized_) return true;
+    }
+    std::unique_lock<std::shared_mutex> WriteLock(PartLock_);
+    if (Initialized_) return true;
+
+    const auto& ProbeRes = WhpDynLoad::Probe();
+    const auto* LoadedApi = WhpDynLoad::GetApi();
+    if (!ProbeRes.Available || !LoadedApi) {
+        if (OutErr) *OutErr = ProbeRes.Reason.empty() ? "whp_unavailable" : ProbeRes.Reason;
+        return false;
+    }
+    Api_ = *LoadedApi;
+    UseHwDirtyTracking_ = ProbeRes.SupportsDirtyPageTracking && Api_.QueryGpaRangeDirtyBitmap != nullptr;
+    EnableRxDirtyFallback_ = !UseHwDirtyTracking_;
+    SupportsVpStateXsave_ = ProbeRes.HasVpStateExports && Api_.GetVirtualProcessorState && Api_.SetVirtualProcessorState;
+    SupportsLegacyXsave_ = ProbeRes.HasLegacyXsaveExports && Api_.GetVirtualProcessorXsaveState && Api_.SetVirtualProcessorXsaveState;
+    SupportsRdtscExit_ = ProbeRes.SupportsRdtscExit;
+
+    std::string Err;
+    bool Ok = false;
+    for (uint32_t Candidate : { kWhpMaxSharedVps, 4u, 1u }) {
+        if (ConfigureAndCreateVps(ProbeRes, Candidate, Err)) {
+            Ok = true;
+            break;
+        }
+    }
+    if (!Ok) {
+        if (OutErr) *OutErr = Err.empty() ? "whp_partition_init_failed" : Err;
+        return false;
+    }
+
+    if (!PtMgr_.Initialize(Api_, Part_)) {
+        if (OutErr) *OutErr = "pt_pool_init_failed";
+        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+            if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, Vp);
+        }
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        VpCount_ = 0;
+        return false;
+    }
+    if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
+        if (OutErr) *OutErr = "sync_regions_failed";
+        PtMgr_.Shutdown(&Api_, Part_);
+        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+            if (Api_.DeleteVirtualProcessor) Api_.DeleteVirtualProcessor(Part_, Vp);
+        }
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        VpCount_ = 0;
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> VpGuard(VpLock_);
+        VpInUseMask_ = 0;
+    }
+    Initialized_ = true;
+    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d){RESET}\n",
+        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0);
+    return true;
+}
+
+void WhpSharedPartition::Shutdown() {
+    std::unique_lock<std::shared_mutex> WriteLock(PartLock_);
+    if (!Part_ && !Initialized_) return;
+    if (Part_ && Api_.CancelRunVirtualProcessor) {
+        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+            Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+        }
+    }
+    PtMgr_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
+    if (Part_) {
+        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+            if (Api_.DeleteVirtualProcessor) {
+                Api_.DeleteVirtualProcessor(Part_, Vp);
+            }
+        }
+        if (Api_.DeletePartition) {
+            Api_.DeletePartition(Part_);
+        }
+        Part_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> VpGuard(VpLock_);
+        VpInUseMask_ = 0;
+    }
+    VpCount_ = 0;
+    Initialized_ = false;
+}
+
+bool WhpSharedPartition::AcquireVp(uint32_t& OutVpIndex, bool PreferVp0) {
+    uint32_t Count = 0;
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_) return false;
+        Count = VpCount_;
+    }
+    std::lock_guard<std::mutex> VpGuard(VpLock_);
+    if (PreferVp0 && Count > 0 && (VpInUseMask_ & 1u) == 0u) {
+        VpInUseMask_ |= 1u;
+        OutVpIndex = 0u;
+        return true;
+    }
+    for (uint32_t Vp = 1u; Vp < Count; ++Vp) {
+        const uint32_t Bit = 1u << Vp;
+        if ((VpInUseMask_ & Bit) == 0u) {
+            VpInUseMask_ |= Bit;
+            OutVpIndex = Vp;
+            return true;
+        }
+    }
+    if (Count > 0 && (VpInUseMask_ & 1u) == 0u) {
+        VpInUseMask_ |= 1u;
+        OutVpIndex = 0u;
+        return true;
+    }
+    return false;
+}
+
+void WhpSharedPartition::ReleaseVp(uint32_t VpIndex) {
+    if (VpIndex >= 32u) return;
+    std::lock_guard<std::mutex> VpGuard(VpLock_);
+    VpInUseMask_ &= ~(1u << VpIndex);
+}
+
+void WhpSharedPartition::CancelVp(uint32_t VpIndex) {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor || VpIndex >= VpCount_) return;
+    Api_.CancelRunVirtualProcessor(Part_, VpIndex, 0);
+}
+
+void WhpSharedPartition::CancelAllVps() {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !Api_.CancelRunVirtualProcessor) return;
+    for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+        Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
+    }
+}
+
+bool WhpSharedPartition::SyncRegions() {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_) return false;
+    return PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_);
+}
+
+uint64_t WhpSharedPartition::QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker) {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !UseHwDirtyTracking_) return 0;
+    return PtMgr_.QueryAndSyncDirtyPages(Api_, Part_, Tracker);
+}
+
+void WhpSharedPartition::ClearDirtyBitmaps() {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !UseHwDirtyTracking_) return;
+    PtMgr_.ClearDirtyBitmaps(Api_, Part_);
+}
+
+} // namespace KevlarBackend

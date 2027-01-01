@@ -1,10 +1,15 @@
 #include "include/unaligned_io.h"
 #include "core/process/unicorn_threading.h"
 #include "core/exec/unicorn_engine.h"
+#include "core/exec/unicorn_backend.h"
+#include "core/exec/whp_backend.h"
+#include "core/exec/whp_partition.h"
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/memory/dirty_page_tracker.h"
 #include "core/memory/guest_page_tables.h"
+#include "host/config/kevlar_telemetry.h"
 #include "api/nt/nt_memory.h"
 #include "api/ps/ps_notify.h"
 #include "api/ps/ps_process.h"
@@ -84,7 +89,58 @@ static DWORD ThreadEntryCore(ThreadStartInfo* Info) {
     UnicornEmu::GetPendingSehResume() = {};
     uint64_t ThreadCurRip = Info->StartRoutine;
     uc_err Err = UC_ERR_OK;
-    for (;;) {
+    bool SkipUnicornLoop = false;
+
+    if (KevlarGlobal::UseWhpBackend && !GdbStub::IsActive() &&
+        !Ctx->Terminated.load(std::memory_order_acquire) && !KevlarGlobal::StopRequested) {
+        KevlarBackend::UnicornBackend UcBackend(Info->Engine);
+        KevlarBackend::WhpBackend Whp(Info->Engine, KevlarGlobal::WhpAllowFallbackToUnicorn, /*PreferVp0=*/false);
+        Whp.SetExternalStopFlag(&Ctx->Terminated);
+        if (Whp.Initialize()) {
+            Ctx->ActiveWhpVp.store(Whp.GetVpIndex(), std::memory_order_release);
+            KevlarBackend::GuestCpuState InitState{};
+            if (UcBackend.ExportState(InitState) && Whp.ImportState(InitState)) {
+                const auto Slice = Whp.RunSlice(ThreadCurRip, SENTINEL_RET_ADDR, 0, 0);
+                KevlarBackend::GuestCpuState OutState{};
+                if (Whp.ExportState(OutState)) {
+                    UcBackend.ImportState(OutState);
+                }
+                if (auto* Tracker = KevlarMem::GetActiveWriteHookTracker()) {
+                    KevlarBackend::WhpSharedPartition::Instance().QueryAndSyncDirtyPages(*Tracker);
+                }
+                Ctx->ActiveWhpVp.store(0xFFFFFFFFu, std::memory_order_release);
+                if (Ctx->Terminated.load(std::memory_order_acquire)) {
+                    uint64_t ExitVal = (uint64_t)(uint32_t)Ctx->ExitStatus;
+                    uc_reg_write(Info->Engine, UC_X86_REG_RAX, &ExitVal);
+                    Err = UC_ERR_OK;
+                    SkipUnicornLoop = true;
+                } else if (Slice.Reason == KevlarBackend::RunExitReason::Completed ||
+                           Slice.Reason == KevlarBackend::RunExitReason::Stopped ||
+                           KevlarGlobal::StopRequested) {
+                    Err = UC_ERR_OK;
+                    SkipUnicornLoop = true;
+                } else if (Slice.Reason == KevlarBackend::RunExitReason::SwitchToUnicorn &&
+                           KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                    if (Slice.ExitRip != 0) ThreadCurRip = Slice.ExitRip;
+                    KevlarTelemetry::IncrementBackendSwitches();
+                } else {
+                    Err = UC_ERR_EXCEPTION;
+                    SkipUnicornLoop = true;
+                }
+            } else {
+                Ctx->ActiveWhpVp.store(0xFFFFFFFFu, std::memory_order_release);
+                if (!KevlarGlobal::WhpAllowFallbackToUnicorn) {
+                    Err = UC_ERR_EXCEPTION;
+                    SkipUnicornLoop = true;
+                }
+            }
+        } else if (!KevlarGlobal::WhpAllowFallbackToUnicorn) {
+            Err = UC_ERR_EXCEPTION;
+            SkipUnicornLoop = true;
+        }
+    }
+
+    for (; !SkipUnicornLoop;) {
         if (Ctx->Terminated.load(std::memory_order_acquire) || KevlarGlobal::StopRequested) {
             break;
         }
@@ -505,7 +561,11 @@ void UnicornThread::Terminate(ThreadContext* Ctx, NTSTATUS ExitStatus) {
     if (Ctx->Running && Ctx->Engine) {
         uc_emu_stop(Ctx->Engine);
     }
+    if (const uint32_t WhpVp = Ctx->ActiveWhpVp.load(std::memory_order_acquire); WhpVp != 0xFFFFFFFFu) {
+        KevlarBackend::WhpSharedPartition::Instance().CancelVp(WhpVp);
+    }
     if (Ctx->HostThreadId != 0) {
+        KevlarBackend::CancelWhpBackendsForOsTid(Ctx->HostThreadId);
         UnicornEmu::StopTransientEnginesForOsTid(Ctx->HostThreadId);
     }
 

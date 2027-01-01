@@ -3,6 +3,7 @@
 #include "core/exec/cpu_backend.h"
 #include "core/exec/whp_dynload.h"
 #include "core/exec/whp_page_tables.h"
+#include "core/exec/whp_partition.h"
 
 #include <atomic>
 #include <cstdint>
@@ -15,7 +16,7 @@ namespace KevlarBackend {
 
 class WhpBackend final : public ICpuBackend {
 public:
-    explicit WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback = true, uint32_t VpCount = 1);
+    explicit WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback = true, bool PreferVp0 = true);
     ~WhpBackend() override;
 
     WhpBackend(const WhpBackend&) = delete;
@@ -45,13 +46,19 @@ public:
     // WHP-specific helpers for WhpExitDispatch and replay reset.
     const WhpDynLoad::WhpApi& GetApi() const noexcept { return Api_; }
     WHV_PARTITION_HANDLE GetPartition() const noexcept { return Part_; }
+    uint32_t GetVpIndex() const noexcept { return VpIndex_; }
+    DWORD GetOwnerOsTid() const noexcept { return OwnerOsTid_; }
     uc_engine* GetShadowUc() const noexcept { return ShadowUc_; }
-    WhpGpaPageTableManager& GetPtMgr() noexcept { return PtMgr_; }
-    const WhpGpaPageTableManager& GetPtMgr() const noexcept { return PtMgr_; }
+    WhpGpaPageTableManager& GetPtMgr() noexcept { return WhpSharedPartition::Instance().GetPtMgr(); }
+    const WhpGpaPageTableManager& GetPtMgr() const noexcept { return WhpSharedPartition::Instance().GetPtMgr(); }
     bool UseHwDirtyTracking() const noexcept { return UseHwDirtyTracking_; }
     bool EnableRxDirtyFallback() const noexcept { return EnableRxDirtyFallback_; }
     bool AllowUnicornFallback() const noexcept { return AllowUnicornFallback_; }
-    bool IsStopRequested() const noexcept { return StopRequested_.load(std::memory_order_acquire); }
+    void SetExternalStopFlag(const std::atomic<bool>* Flag) noexcept { ExternalStopFlag_ = Flag; }
+    bool IsStopRequested() const noexcept {
+        return StopRequested_.load(std::memory_order_acquire) ||
+               (ExternalStopFlag_ && ExternalStopFlag_->load(std::memory_order_acquire));
+    }
     const std::string& LastSwitchReason() const noexcept { return LastSwitchReason_; }
     void SetLastSwitchReason(const char* Reason) { LastSwitchReason_ = Reason ? Reason : ""; }
     const std::string& LastInitError() const noexcept { return LastInitError_; }
@@ -80,9 +87,11 @@ private:
 
     uc_engine* ShadowUc_ = nullptr;
     bool AllowUnicornFallback_ = true;
-    uint32_t VpCount_ = 1;
+    bool PreferVp0_ = true;
     WhpDynLoad::WhpApi Api_{};
     WHV_PARTITION_HANDLE Part_ = nullptr;
+    uint32_t VpIndex_ = 0xFFFFFFFFu;
+    DWORD OwnerOsTid_ = 0;
     bool Initialized_ = false;
     bool Registered_ = false;
     bool UseHwDirtyTracking_ = false;
@@ -93,13 +102,15 @@ private:
     uint64_t LogicalCr3_ = 0x1AD002ULL;
     // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
     uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
+    const std::atomic<bool>* ExternalStopFlag_ = nullptr;
     std::atomic<bool> StopRequested_{ false };
     std::string LastSwitchReason_;
     std::string LastInitError_;
-    WhpGpaPageTableManager PtMgr_;
 };
 
-// Called from watchdog thread on --max-seconds expiration.
+// Called from watchdog thread on --max-seconds expiration and shutdown.
 void CancelAllActiveWhpBackends();
+// Called when terminating a specific worker thread.
+void CancelWhpBackendsForOsTid(DWORD OsTid);
 
 } // namespace KevlarBackend

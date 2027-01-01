@@ -272,7 +272,7 @@ static EmulationLoopResult RunEmulationLoop(uc_engine* Uc, uint64_t EntryPoint) 
     KevlarBackend::UnicornBackend UcBackend(Uc);
 
     if (KevlarGlobal::UseWhpBackend && Uc == UnicornEmu::PrimaryEngine) {
-        KevlarBackend::WhpBackend Whp(Uc, KevlarGlobal::WhpAllowFallbackToUnicorn, 1);
+        KevlarBackend::WhpBackend Whp(Uc, KevlarGlobal::WhpAllowFallbackToUnicorn, /*PreferVp0=*/true);
         if (!Whp.Initialize()) {
             const std::string Reason = Whp.LastInitError().empty() ? "whp_init_failed" : Whp.LastInitError();
             if (KevlarGlobal::WhpAllowFallbackToUnicorn) {

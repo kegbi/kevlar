@@ -133,10 +133,18 @@ void CancelAllActiveWhpBackends() {
     }
 }
 
-WhpBackend::WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback, uint32_t VpCount)
+void CancelWhpBackendsForOsTid(DWORD OsTid) {
+    if (OsTid == 0) return;
+    std::lock_guard<std::mutex> Guard(gActiveWhpMu);
+    for (WhpBackend* B : gActiveWhpBackends) {
+        if (B && B->GetOwnerOsTid() == OsTid) B->Stop();
+    }
+}
+
+WhpBackend::WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback, bool PreferVp0)
     : ShadowUc_(ShadowUc),
       AllowUnicornFallback_(AllowUnicornFallback),
-      VpCount_(VpCount ? VpCount : 1u) {}
+      PreferVp0_(PreferVp0) {}
 
 WhpBackend::~WhpBackend() {
     Shutdown();
@@ -145,109 +153,32 @@ WhpBackend::~WhpBackend() {
 bool WhpBackend::Initialize() {
     if (Initialized_) return true;
 
-    const auto& ProbeRes = WhpDynLoad::Probe();
-    const auto* LoadedApi = WhpDynLoad::GetApi();
-    if (!ProbeRes.Available || !LoadedApi) {
-        LastInitError_ = ProbeRes.Reason.empty() ? "whp_unavailable" : ProbeRes.Reason;
-        return false;
-    }
-    Api_ = *LoadedApi;
-    UseHwDirtyTracking_ = ProbeRes.SupportsDirtyPageTracking && Api_.QueryGpaRangeDirtyBitmap != nullptr;
-    EnableRxDirtyFallback_ = !UseHwDirtyTracking_;
-    SupportsVpStateXsave_ = ProbeRes.HasVpStateExports && Api_.GetVirtualProcessorState && Api_.SetVirtualProcessorState;
-    SupportsLegacyXsave_ = ProbeRes.HasLegacyXsaveExports && Api_.GetVirtualProcessorXsaveState && Api_.SetVirtualProcessorXsaveState;
-    SupportsRdtscExit_ = ProbeRes.SupportsRdtscExit;
-
-    HRESULT Hr = Api_.CreatePartition(&Part_);
-    if (FAILED(Hr) || !Part_) {
-        char Buf[64] = {};
-        std::snprintf(Buf, sizeof(Buf), "create_partition_failed_0x%08lx", (unsigned long)Hr);
-        LastInitError_ = Buf;
+    auto& Shared = WhpSharedPartition::Instance();
+    if (!Shared.EnsureInitialized(&LastInitError_)) {
         return false;
     }
 
-    WHV_PARTITION_PROPERTY Prop{};
-    Prop.ProcessorCount = VpCount_;
-    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeProcessorCount, &Prop, sizeof(Prop));
-    if (FAILED(Hr)) {
-        LastInitError_ = "set_processor_count_failed";
-        Shutdown();
+    uint32_t AcquiredVp = 0xFFFFFFFFu;
+    if (!Shared.AcquireVp(AcquiredVp, PreferVp0_)) {
+        LastInitError_ = "no_free_whp_vp";
         return false;
     }
 
-    // Extended VM exits masked by host capability.
-    WHV_EXTENDED_VM_EXITS Ext{};
-    Ext.ExceptionExit = 1;
-    Ext.X64CpuidExit = 1;
-    Ext.X64MsrExit = 1;
-    if (SupportsRdtscExit_) {
-        Ext.X64RdtscExit = 1;
-    }
-    Prop = {};
-    Prop.ExtendedVmExits.AsUINT64 = Ext.AsUINT64 & ProbeRes.ExtendedVmExits;
-    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeExtendedVmExits, &Prop, sizeof(Prop));
-    if (FAILED(Hr)) {
-        Logger::Log("{YEL}[WHP] SetExtendedVmExits failed hr=0x%08lX (val=0x%llx){RESET}\n",
-            Hr, (unsigned long long)Prop.ExtendedVmExits.AsUINT64);
-    }
+    Api_ = Shared.GetApi();
+    Part_ = Shared.GetPartition();
+    VpIndex_ = AcquiredVp;
+    OwnerOsTid_ = GetCurrentThreadId();
+    UseHwDirtyTracking_ = Shared.UseHwDirtyTracking();
+    EnableRxDirtyFallback_ = Shared.EnableRxDirtyFallback();
+    SupportsVpStateXsave_ = Shared.SupportsVpStateXsave();
+    SupportsLegacyXsave_ = Shared.SupportsLegacyXsave();
+    SupportsRdtscExit_ = Shared.SupportsRdtscExit();
 
-    // Trap architectural faults we route through #GP MSR fallback or SEH.
-    const uint64_t WantExc =
-        (1ULL << 0)  | // #DE
-        (1ULL << 1)  | // #DB
-        (1ULL << 3)  | // #BP
-        (1ULL << 6)  | // #UD
-        (1ULL << 13) | // #GP
-        (1ULL << 14) | // #PF
-        (1ULL << 17) | // #AC
-        (1ULL << 19);  // #XM
-    Prop = {};
-    Prop.ExceptionExitBitmap = WantExc & ProbeRes.ExceptionExitBitmap;
-    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeExceptionExitBitmap, &Prop, sizeof(Prop));
-    if (FAILED(Hr)) {
-        Logger::Log("{YEL}[WHP] SetExceptionExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
-    }
-
-    // Trap unhandled MSRs and TSC MSRs; architectural MSRs that #GP on AMD (0x3A, 0x1A0) use #GP fallback.
-    WHV_X64_MSR_EXIT_BITMAP Msr{};
-    Msr.UnhandledMsrs = 1;
-    Msr.TscMsrRead = 1;
-    Msr.TscMsrWrite = 1;
-    Prop = {};
-    Prop.X64MsrExitBitmap.AsUINT64 = Msr.AsUINT64 & ProbeRes.X64MsrExitBitmap;
-    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeX64MsrExitBitmap, &Prop, sizeof(Prop));
-    if (FAILED(Hr)) {
-        Logger::Log("{YEL}[WHP] SetX64MsrExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
-    }
-
-    Hr = Api_.SetupPartition(Part_);
-    if (FAILED(Hr)) {
-        char Buf[64] = {};
-        std::snprintf(Buf, sizeof(Buf), "setup_partition_failed_0x%08lx", (unsigned long)Hr);
-        LastInitError_ = Buf;
-        Shutdown();
-        return false;
-    }
-
-    for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-        Hr = Api_.CreateVirtualProcessor(Part_, Vp, 0);
-        if (FAILED(Hr)) {
-            char Buf[64] = {};
-            std::snprintf(Buf, sizeof(Buf), "create_vp_%u_failed_0x%08lx", Vp, (unsigned long)Hr);
-            LastInitError_ = Buf;
-            Shutdown();
-            return false;
-        }
-    }
-
-    if (!PtMgr_.Initialize(Api_, Part_)) {
-        LastInitError_ = "pt_pool_init_failed";
-        Shutdown();
-        return false;
-    }
-    if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
+    if (!Shared.SyncRegions()) {
+        Shared.ReleaseVp(VpIndex_);
+        VpIndex_ = 0xFFFFFFFFu;
+        Part_ = nullptr;
         LastInitError_ = "sync_regions_failed";
-        Shutdown();
         return false;
     }
 
@@ -262,39 +193,32 @@ void WhpBackend::Shutdown() {
         UnregisterActiveWhp(this);
         Registered_ = false;
     }
-    PtMgr_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
-    if (Part_) {
-        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            if (Api_.DeleteVirtualProcessor) {
-                Api_.DeleteVirtualProcessor(Part_, Vp);
-            }
-        }
-        if (Api_.DeletePartition) {
-            Api_.DeletePartition(Part_);
-        }
-        Part_ = nullptr;
+    if (VpIndex_ != 0xFFFFFFFFu) {
+        WhpSharedPartition::Instance().ReleaseVp(VpIndex_);
+        VpIndex_ = 0xFFFFFFFFu;
     }
+    Part_ = nullptr;
     Initialized_ = false;
 }
 
 bool WhpBackend::SyncRegions() {
     if (!Initialized_) return false;
-    return PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_);
+    return WhpSharedPartition::Instance().SyncRegions();
 }
 
 uint64_t WhpBackend::QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker) {
     if (!Initialized_ || !UseHwDirtyTracking_) return 0;
-    return PtMgr_.QueryAndSyncDirtyPages(Api_, Part_, Tracker);
+    return WhpSharedPartition::Instance().QueryAndSyncDirtyPages(Tracker);
 }
 
 bool WhpBackend::GetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, WHV_REGISTER_VALUE* Vals) const {
-    if (!Initialized_ || !Api_.GetVirtualProcessorRegisters || !Part_) return false;
-    return SUCCEEDED(Api_.GetVirtualProcessorRegisters(Part_, 0, Names, Count, Vals));
+    if (!Initialized_ || !Api_.GetVirtualProcessorRegisters || !Part_ || VpIndex_ == 0xFFFFFFFFu) return false;
+    return SUCCEEDED(Api_.GetVirtualProcessorRegisters(Part_, VpIndex_, Names, Count, Vals));
 }
 
 bool WhpBackend::SetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, const WHV_REGISTER_VALUE* Vals) {
-    if (!Initialized_ || !Api_.SetVirtualProcessorRegisters || !Part_) return false;
-    return SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, 0, Names, Count, Vals));
+    if (!Initialized_ || !Api_.SetVirtualProcessorRegisters || !Part_ || VpIndex_ == 0xFFFFFFFFu) return false;
+    return SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, VpIndex_, Names, Count, Vals));
 }
 
 bool WhpBackend::GetVpU64(WHV_REGISTER_NAME Name, uint64_t& Out) const {
@@ -366,11 +290,11 @@ bool WhpBackend::WriteGprs(const std::array<uint64_t, 16>& In) {
 }
 
 bool WhpBackend::ReadMem(uint64_t GuestVa, void* OutBuf, size_t Size) const {
-    return PtMgr_.ReadGuestMemory(GuestVa, OutBuf, Size);
+    return GetPtMgr().ReadGuestMemory(GuestVa, OutBuf, Size);
 }
 
 bool WhpBackend::WriteMem(uint64_t GuestVa, const void* InBuf, size_t Size) {
-    return PtMgr_.WriteGuestMemory(GuestVa, InBuf, Size);
+    return GetPtMgr().WriteGuestMemory(GuestVa, InBuf, Size);
 }
 
 bool WhpBackend::MapHostMemory(uint64_t GuestAddr, uint64_t Size, MemProt Prot, void* HostPtr) {
@@ -387,7 +311,7 @@ bool WhpBackend::ProtectMemory(uint64_t GuestAddr, uint64_t Size, MemProt Prot) 
     const uint32_t Mask = ToProtMask(Prot);
     bool Ok = true;
     for (uint64_t Off = 0; Off < Size; Off += 0x1000ULL) {
-        if (!PtMgr_.UpdatePageProtection(GuestAddr + Off, Mask)) Ok = false;
+        if (!GetPtMgr().UpdatePageProtection(GuestAddr + Off, Mask)) Ok = false;
     }
     if (Ok) FlushTlb();
     return Ok;
@@ -409,16 +333,14 @@ RunSliceResult WhpBackend::RunSlice(uint64_t StartRip, uint64_t UntilRip, uint64
 
 void WhpBackend::Stop() {
     StopRequested_.store(true, std::memory_order_release);
-    if (Part_ && Api_.CancelRunVirtualProcessor) {
-        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
-            Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
-        }
+    if (VpIndex_ != 0xFFFFFFFFu) {
+        WhpSharedPartition::Instance().CancelVp(VpIndex_);
     }
 }
 
 void WhpBackend::FlushTlb() {
     if (!Initialized_) return;
-    SetVpU64(WHvX64RegisterCr3, PtMgr_.GetCr3Gpa());
+    SetVpU64(WHvX64RegisterCr3, GetPtMgr().GetCr3Gpa());
 }
 
 uint64_t WhpBackend::SanitizeCr4(uint64_t RequestedCr4) {
@@ -426,7 +348,7 @@ uint64_t WhpBackend::SanitizeCr4(uint64_t RequestedCr4) {
     WHV_REGISTER_NAME Rn = WHvX64RegisterCr4;
     WHV_REGISTER_VALUE Rv{};
     Rv.Reg64 = Cr4;
-    if (SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, 0, &Rn, 1, &Rv))) {
+    if (SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, VpIndex_, &Rn, 1, &Rv))) {
         return Cr4;
     }
     // Dynamically strip any rejected feature bit on this hypervisor build.
@@ -434,7 +356,7 @@ uint64_t WhpBackend::SanitizeCr4(uint64_t RequestedCr4) {
         if ((Cr4 & (1ULL << Bit)) == 0) continue;
         const uint64_t Candidate = Cr4 & ~(1ULL << Bit);
         Rv.Reg64 = Candidate;
-        if (SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, 0, &Rn, 1, &Rv))) {
+        if (SUCCEEDED(Api_.SetVirtualProcessorRegisters(Part_, VpIndex_, &Rn, 1, &Rv))) {
             RejectedCr4Mask_ |= (1ULL << Bit);
             return Candidate;
         }
@@ -470,14 +392,14 @@ bool WhpBackend::ReadXsaveToState(GuestCpuState& Out) const {
     HRESULT Hr = E_FAIL;
     if (SupportsVpStateXsave_) {
         Hr = Api_.GetVirtualProcessorState(
-            Part_, 0, WHvVirtualProcessorStateTypeXsaveState, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
+            Part_, VpIndex_, WHvVirtualProcessorStateTypeXsaveState, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
         if (Hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && Written > Buf.size()) {
             Buf.assign(Written, 0);
             Hr = Api_.GetVirtualProcessorState(
-                Part_, 0, WHvVirtualProcessorStateTypeXsaveState, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
+                Part_, VpIndex_, WHvVirtualProcessorStateTypeXsaveState, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
         }
     } else if (SupportsLegacyXsave_) {
-        Hr = Api_.GetVirtualProcessorXsaveState(Part_, 0, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
+        Hr = Api_.GetVirtualProcessorXsaveState(Part_, VpIndex_, Buf.data(), static_cast<UINT32>(Buf.size()), &Written);
     }
     if (SUCCEEDED(Hr) && Written > 0) {
         Buf.resize(Written);
@@ -497,11 +419,11 @@ bool WhpBackend::WriteXsaveFromState(const GuestCpuState& State) {
     HRESULT Hr = E_FAIL;
     if (SupportsVpStateXsave_) {
         Hr = Api_.SetVirtualProcessorState(
-            Part_, 0, WHvVirtualProcessorStateTypeXsaveState,
+            Part_, VpIndex_, WHvVirtualProcessorStateTypeXsaveState,
             State.RawXsave.data(), static_cast<UINT32>(State.RawXsave.size()));
     } else if (SupportsLegacyXsave_) {
         Hr = Api_.SetVirtualProcessorXsaveState(
-            Part_, 0, State.RawXsave.data(), static_cast<UINT32>(State.RawXsave.size()));
+            Part_, VpIndex_, State.RawXsave.data(), static_cast<UINT32>(State.RawXsave.size()));
     }
     return SUCCEEDED(Hr);
 }
@@ -605,7 +527,7 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
     PushU64(WHvX64RegisterRflags, State.Rflags | 0x2ULL);
     PushU64(WHvX64RegisterCr0, State.Cr0 ? (State.Cr0 | 0x80000001ULL) : 0x80050033ULL);
     PushU64(WHvX64RegisterCr2, State.Cr2);
-    PushU64(WHvX64RegisterCr3, PtMgr_.GetCr3Gpa());
+    PushU64(WHvX64RegisterCr3, GetPtMgr().GetCr3Gpa());
     PushU64(WHvX64RegisterCr4, SafeCr4);
     PushU64(WHvX64RegisterCr8, State.Cr8);
     PushU64(WHvX64RegisterDr0, State.Dr[0]);

@@ -66,6 +66,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/unicorn_backend.cpp
     KEVLAR/core/exec/whp_dynload.cpp
     KEVLAR/core/exec/whp_page_tables.cpp
+    KEVLAR/core/exec/whp_partition.cpp
     KEVLAR/core/exec/whp_backend.cpp
     KEVLAR/core/exec/whp_exit_dispatch.cpp
     KEVLAR/core/exec/emulation_loop.cpp

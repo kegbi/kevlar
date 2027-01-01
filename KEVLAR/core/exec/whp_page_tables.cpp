@@ -51,6 +51,7 @@ bool WhpGpaPageTableManager::IsReadOnlyKusdGva(uint64_t Gva) noexcept {
 }
 
 bool WhpGpaPageTableManager::Initialize(const WhpDynLoad::WhpApi& Api, WHV_PARTITION_HANDLE Part) {
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
     if (PtPool_) return true;
     if (!Api.MapGpaRange || !Part) return false;
 
@@ -78,6 +79,7 @@ bool WhpGpaPageTableManager::Initialize(const WhpDynLoad::WhpApi& Api, WHV_PARTI
 }
 
 void WhpGpaPageTableManager::Shutdown(const WhpDynLoad::WhpApi* Api, WHV_PARTITION_HANDLE Part) {
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
     if (Api && Api->UnmapGpaRange && Part) {
         for (const auto& [Base, Entry] : ActiveRegions_) {
             (void)Base;
@@ -237,15 +239,17 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     bool UseHwDirtyTracking,
     bool EnableRxDirtyFallback)
 {
-    if (!PtPool_ || !Part || !Api.MapGpaRange) return false;
-    UseHwDirtyTracking_ = UseHwDirtyTracking;
-    EnableRxDirtyFallback_ = EnableRxDirtyFallback;
-
+    if (!Part || !Api.MapGpaRange) return false;
     std::vector<MemoryRegion> Snapshot;
     {
         std::shared_lock<std::shared_mutex> Guard(UnicornEmu::RegionsLock);
         Snapshot = UnicornEmu::MappedRegions;
     }
+
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    if (!PtPool_) return false;
+    UseHwDirtyTracking_ = UseHwDirtyTracking;
+    EnableRxDirtyFallback_ = EnableRxDirtyFallback;
 
     const uint64_t CurEraseEpoch = UnicornEmu::RegionsEraseEpoch.load(std::memory_order_acquire);
     if (CurEraseEpoch != LastEraseEpoch_) {
@@ -360,6 +364,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
 }
 
 void WhpGpaPageTableManager::RefreshProtections() {
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
     if (!PtPool_) return;
     const uint64_t CurEpoch = UnicornMem::GetProtectionEpoch();
     if (CurEpoch == LastProtEpoch_) return;
@@ -375,7 +380,7 @@ void WhpGpaPageTableManager::RefreshProtections() {
     }
 }
 
-bool WhpGpaPageTableManager::TranslateGva(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte) const {
+bool WhpGpaPageTableManager::TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte) const {
     if (!PtPool_) return false;
     uint64_t* Pml4 = PtFramePtr(kWhpPtPoolBaseGpa);
     const size_t I4 = static_cast<size_t>((Gva >> 39) & 0x1FFULL);
@@ -394,14 +399,21 @@ bool WhpGpaPageTableManager::TranslateGva(uint64_t Gva, uint64_t& OutGpa, uint64
     return true;
 }
 
+bool WhpGpaPageTableManager::TranslateGva(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte) const {
+    std::shared_lock<std::shared_mutex> Lock(Mu_);
+    return TranslateGvaLocked(Gva, OutGpa, OutPte);
+}
+
 bool WhpGpaPageTableManager::UpdatePageProtection(uint64_t PageVa, uint32_t UcPerms) {
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
     const uint64_t Aligned = AlignDown4K(PageVa);
     uint64_t Gpa = 0;
-    if (!TranslateGva(Aligned, Gpa)) return false;
+    if (!TranslateGvaLocked(Aligned, Gpa)) return false;
     return Map4kPte(Aligned, Gpa & kPageMask, UcPerms, false, IsReadOnlyKusdGva(Aligned));
 }
 
 bool WhpGpaPageTableManager::LookupGpaToGva(uint64_t Gpa, uint64_t& OutGva) const {
+    std::shared_lock<std::shared_mutex> Lock(Mu_);
     for (const auto& [Base, Entry] : ActiveRegions_) {
         (void)Base;
         if (Gpa >= Entry.GpaBase && Gpa < Entry.GpaBase + Entry.Size) {
@@ -414,6 +426,7 @@ bool WhpGpaPageTableManager::LookupGpaToGva(uint64_t Gpa, uint64_t& OutGva) cons
 
 bool WhpGpaPageTableManager::ReadGuestMemory(uint64_t Gva, void* OutBuf, size_t Size) const {
     if (!OutBuf || Size == 0) return true;
+    std::shared_lock<std::shared_mutex> Lock(Mu_);
     auto* Dst = static_cast<uint8_t*>(OutBuf);
     size_t Done = 0;
     while (Done < Size) {
@@ -446,6 +459,7 @@ bool WhpGpaPageTableManager::ReadGuestMemory(uint64_t Gva, void* OutBuf, size_t 
 
 bool WhpGpaPageTableManager::WriteGuestMemory(uint64_t Gva, const void* InBuf, size_t Size) const {
     if (!InBuf || Size == 0) return true;
+    std::shared_lock<std::shared_mutex> Lock(Mu_);
     const auto* Src = static_cast<const uint8_t*>(InBuf);
     size_t Done = 0;
     while (Done < Size) {
@@ -482,6 +496,7 @@ uint64_t WhpGpaPageTableManager::QueryAndSyncDirtyPages(
     KevlarMem::DirtyPageTracker& Tracker)
 {
     if (!Api.QueryGpaRangeDirtyBitmap || !Part) return 0;
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
     uint64_t TotalMarked = 0;
     for (const auto& [Base, Entry] : ActiveRegions_) {
         (void)Base;
@@ -514,6 +529,27 @@ uint64_t WhpGpaPageTableManager::QueryAndSyncDirtyPages(
     return TotalMarked;
 }
 
+void WhpGpaPageTableManager::ClearDirtyBitmaps(
+    const WhpDynLoad::WhpApi& Api,
+    WHV_PARTITION_HANDLE Part)
+{
+    if (!Api.QueryGpaRangeDirtyBitmap || !Part) return;
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    for (const auto& [Base, Entry] : ActiveRegions_) {
+        (void)Base;
+        if (!Entry.TrackDirtyHw || !Entry.OwnsGpaRange || Entry.Size == 0) continue;
+        const uint64_t PageCount = Entry.Size / kPageSize;
+        const size_t WordCount = static_cast<size_t>((PageCount + 63ULL) / 64ULL);
+        DirtyBitmapScratch_.assign(WordCount, 0);
+        (void)Api.QueryGpaRangeDirtyBitmap(
+            Part,
+            Entry.GpaBase,
+            Entry.Size,
+            DirtyBitmapScratch_.data(),
+            static_cast<UINT32>(WordCount * sizeof(uint64_t)));
+    }
+}
+
 bool WhpGpaPageTableManager::HandleRxWriteFault(
     const WhpDynLoad::WhpApi& Api,
     WHV_PARTITION_HANDLE Part,
@@ -521,7 +557,9 @@ bool WhpGpaPageTableManager::HandleRxWriteFault(
     uint64_t Gpa,
     KevlarMem::DirtyPageTracker* Tracker)
 {
-    if (!EnableRxDirtyFallback_ || !Api.MapGpaRange || !Part) return false;
+    if (!Api.MapGpaRange || !Part) return false;
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    if (!EnableRxDirtyFallback_) return false;
     for (auto& [Base, Entry] : ActiveRegions_) {
         (void)Base;
         if (Gpa < Entry.GpaBase || Gpa >= Entry.GpaBase + Entry.Size) continue;
