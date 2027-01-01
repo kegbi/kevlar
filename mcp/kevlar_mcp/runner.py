@@ -181,8 +181,24 @@ class RunManager:
             cmd.append("--test-unload")
         if opts.get("fast_tcg"):
             cmd.append("--fast-tcg")
+        if opts.get("no_fast_tcg"):
+            cmd.append("--no-fast-tcg")
+        if opts.get("host_cpuid"):
+            cmd.append("--host-cpuid")
         if opts.get("host_step_simd"):
             cmd.append("--host-step-simd")
+        if opts.get("backend") is not None:
+            backend = str(opts["backend"])
+            if backend not in {"auto", "unicorn", "whp"}:
+                raise ValueError(f"Invalid backend: {backend!r} (expected auto, unicorn, or whp)")
+            cmd.extend(["--backend", backend])
+        if opts.get("whp_insn_traps") is not None:
+            traps = str(opts["whp_insn_traps"])
+            if traps not in {"auto", "on", "off"}:
+                raise ValueError(f"Invalid whp_insn_traps: {traps!r} (expected auto, on, or off)")
+            cmd.extend(["--whp-insn-traps", traps])
+        if opts.get("whp_cov_range"):
+            cmd.extend(["--whp-cov-range", str(opts["whp_cov_range"])])
         if opts.get("stop_rva") is not None:
             cmd.extend(["--stop-rva", str(opts["stop_rva"])])
         if opts.get("max_seconds") is not None:
@@ -204,6 +220,8 @@ class RunManager:
             ("--coverage-base", "coverage_base"),
             ("--trace", "trace"),
             ("--check", "check"),
+            ("--whp-cov-nodes", "whp_cov_nodes"),
+            ("--whp-cov-out", "whp_cov_out"),
         ):
             val = opts.get(key)
             if val:

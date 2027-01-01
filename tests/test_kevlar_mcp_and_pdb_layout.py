@@ -77,7 +77,8 @@ class TestKevlarMcpAndPdbLayout(unittest.TestCase):
                 rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
                 tools_resp = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-                names = {t["name"] for t in tools_resp["result"]["tools"]}
+                tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
+                names = set(tools_by_name)
                 for expected in (
                     "inspect_driver",
                     "run_driver",
@@ -92,6 +93,9 @@ class TestKevlarMcpAndPdbLayout(unittest.TestCase):
                     "prune_runs",
                 ):
                     self.assertIn(expected, names)
+                rd_props = tools_by_name["run_driver"]["inputSchema"]["properties"]
+                for prop in ("backend", "whp_insn_traps", "host_cpuid", "whp_cov_out"):
+                    self.assertIn(prop, rd_props)
 
                 def call_tool(req_id: int, name: str, args: dict) -> dict:
                     resp = rpc({
@@ -116,9 +120,15 @@ class TestKevlarMcpAndPdbLayout(unittest.TestCase):
                 self.assertEqual(r1["exit_code"], 0)
                 rid1 = r1["run_id"]
 
-                r2 = call_tool(5, "run_driver", {"driver_path": str(drv)})
+                r2 = call_tool(5, "run_driver", {
+                    "driver_path": str(drv),
+                    "backend": "unicorn",
+                    "whp_insn_traps": "auto",
+                })
                 self.assertEqual(r2["exit_code"], 0)
                 rid2 = r2["run_id"]
+                got2 = call_tool(13, "get_run", {"run_id": rid2})
+                self.assertEqual(got2["summary"]["backend"]["active"], "unicorn")
 
                 listed = call_tool(6, "list_runs", {})
                 self.assertEqual(listed["count"], 2)

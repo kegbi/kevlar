@@ -1,6 +1,6 @@
 # KEVLAR — Kernel Export Virtualization Layer And Runtime
 
-KEVLAR is a standalone offline x64 Windows kernel driver emulator powered by Unicorn Engine and Zydis. It maps a `.sys` PE64 driver into a synthetic x64 kernel address space, resolves `ntoskrnl.exe` / `hal.dll` / `fltmgr.sys` / `cng.sys` / `tbs.sys` / `ndis.sys` / `netio.sys` / `fwpkclnt.sys` / `wdfldr.sys` / `clipsp.sys` / `tcpip.sys` imports against configurable host/stub providers, emulates `DriverEntry` and worker threads, and supports hermetic OS profiling, snapshots, GDB debugging, and scripted IRP/IOCTL replay.
+KEVLAR is a standalone offline x64 Windows kernel driver emulator powered by a dual-backend engine: dynamically loaded Windows Hypervisor Platform (**WHP**, default `--backend auto`, zero static `WinHvPlatform.lib` link) with automatic **Unicorn 2** fallback and **Zydis** decoding. It maps a `.sys` PE64 driver into a synthetic x64 kernel address space, resolves `ntoskrnl.exe` / `hal.dll` / `fltmgr.sys` / `cng.sys` / `tbs.sys` / `ndis.sys` / `netio.sys` / `fwpkclnt.sys` / `wdfldr.sys` / `clipsp.sys` / `tcpip.sys` imports against configurable host/stub providers, emulates `DriverEntry` and worker threads (including hardware-atomic multi-vCPU `KeIpiGenericCall` on WHP), and supports hermetic OS profiling, snapshots, GDB debugging, and scripted IRP/IOCTL replay.
 
 ## Origin & Credits
 
@@ -13,12 +13,12 @@ Additional credits:
 
 ## Comparison: KEVLAR vs Speakeasy vs Qiling vs Real Windows VM
 
-| Dimension | **KEVLAR** (C++23 + Unicorn + Zydis) | **Speakeasy** (Python + Unicorn) | **Qiling** (Python + Unicorn) | **Real Windows VM** (QEMU/KVM/Hyper-V + WinDbg) |
+| Dimension | **KEVLAR** (C++23 + WHP + Unicorn 2 + Zydis) | **Speakeasy** (Python + Unicorn) | **Qiling** (Python + Unicorn) | **Real Windows VM** (QEMU/KVM/Hyper-V + WinDbg) |
 |---|---|---|---|---|
 | **Primary target** | Windows **x64 kernel drivers (`.sys`)**, incl. heavily protected drivers | Windows **user-mode** PE/DLL/shellcode (basic WDM mode) | Multi-OS/multi-arch user-mode & IoT/UEFI firmware (experimental Win x64 kernel) | Full Windows OS (kernel + user-mode + hardware) |
-| **Execution speed** | **Fast** (native C++; `50M+` insns in ~6–11s) | Slow (Python hooks per API/insn/mem on hot loops) | Slow (Python hook overhead on tight/obfuscated loops) | Real-time (with KVM/Hyper-V) |
+| **Execution speed** | **Near-native on WHP** (`15×–105×+` faster than Unicorn on compute-heavy drivers; native C++ Unicorn fallback) | Slow (Python hooks per API/insn/mem on hot loops) | Slow (Python hook overhead on tight/obfuscated loops) | Real-time (with KVM/Hyper-V) |
 | **Windows x64 kernel depth** | **Deep**: WDM, MDL, `DO_DIRECT_IO`, `SEC_IMAGE`, `ProcVmMap`, KMDF 1.15 (`444`-slot table), FltMgr (ports/contexts/ECPs), `Cm*` Pre+Post, NDIS/WFP/WSK, ETW/WPP/WMI/WNF, Silos, CNG, TBS/TPM2 | Shallow WDM/NDIS stubs; largely stagnant since ~2022 | Minimal/experimental Windows x64 `.sys` support | **100%** real `ntoskrnl.exe` and Windows subsystems |
-| **Protected driver / CPU fidelity** | Self-ref guest paging/soft-TLB, multi-thread DPC/timer virtual clock, CPUID/MSR/RDTSC timing models, large `SCOPE_TABLE` SEH (`65,536`), AVX2/VAES/VEX-128 TCG fixes, hermetic `KUSER_SHARED_DATA` | Basic SEH/TEB/PEB; no self-ref paging, timing spoofing, or TCG bug workarounds | Basic memory/hook layer; limited kernel SEH, paging, and timing modeling | Real CPU/paging/timing (unless hypervisor itself is detected) |
+| **Protected driver / CPU fidelity** | Multi-vCPU WHP execution (`LbrSupport`, native CFG stubs, HW dirty-page replay, hardware-atomic `KeIpiGenericCall`), self-ref guest paging/soft-TLB, multi-thread DPC/timer virtual clock, hermetic default CPUID/SMBIOS/`KUSER_SHARED_DATA` (`BootId >= 1`) + RDTSC timing models, large `SCOPE_TABLE` SEH (`65,536`), AVX2/VAES/VEX-128 TCG fixes | Basic SEH/TEB/PEB; no self-ref paging, timing spoofing, or TCG bug workarounds | Basic memory/hook layer; limited kernel SEH, paging, and timing modeling | Real CPU/paging/timing (unless hypervisor itself is detected) |
 | **Agent integration & traceability** | **Native**: `--offline --batch`, `--summary-json`, declarative `--replay-ioctl`, State Snapshots (`KSV4` + SHA-256), GDB RSP, `DiagCenter`, `zydis_vm_classifier` | Good Python JSON report for user-mode malware; no driver replay scripts, snapshots, or GDB server | Python scriptable + GDB stub + basic snapshot; no WDK replay model or driver telemetry | Powerful with WinDbg/GDB, but slow to reset, hard to keep deterministic, requires VM setup |
 
 *(Wine is strictly user-mode Win32/NT syscall translation for Linux and does not load or emulate Windows x64 kernel drivers.)*
@@ -35,7 +35,8 @@ A standalone skill definition is bundled at [`.agents/skills/kevlar-driver-emula
 
 ## Features & Subsystems
 
-- **Hermetic x64 Kernel Environment**: `KPCR`, `KPRCB`, `ETHREAD`, `EPROCESS`, `DRIVER_OBJECT`, hermetic `KUSER_SHARED_DATA` (zero host `0x7FFE0000` copy), `IDT`/`GDT`, 4-level guest page tables (4 KiB / 2 MiB / 1 GiB + TLB shootdown), virtual filesystem (`vfs/`), and virtual registry (`vreg/`).
+- **Dual-Backend Execution (WHP + Unicorn 2)**: Default `--backend auto` dynamically loads `WinHvPlatform.dll` (zero static link) for near-native multi-vCPU execution (hardware-atomic `KeIpiGenericCall`, native worker/DPC VPs, native executable `CFG_STUB_PAGE_UC`, `LbrSupport` for `IA32_DEBUGCTL`, HW dirty-page replay tracking, and integrity-safe `--whp-insn-traps auto`), falling back transparently to Unicorn 2 + `--fast-tcg` when WHP is unavailable or when fine-grained Unicorn hooks are requested.
+- **Hermetic x64 Kernel Environment**: `KPCR`, `KPRCB`, `ETHREAD`, `EPROCESS`, `DRIVER_OBJECT`, hermetic `KUSER_SHARED_DATA` (`BootId >= 1`, zero host `0x7FFE0000` copy), hermetic default CPUID baseline (zero host brand/stepping leakage; opt-in `--host-cpuid`), `IDT`/`GDT`, 4-level guest page tables (4 KiB / 2 MiB / 1 GiB + TLB shootdown), virtual filesystem (`vfs/`), and virtual registry (`vreg/`).
 - **Executive, Kernel, Memory & Synchronization**: Events, timers (`KeSetTimerEx`, `ExSetTimer`), DPCs, APCs & alertable waits, spinlocks, queued spinlocks, mutants, semaphores, guarded mutexes, `ERESOURCE`, push locks (`Ex*`/`Flt*`), standard and cache-aware rundown protection, `_KQUEUE`, `RtlRunOnce*`, interlocked lists, lookaside lists, MDLs, scatter/gather DMA & `_DMA_OPERATIONS` vtable, PoFx, PCW counters, sections, virtual memory, and huge/large pages.
 - **RTL Data Structures & CRT Helpers**: Balanced RB-trees (`Encoded=0/1`), 1- and 2-level dynamic hash tables, `VerSetConditionMask`/`RtlVerifyVersionInfo`, `RtlComputeCrc32`, `RtlInvokeStartRoutines`, and kernel CRT helpers (`qsort`, `bsearch`, `wcsnlen`, `strnlen`, `RtlAnsiCharToUnicodeChar`).
 - **I/O, Filter Manager, WDF/KMDF & Registry**: Device stacks, driver extensions, `IoSynchronousCallDriver`, `IoCreateFile*`, device interface properties, async/pending IRPs, cancel-safe queues (`IoCsq*`), remove locks, PnP/Power callbacks, `FltMgr` minifilter callbacks, push locks, file name information, UNC/MUP registration, communication ports, WDF/KMDF loader/class libraries/FileObject config, and hermetic `ZwNotifyChangeKey`/`NtNotifyChangeKey`.
@@ -98,9 +99,10 @@ To run the same build + CTest checks automatically before `git push`:
 pwsh -NoProfile -File scripts/install-hooks.ps1
 ```
 
-Or directly via `unittest`:
+Or directly via the parallel runner or `unittest`:
 
 ```powershell
+python tests/run_tests_parallel.py
 $env:PYTHONPATH = "tests"
 python -m unittest discover -s tests -p "test_kevlar_*.py"
 ```
@@ -142,6 +144,11 @@ KEVLAR.exe <driver.sys> [options]
 | `--no-fast-tcg` | Disable TCG block chaining (even under `--backend auto`) |
 | `--backend <unicorn\|auto\|whp>` | Select CPU backend (`auto` default: runs on WHP when available with automatic Unicorn handoff, or falls back to Unicorn + auto-`--fast-tcg`; `unicorn` forces Unicorn 2; `whp` requires WHP and fails fast if unavailable or incompatible) |
 | `--whp-check` | Dynamically probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable) |
+| `--whp-insn-traps <auto\|on\|off>` | WHP `0xCC` instruction-trap policy (`auto` default: integrity-safe guard skips patching high-entropy/packed/RWX exec sections and relies on native WHP intercepts) |
+| `--whp-cov-nodes <file>` | Opt-in WHP one-shot `0xCC` coverage node RVAs file (one per line) backed by `DirtyPageTracker` pristine 4 KB page snapshots |
+| `--whp-cov-range <lo:hi>` | Opt-in WHP one-shot `0xCC` Zydis BB-head scan RVA range |
+| `--whp-cov-out <file>` | Write WHP one-shot node coverage JSON report (`hit_rvas`, `missed_rvas`, `pristine_forked_pages`) |
+| `--host-cpuid` | Pass raw host CPUID leaves through instead of the hermetic synthetic CPU baseline |
 | `--afl-bitmap <file>` | Write 65,536-byte AFL++ edge coverage bitmap |
 | `--coverage-out <file>` | Write sorted edge coverage TSV (`from`, `to`, `hits`) |
 | `--coverage-base <file>` | Load baseline coverage TSV and report `new_edges` |
@@ -219,7 +226,7 @@ Pass a strict RFC-8259 JSON file containing an `"ops"` array (or a top-level arr
 
 ## Companion Tools: MCP Server, `pdb_layout` & CI
 
-- **Local Python stdio MCP Server (`mcp/`)**: Zero-dependency Python 3.10+ JSON-RPC 2.0 server (`python -m kevlar_mcp` with `PYTHONPATH=mcp`; sample config in [`.mcp.json`](.mcp.json)). Exposes `inspect_driver`, `run_driver`, `wait_run`, `cancel_run`, `get_run`, `list_runs`, `read_run_log`, `search_run_log`, `diff_runs`, `get_coverage_summary`, and `prune_runs`. Set `KEVLAR_MCP_ALLOWLIST` to restrict accessible paths.
+- **Local Python stdio MCP Server (`mcp/`)**: Zero-dependency Python 3.10+ JSON-RPC 2.0 server (`python -m kevlar_mcp` with `PYTHONPATH=mcp`; sample config in [`.mcp.json`](.mcp.json)). Exposes `inspect_driver`, `run_driver` (incl. `backend`, `whp_insn_traps`, `host_cpuid`, `no_fast_tcg`, and `whp_cov_{nodes,range,out}`), `wait_run`, `cancel_run`, `get_run`, `list_runs`, `read_run_log`, `search_run_log`, `diff_runs`, `get_coverage_summary`, and `prune_runs`. Set `KEVLAR_MCP_ALLOWLIST` to restrict accessible paths.
 - **DIA `pdb_layout` Generator (`tools/pdb_layout/`)**: Uses the Visual Studio DIA SDK to emit `#define GEN_<STRUCT>_SIZE` / `GEN_<STRUCT>_<FIELD>_OFFSET` headers from a local `ntoskrnl.pdb` (built automatically by CMake when DIA SDK is present, or via `tools\pdb_layout\build_pdb_layout.bat`).
 - **GitHub Actions CI (`.github/workflows/build.yml`)**: Builds Release x64 on `windows-2022` with cached vcpkg dependencies, runs `ctest --preset vs2022-release --output-on-failure`, and uploads Release artifacts.
 
