@@ -281,40 +281,60 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
     return false;
 }
 
-bool HandleSysModCall(WhpBackend& B, uint64_t EffGva, RunSliceResult& OutStop) {
-    bool IntHandled = false;
-    bool IntStop = TryDispatchSoftwareIntFromIdt(B, EffGva, IntHandled, OutStop);
-    if (IntHandled) return IntStop;
+bool HandleSysModCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSliceResult& OutStop) {
+    std::string CachedName;
+    bool CachedKnown = false;
+    const bool InCache = UnicornEmu::LookupCachedSysModFunc(EffGva, CachedName, CachedKnown);
 
     uc_engine* Uc = B.GetShadowUc();
+    if (InCache && CachedKnown && Uc &&
+        WhpExitFastpath::TryFastApiCall(
+            B, Uc, CachedName.c_str(), false, false, ExitCr8, KevlarTelemetry::WhpExitCounter::FastSysmod)) {
+        return false;
+    }
+
+    if (!InCache) {
+        bool IntHandled = false;
+        bool IntStop = TryDispatchSoftwareIntFromIdt(B, EffGva, IntHandled, OutStop);
+        if (IntHandled) return IntStop;
+    }
+
     if (!Uc) {
         OutStop = SwitchOrError(B, EffGva, RunExitReason::Error, 0, "no_shadow_uc");
         return true;
     }
-    if (!B.SyncFullStateToShadow(EffGva)) {
+
+    const bool NeedFullSync = !InCache || WhpExitFastpath::ApiNeedsFullFpDrSync(CachedName, false);
+    const bool SyncInOk = NeedFullSync ? B.SyncFullStateToShadow(EffGva) : B.SyncCoreRegsToShadow(EffGva);
+    if (!SyncInOk) {
         OutStop = SwitchOrError(B, EffGva, RunExitReason::Error, 0, "shadow_sync_failed");
         return true;
     }
+    auto SyncOut = [&](bool SyncRip) {
+        if (NeedFullSync) B.SyncFullStateFromShadow(SyncRip);
+        else B.SyncCoreRegsFromShadow(SyncRip);
+    };
+
     UnicornEmu::Hooks::OnSysModExec(Uc, EffGva, 1, nullptr);
     B.SyncRegions();
     RefreshProtectionsAndFlushIfNeeded(B);
 
     if (KevlarGlobal::StopRequested || B.IsStopRequested()) {
-        B.SyncFullStateFromShadow(true);
+        SyncOut(true);
         OutStop = MakeResult(RunExitReason::Stopped, EffGva, 0, "stop_requested");
         return true;
     }
 
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
-        B.SyncFullStateFromShadow(false);
+        SyncOut(false);
         B.SetVpU64(WHvX64RegisterRip, ResumeRip);
         return false;
     }
 
     uint64_t NewRip = EffGva;
     uc_reg_read(Uc, UC_X86_REG_RIP, &NewRip);
-    B.SyncFullStateFromShadow(true);
+    SyncOut(true);
     if (NewRip == EffGva) {
         OutStop = SwitchOrError(B, EffGva, RunExitReason::MemoryFault, 0, "sysmod_exec_unhooked");
         return true;
@@ -337,11 +357,14 @@ bool HandleMemoryAccessExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, ui
             return true;
         }
         if (WhpGpaPageTableManager::IsSentinelGva(EffGva)) {
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::MemSentinel);
             return HandleSentinelCall(B, EffGva, static_cast<uint8_t>(Ex.VpContext.Cr8), OutStop);
         }
         if (WhpGpaPageTableManager::IsSysModGva(EffGva)) {
-            return HandleSysModCall(B, EffGva, OutStop);
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::MemSysmod);
+            return HandleSysModCall(B, EffGva, static_cast<uint8_t>(Ex.VpContext.Cr8), OutStop);
         }
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::MemOther);
         // Retry once in case a host allocation added a new executable region or another VP flushed TLB.
         if (B.SyncTlbEpochIfNeeded()) {
             return false;
@@ -355,6 +378,7 @@ bool HandleMemoryAccessExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, ui
         return true;
     }
 
+    KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::MemOther);
     if (B.SyncTlbEpochIfNeeded()) {
         return false;
     }
@@ -792,12 +816,15 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
             ShouldStop = HandleMemoryAccessExit(Backend, Ex, UntilRip, StopRes);
             break;
         case WHvRunVpExitReasonX64Cpuid:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Cpuid);
             ShouldStop = HandleCpuidExit(Backend, Ex, StopRes);
             break;
         case WHvRunVpExitReasonX64Rdtsc:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Rdtsc);
             ShouldStop = HandleRdtscExit(Backend, Ex, StopRes);
             break;
         case WHvRunVpExitReasonX64MsrAccess:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Msr);
             ShouldStop = HandleMsrCommon(
                 Backend,
                 Ex.MsrAccess.AccessInfo.IsWrite != 0,
@@ -806,12 +833,15 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
                 StopRes);
             break;
         case WHvRunVpExitReasonX64IoPortAccess:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::IoPort);
             ShouldStop = HandleIoPortExit(Backend, Ex, StopRes);
             break;
         case WHvRunVpExitReasonException:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Exception);
             ShouldStop = HandleExceptionExit(Backend, Ex, StopRes);
             break;
         case WHvRunVpExitReasonCanceled:
+            KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Canceled);
             if (KevlarGlobal::StopRequested || Backend.IsStopRequested()) {
                 return MakeResult(RunExitReason::Stopped, Ex.VpContext.Rip, 0, "canceled");
             }

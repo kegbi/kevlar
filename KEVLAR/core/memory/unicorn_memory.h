@@ -59,6 +59,7 @@ bool FindAllocation(uint64_t UcAddr, uint64_t& OutBase, void*& OutHost, uint64_t
 void SetPageProtection(uc_engine* CallerUc, uint64_t UcAddr, uint64_t Size, uint32_t Perms);
 void SetLogicalPageProtection(uint64_t UcAddr, uint64_t Size, uint32_t Perms);
 uint32_t GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms = UC_PROT_ALL);
+bool TryGetUniformRangeProtection(uint64_t StartVa, uint64_t Size, uint32_t DefaultPerms, uint32_t& OutPerms);
 void ClearPageProtection(uint64_t UcAddr, uint64_t Size, bool NotifyPt = true);
 bool HasProtectionOverrides();
 void ResetAllPageProtections();
@@ -71,6 +72,7 @@ struct ProtSpan {
 bool CollectProtRangesSince(uint64_t& InOutSeenEpoch, std::vector<ProtSpan>& OutSpans, bool& OutNeedsFullRefresh);
 bool SyncEngineProtections(uc_engine* Uc, uint64_t& InOutSeenEpoch, uint64_t CurrentPc = 0);
 void ApplyProtectionOverridesToNewEngine(uc_engine* Uc, uint64_t RegionBase, uint64_t RegionSize);
+void ApplyAllProtectionOverridesToNewEngine(uc_engine* Uc);
 void ExportPoolMetadata(std::ostream& Out, uint32_t& OutCount);
 bool ImportPoolMetadata(std::istream& In, uint32_t ExpectedCount);
 

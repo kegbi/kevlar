@@ -118,6 +118,18 @@ void Reset() {
     S.DriverUnloadAddr = 0;
     S.ElapsedSeconds = 0.0;
     S.DriverEntryElapsedSeconds = 0.0;
+    S.WhpInitSeconds = 0.0;
+    S.WhpMemSentinel.store(0, std::memory_order_relaxed);
+    S.WhpMemSysmod.store(0, std::memory_order_relaxed);
+    S.WhpMemOther.store(0, std::memory_order_relaxed);
+    S.WhpFastSentinel.store(0, std::memory_order_relaxed);
+    S.WhpFastSysmod.store(0, std::memory_order_relaxed);
+    S.WhpCpuid.store(0, std::memory_order_relaxed);
+    S.WhpRdtsc.store(0, std::memory_order_relaxed);
+    S.WhpMsr.store(0, std::memory_order_relaxed);
+    S.WhpIoPort.store(0, std::memory_order_relaxed);
+    S.WhpException.store(0, std::memory_order_relaxed);
+    S.WhpCanceled.store(0, std::memory_order_relaxed);
     S.SehCount = 0;
     S.AtomicSehCount.store(0, std::memory_order_relaxed);
     S.HostStepSimdCount.store(0, std::memory_order_relaxed);

@@ -6,11 +6,18 @@
 #include "core/exec/timing_spoof.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/memory/guest_page_tables.h"
+#include "core/memory/unicorn_memory.h"
 #include "core/process/unicorn_threading.h"
 #include "api/ke/ke_apc.h"
+#include "api/ke/ke_sync.h"
+#include "api/ex/ex_sync.h"
+#include "api/mm/mm_virtual.h"
+#include "api/ps/ps_process.h"
+#include "api/rtl/rtl_misc.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 
+#include <intrin.h>
 #include <string_view>
 
 namespace KevlarBackend::WhpExitFastpath {
@@ -34,9 +41,8 @@ bool RefreshProtectionsAndFlushIfNeeded(WhpBackend& B) {
 
 } // namespace
 
-bool SentinelNeedsFullFpDrSync(const StubEntry* Entry) noexcept {
-    if (!Entry || Entry->LogCallstack) return true;
-    const std::string_view N = Entry->Name;
+bool ApiNeedsFullFpDrSync(std::string_view Name, bool LogCallstack) noexcept {
+    if (LogCallstack) return true;
     static constexpr std::string_view kFullSyncApis[] = {
         "KeSaveFloatingPointState", "KeRestoreFloatingPointState",
         "KeSaveExtendedProcessorState", "KeRestoreExtendedProcessorState",
@@ -46,15 +52,28 @@ bool SentinelNeedsFullFpDrSync(const StubEntry* Entry) noexcept {
         "KeBugCheck", "KeBugCheckEx",
     };
     for (std::string_view A : kFullSyncApis) {
-        if (N == A) return true;
+        if (Name == A) return true;
     }
     return false;
 }
 
-bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, uint8_t ExitCr8) {
-    if (!Entry || UnicornEmu::DiagnosticHooksEnabled || Entry->LogCallstack || KeHasPendingKernelApcsFast())
+bool SentinelNeedsFullFpDrSync(const StubEntry* Entry) noexcept {
+    if (!Entry) return true;
+    return ApiNeedsFullFpDrSync(Entry->Name, Entry->LogCallstack);
+}
+
+bool TryFastApiCall(
+    WhpBackend& B,
+    uc_engine* Uc,
+    const char* Name,
+    bool IsUnimplStub,
+    bool LogCallstack,
+    uint8_t ExitCr8,
+    KevlarTelemetry::WhpExitCounter FastCounter)
+{
+    if (!Name || !Name[0] || UnicornEmu::DiagnosticHooksEnabled || LogCallstack || KeHasPendingKernelApcsFast())
         return false;
-    const std::string_view N = Entry->Name;
+    const std::string_view N(Name);
     const bool IsIrqlGet = (N == "KeGetCurrentIrql");
     const bool IsThreadGet = (N == "KeGetCurrentThread" || N == "PsGetCurrentThread");
     const bool IsTimeInc = (N == "KeQueryTimeIncrement");
@@ -62,13 +81,27 @@ bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, u
     const bool IsRaise = (N == "KfRaiseIrql" || IsRaiseDpc);
     const bool IsLower = (N == "KeLowerIrql" || N == "KfLowerIrql");
     const bool IsQpc = (N == "KeQueryPerformanceCounter");
-    if (!IsIrqlGet && !IsThreadGet && !IsTimeInc && !IsRaise && !IsLower && !IsQpc) return false;
+    const bool IsPsLookup = (N == "PsLookupProcessByProcessId");
+    const bool IsSListPush = (N == "ExpInterlockedPushEntrySList" || N == "InterlockedPushEntrySList");
+    const bool IsSListPop = (N == "ExpInterlockedPopEntrySList" || N == "InterlockedPopEntrySList");
+    const bool IsMmValid = (N == "MmIsAddressValid");
+    const bool IsSpinInit = (N == "KeInitializeSpinLock");
+    const bool IsSpinAcqDpc = (N == "KeAcquireSpinLockRaiseToDpc");
+    const bool IsSpinRel = (N == "KeReleaseSpinLock");
+    const bool IsSpinRelDpc = (N == "KeReleaseSpinLockFromDpcLevel");
+    const bool IsRtlRand = (N == "RtlRandomEx");
+    if (!IsIrqlGet && !IsThreadGet && !IsTimeInc && !IsRaise && !IsLower && !IsQpc &&
+        !IsPsLookup && !IsSListPush && !IsSListPop && !IsMmValid &&
+        !IsSpinInit && !IsSpinAcqDpc && !IsSpinRel && !IsSpinRelDpc && !IsRtlRand) {
+        return false;
+    }
 
     auto PopAndRecord = [&](uint64_t Rsp, uint64_t& RetAddr) -> bool {
         if (!B.ReadU64Fast(Rsp, RetAddr)) return false;
         const uint64_t CallerRva = (RetAddr >= DRIVER_BASE_UC && RetAddr < DRIVER_BASE_UC + 0x10000000ULL)
             ? (RetAddr - DRIVER_BASE_UC) : 0ULL;
-        KevlarTelemetry::RecordApi(Entry->Name.c_str(), CallerRva, Entry->IsUnimplStub);
+        KevlarTelemetry::RecordApi(Name, CallerRva, IsUnimplStub);
+        KevlarTelemetry::RecordWhpExit(FastCounter);
         return true;
     };
     auto RetRax = [&](uint64_t Rax, uint64_t Rsp, uint64_t RetAddr) {
@@ -76,6 +109,12 @@ bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, u
         WHV_REGISTER_VALUE V[3]{};
         V[0].Reg64 = Rax; V[1].Reg64 = Rsp + 8ULL; V[2].Reg64 = RetAddr;
         B.SetVpRegs(W, 3, V);
+    };
+    auto RetVoid = [&](uint64_t Rsp, uint64_t RetAddr) {
+        WHV_REGISTER_NAME W[2] = { WHvX64RegisterRsp, WHvX64RegisterRip };
+        WHV_REGISTER_VALUE V[2]{};
+        V[0].Reg64 = Rsp + 8ULL; V[1].Reg64 = RetAddr;
+        B.SetVpRegs(W, 2, V);
     };
 
     uint64_t RetAddr = 0;
@@ -98,9 +137,79 @@ bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, u
         B.SetVpRegs(W, 4, WV);
         return true;
     }
+    if (IsPsLookup || IsSListPush || IsSpinRel) {
+        WHV_REGISTER_NAME R[3] = { WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRsp };
+        WHV_REGISTER_VALUE RV[3]{};
+        if (!B.GetVpRegs(R, 3, RV) || !PopAndRecord(RV[2].Reg64, RetAddr)) return false;
+        if (IsPsLookup) {
+            const uint64_t St = static_cast<uint64_t>(
+                static_cast<uint32_t>(h_PsLookupProcessByProcessId(reinterpret_cast<HANDLE>(RV[0].Reg64), reinterpret_cast<_EPROCESS**>(RV[1].Reg64))));
+            RetRax(St, RV[2].Reg64, RetAddr);
+            return true;
+        }
+        if (IsSListPush) {
+            const uint64_t Prev = reinterpret_cast<uint64_t>(
+                h_ExpInterlockedPushEntrySList(reinterpret_cast<PSLIST_HEADER>(RV[0].Reg64), reinterpret_cast<_SLIST_ENTRY*>(RV[1].Reg64)));
+            RetRax(Prev, RV[2].Reg64, RetAddr);
+            return true;
+        }
+        if (RV[0].Reg64 != 0) {
+            if (auto* HostLock = static_cast<volatile LONG64*>(UnicornMem::UcToHost(RV[0].Reg64))) {
+                _InterlockedExchange64(HostLock, 0);
+            }
+        }
+        const uint8_t NewIrql = static_cast<uint8_t>(RV[1].Reg64 & 0xFFu);
+        UnicornEmu::SetEngineIrql(Uc, NewIrql);
+        WHV_REGISTER_NAME W[3] = { WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
+        WHV_REGISTER_VALUE WV[3]{};
+        WV[0].Reg64 = NewIrql; WV[1].Reg64 = RV[2].Reg64 + 8ULL; WV[2].Reg64 = RetAddr;
+        B.SetVpRegs(W, 3, WV);
+        return true;
+    }
     WHV_REGISTER_NAME R[2] = { WHvX64RegisterRcx, WHvX64RegisterRsp };
     WHV_REGISTER_VALUE RV[2]{};
     if (!B.GetVpRegs(R, 2, RV) || !PopAndRecord(RV[1].Reg64, RetAddr)) return false;
+    if (IsSListPop) {
+        const uint64_t Popped = reinterpret_cast<uint64_t>(
+            h_ExpInterlockedPopEntrySList(reinterpret_cast<PSLIST_HEADER>(RV[0].Reg64)));
+        RetRax(Popped, RV[1].Reg64, RetAddr);
+        return true;
+    }
+    if (IsMmValid) {
+        const uint64_t Ok = h_MmIsAddressValid(reinterpret_cast<PVOID>(RV[0].Reg64)) ? 1ULL : 0ULL;
+        RetRax(Ok, RV[1].Reg64, RetAddr);
+        return true;
+    }
+    if (IsSpinInit) {
+        h_KeInitializeSpinLock(reinterpret_cast<PKSPIN_LOCK>(RV[0].Reg64));
+        RetVoid(RV[1].Reg64, RetAddr);
+        return true;
+    }
+    if (IsSpinRelDpc) {
+        h_KeReleaseSpinLockFromDpcLevel(reinterpret_cast<PKSPIN_LOCK>(RV[0].Reg64));
+        RetVoid(RV[1].Reg64, RetAddr);
+        return true;
+    }
+    if (IsSpinAcqDpc) {
+        if (RV[0].Reg64 != 0) {
+            if (auto* HostLock = static_cast<volatile LONG64*>(UnicornMem::UcToHost(RV[0].Reg64))) {
+                while (!KevlarGlobal::StopRequested && _InterlockedCompareExchange64(HostLock, 1, 0) != 0) {
+                    _mm_pause();
+                }
+            }
+        }
+        UnicornEmu::SetEngineIrql(Uc, 2u);
+        WHV_REGISTER_NAME W[4] = { WHvX64RegisterRax, WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
+        WHV_REGISTER_VALUE WV[4]{};
+        WV[0].Reg64 = ExitCr8 & 0xFu; WV[1].Reg64 = 2ULL; WV[2].Reg64 = RV[1].Reg64 + 8ULL; WV[3].Reg64 = RetAddr;
+        B.SetVpRegs(W, 4, WV);
+        return true;
+    }
+    if (IsRtlRand) {
+        const uint64_t Rnd = h_RtlRandomEx(reinterpret_cast<unsigned long*>(RV[0].Reg64));
+        RetRax(Rnd, RV[1].Reg64, RetAddr);
+        return true;
+    }
     if (IsRaise) {
         const uint8_t NewIrql = static_cast<uint8_t>(RV[0].Reg64 & 0xFFu);
         UnicornEmu::SetEngineIrql(Uc, NewIrql);
@@ -125,6 +234,13 @@ bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, u
     }
     RetRax(static_cast<uint64_t>(GetVirtualQpcCounter()), RV[1].Reg64, RetAddr);
     return true;
+}
+
+bool TryFastSentinelCall(WhpBackend& B, uc_engine* Uc, const StubEntry* Entry, uint8_t ExitCr8) {
+    if (!Entry) return false;
+    return TryFastApiCall(
+        B, Uc, Entry->Name.c_str(), Entry->IsUnimplStub, Entry->LogCallstack, ExitCr8,
+        KevlarTelemetry::WhpExitCounter::FastSentinel);
 }
 
 bool TryBounceStepOnShadowUc(WhpBackend& B, uint64_t Rip, bool IsRepIo, bool& OutHandled, RunSliceResult& OutStop) {

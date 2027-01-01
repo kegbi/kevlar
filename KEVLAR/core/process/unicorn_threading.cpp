@@ -466,7 +466,7 @@ static ThreadContext* CreateThreadInternal(
         }
     };
 
-    Ctx->Engine = UnicornEmu::CreateEngine();
+    Ctx->Engine = UnicornEmu::CreateEngine(UnicornEmu::kTransientTcgBufferSize);
     if (!Ctx->Engine) {
         Logger::Log("{RED}Thread::Create[%llu] CreateEngine FAILED{RESET}\n", Ctx->ThreadId);
         RollbackThreadCreation();

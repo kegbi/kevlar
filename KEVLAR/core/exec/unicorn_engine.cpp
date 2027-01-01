@@ -493,11 +493,10 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
             }
             if (Err != UC_ERR_OK) {
                 Logger::Log("{RED}CreateEngine region '%s' mapping failed: %s{RESET}\n", Region.Name.c_str(), uc_strerror(Err));
-            } else {
-                UnicornMem::ApplyProtectionOverridesToNewEngine(Uc, Region.UcBase, Region.Size);
             }
         }
     }
+    UnicornMem::ApplyAllProtectionOverridesToNewEngine(Uc);
 
     SetupHooks(Uc);
     SetupGdt(Uc);

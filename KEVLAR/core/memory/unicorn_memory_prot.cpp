@@ -147,6 +147,83 @@ bool UnicornMem::HasProtectionOverrides() {
     return gHasProtOverrides.load(std::memory_order_acquire);
 }
 
+bool UnicornMem::TryGetUniformRangeProtection(uint64_t StartVa, uint64_t Size, uint32_t DefaultPerms, uint32_t& OutPerms) {
+    if (Size == 0 || !gHasProtOverrides.load(std::memory_order_acquire)) {
+        OutPerms = DefaultPerms;
+        return true;
+    }
+    const uint64_t EndVa = StartVa + Size;
+    if (EndVa < StartVa) {
+        return false;
+    }
+
+    auto InspectMap = [&](const std::map<uint64_t, ProtRange>& Map, bool& AnyOverlap, bool& FullUniform, uint32_t& UniformPerms) {
+        AnyOverlap = false;
+        FullUniform = false;
+        UniformPerms = DefaultPerms;
+        if (Map.empty()) return;
+
+        auto It = Map.upper_bound(StartVa);
+        if (It != Map.begin()) --It;
+        uint64_t Covered = StartVa;
+        bool HavePerms = false;
+        while (It != Map.end() && It->first < EndVa) {
+            const uint64_t RStart = It->first;
+            const uint64_t REnd = RStart + It->second.Size;
+            if (REnd <= StartVa) {
+                ++It;
+                continue;
+            }
+            AnyOverlap = true;
+            const uint64_t OvStart = (std::max)(StartVa, RStart);
+            const uint64_t OvEnd = (std::min)(EndVa, REnd);
+            if (!HavePerms) {
+                UniformPerms = It->second.Perms;
+                HavePerms = true;
+                FullUniform = (OvStart == StartVa);
+                Covered = OvEnd;
+            } else if (It->second.Perms != UniformPerms || OvStart != Covered) {
+                FullUniform = false;
+                return;
+            } else {
+                Covered = OvEnd;
+            }
+            if (Covered >= EndVa) {
+                return;
+            }
+            ++It;
+        }
+        if (Covered < EndVa) {
+            FullUniform = false;
+        }
+    };
+
+    std::shared_lock<std::shared_mutex> PLock(gProtLock);
+    bool ProtOverlap = false, ProtFullUniform = false;
+    uint32_t ProtPerms = DefaultPerms;
+    InspectMap(gProtRanges, ProtOverlap, ProtFullUniform, ProtPerms);
+    if (ProtOverlap) {
+        if (ProtFullUniform) {
+            OutPerms = ProtPerms;
+            return true;
+        }
+        return false;
+    }
+
+    bool LogOverlap = false, LogFullUniform = false;
+    uint32_t LogPerms = DefaultPerms;
+    InspectMap(gLogicalProtRanges, LogOverlap, LogFullUniform, LogPerms);
+    if (!LogOverlap) {
+        OutPerms = DefaultPerms;
+        return true;
+    }
+    if (LogFullUniform) {
+        OutPerms = LogPerms;
+        return true;
+    }
+    return false;
+}
+
 uint32_t UnicornMem::GetPageProtection(uint64_t UcAddr, uint32_t DefaultPerms) {
     if (!gHasProtOverrides.load(std::memory_order_acquire))
         return DefaultPerms;
@@ -312,5 +389,39 @@ void UnicornMem::ApplyProtectionOverridesToNewEngine(uc_engine* Uc, uint64_t Reg
             uc_mem_protect(Uc, OvStart, OvEnd - OvStart, It->second.Perms);
         }
         ++It;
+    }
+}
+
+void UnicornMem::ApplyAllProtectionOverridesToNewEngine(uc_engine* Uc) {
+    if (!Uc || !gHasProtOverrides.load(std::memory_order_acquire))
+        return;
+    std::vector<ProtSpan> Spans;
+    {
+        std::shared_lock<std::shared_mutex> PLock(gProtLock);
+        if (gProtRanges.empty())
+            return;
+        Spans.reserve(gProtRanges.size());
+        for (const auto& [Base, Info] : gProtRanges) {
+            if (Info.Size > 0) {
+                Spans.push_back({ Base, Base + Info.Size, Info.Perms });
+            }
+        }
+    }
+    if (Spans.empty())
+        return;
+    std::shared_lock<std::shared_mutex> RegGuard(UnicornEmu::RegionsLock);
+    for (const auto& R : UnicornEmu::MappedRegions) {
+        if (R.Size == 0) continue;
+        const uint64_t RStart = R.UcBase;
+        const uint64_t REnd = RStart + R.Size;
+        auto It = std::upper_bound(Spans.begin(), Spans.end(), RStart,
+            [](uint64_t Val, const ProtSpan& S) { return Val < S.End; });
+        for (; It != Spans.end() && It->Start < REnd; ++It) {
+            const uint64_t OvStart = (std::max)(RStart, It->Start);
+            const uint64_t OvEnd = (std::min)(REnd, It->End);
+            if (OvEnd > OvStart && It->Perms != R.Perms) {
+                uc_mem_protect(Uc, OvStart, OvEnd - OvStart, It->Perms);
+            }
+        }
     }
 }

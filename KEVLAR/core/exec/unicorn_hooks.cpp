@@ -518,3 +518,14 @@ void UnicornEmu::Hooks::OnSentinelExec(uc_engine* Uc, uint64_t Addr, uint32_t Si
         UnicornEmu::HookTimeAccumulated.fetch_add(NetHookTicks, std::memory_order_acq_rel);
     }
 }
+
+bool UnicornEmu::LookupCachedSysModFunc(uint64_t Addr, std::string& OutFuncName, bool& OutIsKnown) {
+    std::lock_guard<std::mutex> Guard(SysModFuncCacheLock);
+    auto It = SysModFuncCache.find(Addr);
+    if (It == SysModFuncCache.end()) {
+        return false;
+    }
+    OutFuncName = It->second.FuncName;
+    OutIsKnown = It->second.IsKnown;
+    return true;
+}

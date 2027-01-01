@@ -379,6 +379,15 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
             self.assertEqual(summary["backend"]["active"], "whp")
             self.assertEqual(summary["backend"]["switches"], 0)
+            self.assertIsInstance(summary["backend"]["whp_init_seconds"], (int, float))
+            self.assertGreaterEqual(summary["backend"]["whp_init_seconds"], 0.0)
+            exits = summary["backend"]["whp_exits"]
+            for key in (
+                "mem_sentinel", "fast_sentinel", "fast_sysmod", "mem_sysmod",
+                "mem_other", "cpuid", "rdtsc", "msr", "io_port", "exception", "canceled",
+            ):
+                self.assertIn(key, exits)
+                self.assertIsInstance(exits[key], int)
             self.assertEqual(int(summary["final_regs"]["r10"], 16), 0xFFFFF80200000000)
             self.assertGreaterEqual(len(summary["cpuid_probes"]), 1)
             msrs = {int(m["msr"], 16) for m in summary["rdmsr_probes"]}

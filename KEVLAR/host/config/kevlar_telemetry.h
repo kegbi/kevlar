@@ -77,6 +77,21 @@ struct BbRingEntry { uint64_t Rip = 0, Rva = 0; uint32_t Size = 0; };
 struct KstructAccessRecord { std::string StructName; uint64_t Offset = 0; uint32_t Size = 0; bool IsWrite = false; uint64_t Count = 0, LastValue = 0, FirstCallerRva = 0; };
 struct MmCopyRecord { bool IsPhysical = false; uint64_t SourceAddr = 0, TargetAddr = 0, Size = 0, BytesTransferred = 0, CallerRva = 0; uint32_t Status = 0; };
 
+struct WhpExitStats {
+    double InitSeconds = 0.0;
+    uint64_t MemSentinel = 0;
+    uint64_t MemSysmod = 0;
+    uint64_t MemOther = 0;
+    uint64_t FastSentinel = 0;
+    uint64_t FastSysmod = 0;
+    uint64_t Cpuid = 0;
+    uint64_t Rdtsc = 0;
+    uint64_t Msr = 0;
+    uint64_t IoPort = 0;
+    uint64_t Exception = 0;
+    uint64_t Canceled = 0;
+};
+
 struct BackendTelemetry {
     std::string Requested = "auto";
     std::string Active = "unicorn";
@@ -85,6 +100,21 @@ struct BackendTelemetry {
     std::string FallbackReason;
     bool FastTcg = false;
     uint64_t Switches = 0;
+    WhpExitStats WhpExits;
+};
+
+enum class WhpExitCounter : uint8_t {
+    MemSentinel = 0,
+    MemSysmod,
+    MemOther,
+    FastSentinel,
+    FastSysmod,
+    Cpuid,
+    Rdtsc,
+    Msr,
+    IoPort,
+    Exception,
+    Canceled,
 };
 
 struct ReplayDirtyTelemetry {
@@ -168,6 +198,18 @@ struct State {
     std::vector<MmCopyRecord> MmCopyRecords;
     BackendTelemetry Backend;
     ReplayDirtyTelemetry ReplayDirty;
+    double WhpInitSeconds = 0.0;
+    std::atomic<uint64_t> WhpMemSentinel{0};
+    std::atomic<uint64_t> WhpMemSysmod{0};
+    std::atomic<uint64_t> WhpMemOther{0};
+    std::atomic<uint64_t> WhpFastSentinel{0};
+    std::atomic<uint64_t> WhpFastSysmod{0};
+    std::atomic<uint64_t> WhpCpuid{0};
+    std::atomic<uint64_t> WhpRdtsc{0};
+    std::atomic<uint64_t> WhpMsr{0};
+    std::atomic<uint64_t> WhpIoPort{0};
+    std::atomic<uint64_t> WhpException{0};
+    std::atomic<uint64_t> WhpCanceled{0};
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -214,6 +256,8 @@ void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAdd
 void SetBackendInfo(const BackendTelemetry& Info);
 void SetBackendActive(const std::string& Active, const std::string& FallbackReason = {});
 void IncrementBackendSwitches();
+void SetWhpInitSeconds(double InitSeconds);
+void RecordWhpExit(WhpExitCounter Counter) noexcept;
 void SetReplayDirtyStats(const ReplayDirtyTelemetry& Stats);
 
 namespace detail {

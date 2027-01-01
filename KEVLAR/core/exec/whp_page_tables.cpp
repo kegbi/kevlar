@@ -370,6 +370,7 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     }
 
     const bool HasProtOverrides = UnicornMem::HasProtectionOverrides();
+    const uint64_t CurProtEpoch = UnicornMem::GetProtectionEpoch();
     for (const auto& R : Snapshot) {
         if (!R.HostPtr || R.Size == 0) continue;
         const uint64_t Base = AlignDown4K(R.UcBase);
@@ -436,14 +437,16 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
 
         for (uint64_t Off = 0; Off < Size; ) {
             const uint64_t PageVa = Base + Off;
-            if (!IsInterceptExec && !IsReadOnly && !HasProtOverrides &&
+            uint32_t UniformPerms = R.Perms;
+            if (!IsInterceptExec && !IsReadOnly &&
                 (PageVa & (kLargePageSize - 1ULL)) == 0 &&
                 ((GpaBase + Off) & (kLargePageSize - 1ULL)) == 0 &&
                 (Size - Off) >= kLargePageSize &&
                 !IsReadOnlyKusdGva(PageVa) &&
                 !(PageVa <= KUSD_BASE_UC && PageVa + kLargePageSize > KUSD_BASE_UC) &&
-                !(PageVa <= KUSD_USER_BASE_UC && PageVa + kLargePageSize > KUSD_USER_BASE_UC)) {
-                Map2mPde(PageVa, GpaBase + Off, R.Perms, false);
+                !(PageVa <= KUSD_USER_BASE_UC && PageVa + kLargePageSize > KUSD_USER_BASE_UC) &&
+                UnicornMem::TryGetUniformRangeProtection(PageVa, kLargePageSize, R.Perms, UniformPerms)) {
+                Map2mPde(PageVa, GpaBase + Off, UniformPerms, false);
                 Off += kLargePageSize;
                 continue;
             }
@@ -469,6 +472,9 @@ bool WhpGpaPageTableManager::SyncMappedRegions(
     }
 
     LastMutationEpoch_.store(CurMutEpoch, std::memory_order_release);
+    if (LastProtEpoch_ == 0) {
+        LastProtEpoch_ = CurProtEpoch;
+    }
     if (OutPtesInvalidated) *OutPtesInvalidated = Invalidated;
     return true;
 }
@@ -485,10 +491,24 @@ bool WhpGpaPageTableManager::RefreshProtections() {
         if (NeedsFullRefresh) {
             for (const auto& [Base, Entry] : ActiveRegions_) {
                 (void)Base;
-                for (uint64_t Off = 0; Off < Entry.Size; Off += kPageSize) {
+                for (uint64_t Off = 0; Off < Entry.Size; ) {
                     const uint64_t PageVa = Entry.UcBase + Off;
+                    uint32_t UniformPerms = Entry.BasePerms;
+                    if (!Entry.IsInterceptExec && !Entry.IsReadOnly &&
+                        (PageVa & (kLargePageSize - 1ULL)) == 0 &&
+                        ((Entry.GpaBase + Off) & (kLargePageSize - 1ULL)) == 0 &&
+                        (Entry.Size - Off) >= kLargePageSize &&
+                        !IsReadOnlyKusdGva(PageVa) &&
+                        !(PageVa <= KUSD_BASE_UC && PageVa + kLargePageSize > KUSD_BASE_UC) &&
+                        !(PageVa <= KUSD_USER_BASE_UC && PageVa + kLargePageSize > KUSD_USER_BASE_UC) &&
+                        UnicornMem::TryGetUniformRangeProtection(PageVa, kLargePageSize, Entry.BasePerms, UniformPerms)) {
+                        Map2mPde(PageVa, Entry.GpaBase + Off, UniformPerms, false);
+                        Off += kLargePageSize;
+                        continue;
+                    }
                     const uint32_t PagePerms = UnicornMem::GetPageProtection(PageVa, Entry.BasePerms);
                     Map4kPte(PageVa, Entry.GpaBase + Off, PagePerms, false, Entry.IsReadOnly || IsReadOnlyKusdGva(PageVa));
+                    Off += kPageSize;
                 }
             }
             return true;

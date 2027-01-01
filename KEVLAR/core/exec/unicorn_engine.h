@@ -116,6 +116,7 @@ extern std::unordered_map<uint64_t, SysModFuncEntry> SysModFuncCache;
 extern std::mutex SysModFuncCacheLock;
 
 void BuildSysModFuncCache();
+bool LookupCachedSysModFunc(uint64_t Addr, std::string& OutFuncName, bool& OutIsKnown);
 extern std::shared_mutex EngineLock;
 extern std::shared_mutex RegionsLock;
 extern std::atomic<uint64_t> RegionsEraseEpoch;

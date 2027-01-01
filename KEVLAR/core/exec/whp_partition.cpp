@@ -1,6 +1,7 @@
 #include "core/exec/whp_partition.h"
 
 #include "host/config/config.h"
+#include "host/config/kevlar_telemetry.h"
 #include <Logger/Logger.h>
 
 #include <cstdio>
@@ -167,6 +168,10 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
     std::unique_lock<std::shared_mutex> WriteLock(PartLock_);
     if (Initialized_) return true;
 
+    LARGE_INTEGER InitFreq{}, InitStart{};
+    QueryPerformanceFrequency(&InitFreq);
+    QueryPerformanceCounter(&InitStart);
+
     const auto& ProbeRes = WhpDynLoad::Probe();
     const auto* LoadedApi = WhpDynLoad::GetApi();
     if (!ProbeRes.Available || !LoadedApi) {
@@ -227,8 +232,14 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         VpInUseMask_ = 0;
     }
     Initialized_ = true;
-    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d, lbr=%d){RESET}\n",
-        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0, SupportsLbr_ ? 1 : 0);
+    LARGE_INTEGER InitEnd{};
+    QueryPerformanceCounter(&InitEnd);
+    const double InitSec = (InitFreq.QuadPart > 0)
+        ? (static_cast<double>(InitEnd.QuadPart - InitStart.QuadPart) / static_cast<double>(InitFreq.QuadPart))
+        : 0.0;
+    KevlarTelemetry::SetWhpInitSeconds(InitSec);
+    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d, lbr=%d, init=%.3fs){RESET}\n",
+        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0, SupportsLbr_ ? 1 : 0, InitSec);
     return true;
 }
 

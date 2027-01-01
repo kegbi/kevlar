@@ -58,6 +58,29 @@ void IncrementBackendSwitches() {
     S.Backend.Switches++;
 }
 
+void SetWhpInitSeconds(double InitSeconds) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.WhpInitSeconds = InitSeconds;
+}
+
+void RecordWhpExit(WhpExitCounter Counter) noexcept {
+    auto& S = Get();
+    switch (Counter) {
+    case WhpExitCounter::MemSentinel:  S.WhpMemSentinel.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::MemSysmod:    S.WhpMemSysmod.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::MemOther:     S.WhpMemOther.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::FastSentinel: S.WhpFastSentinel.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::FastSysmod:   S.WhpFastSysmod.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Cpuid:        S.WhpCpuid.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Rdtsc:        S.WhpRdtsc.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Msr:          S.WhpMsr.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::IoPort:       S.WhpIoPort.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Exception:    S.WhpException.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Canceled:     S.WhpCanceled.fetch_add(1, std::memory_order_relaxed); break;
+    }
+}
+
 void SetReplayDirtyStats(const ReplayDirtyTelemetry& Stats) {
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
@@ -103,7 +126,21 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
     Out << "    \"whp_probe_reason\": \"" << JsonEscape(S.Backend.WhpProbeReason) << "\",\n";
     Out << "    \"fallback_reason\": \"" << JsonEscape(S.Backend.FallbackReason) << "\",\n";
     Out << "    \"fast_tcg\": " << (S.Backend.FastTcg ? "true" : "false") << ",\n";
-    Out << "    \"switches\": " << S.Backend.Switches << "\n";
+    Out << "    \"switches\": " << S.Backend.Switches << ",\n";
+    Out << "    \"whp_init_seconds\": " << S.WhpInitSeconds << ",\n";
+    Out << "    \"whp_exits\": {\n";
+    Out << "      \"mem_sentinel\": " << S.WhpMemSentinel.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"fast_sentinel\": " << S.WhpFastSentinel.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"fast_sysmod\": " << S.WhpFastSysmod.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"mem_sysmod\": " << S.WhpMemSysmod.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"mem_other\": " << S.WhpMemOther.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"cpuid\": " << S.WhpCpuid.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"rdtsc\": " << S.WhpRdtsc.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"msr\": " << S.WhpMsr.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"io_port\": " << S.WhpIoPort.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"exception\": " << S.WhpException.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"canceled\": " << S.WhpCanceled.load(std::memory_order_relaxed) << "\n";
+    Out << "    }\n";
     Out << "  }";
     if (S.ReplayDirty.Checkpoints > 0) {
         Out << ",\n  \"replay_dirty_reset\": {\n";
