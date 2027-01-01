@@ -113,4 +113,16 @@ void CancelAllActiveWhpBackends();
 // Called when terminating a specific worker thread.
 void CancelWhpBackendsForOsTid(DWORD OsTid);
 
+// Thread-local marker indicating the current host thread is actively dispatching a WHP VP.
+bool IsCurrentThreadRunningWhp() noexcept;
+bool IsWhpAvxActiveOnCurrentThread() noexcept;
+
+struct ScopedWhpExecThread {
+    bool Prev = false;
+    ScopedWhpExecThread() noexcept;
+    ~ScopedWhpExecThread() noexcept;
+    ScopedWhpExecThread(const ScopedWhpExecThread&) = delete;
+    ScopedWhpExecThread& operator=(const ScopedWhpExecThread&) = delete;
+};
+
 } // namespace KevlarBackend

@@ -419,6 +419,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
 } // namespace
 
 RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip) {
+    ScopedWhpExecThread WhpExecScope;
     if (!Backend.SetVpU64(WHvX64RegisterRip, StartRip)) {
         return MakeResult(RunExitReason::Error, StartRip, 0, "set_start_rip_failed");
     }

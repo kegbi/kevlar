@@ -742,6 +742,126 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(summary["backend"]["switches"], 0)
             self.assertEqual(int(summary["final_regs"]["r10"], 16), 0x0F)
 
+    def test_whp_cpuid_xcr0_avx_coherence(self) -> None:
+        """Verify CPUID(1/7/0xD) matches XGETBV(0) on both WHP (0x7 + native AVX2) and Unicorn (0x3)."""
+        data = bytearray(0x80)
+        struct.pack_into("<8I", data, 0x00, 1, 2, 3, 4, 5, 6, 7, 8)
+        struct.pack_into("<8I", data, 0x20, 10, 20, 30, 40, 50, 60, 70, 80)
+
+        def code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.push_reg(RBX)
+
+            # r10 = XGETBV(0)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\x01\xD0")      # xgetbv
+            a.emit(b"\x41\x89\xC2")      # mov r10d, eax
+
+            # CPUID(1) -> r11d = ECX
+            a.mov_reg_imm64(RAX, 1)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\xA2")          # cpuid
+            a.emit(b"\x41\x89\xCB")      # mov r11d, ecx
+
+            # Check branch based on XCR0
+            a.emit(b"\x41\x83\xFA\x07")  # cmp r10d, 7
+            a.jz("whp_avx_path")
+            a.emit(b"\x41\x83\xFA\x03")  # cmp r10d, 3
+            a.jnz("fail_xcr0")
+
+            # Unicorn path (XCR0 == 0x3): AVX bit 28 must be 0, CPUID(0xD,0) == (0x3, 0x240)
+            a.emit(b"\x41\xF7\xC3\x00\x00\x00\x10")  # test r11d, 0x10000000
+            a.jnz("fail_uni_avx")
+            a.mov_reg_imm64(RAX, 0x0D)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\xA2")
+            a.cmp_eax_imm32(0x3)
+            a.jnz("fail_uni_0d0")
+            a.emit(b"\x81\xFB\x40\x02\x00\x00")      # cmp ebx, 0x240
+            a.jnz("fail_uni_0d0")
+            a.xor_reg_reg(RAX)
+            a.jmp_label("done")
+
+            # WHP path (XCR0 == 0x7): OSXSAVE|AVX set, CPUID(0xD,0) == (7,0x340,0x340), (0xD,2) == (0x100,0x240), AVX2 add
+            a.label("whp_avx_path")
+            a.emit(b"\x41\x81\xE3\x00\x00\x00\x18")  # and r11d, 0x18000000 (OSXSAVE|AVX)
+            a.emit(b"\x41\x81\xFB\x00\x00\x00\x18")  # cmp r11d, 0x18000000
+            a.jnz("fail_whp_avx")
+
+            a.mov_reg_imm64(RAX, 0x0D)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\xA2")
+            a.cmp_eax_imm32(0x7)
+            a.jnz("fail_whp_0d0")
+            a.emit(b"\x81\xFB\x40\x03\x00\x00")      # cmp ebx, 0x340
+            a.jnz("fail_whp_0d0")
+            a.emit(b"\x81\xF9\x40\x03\x00\x00")      # cmp ecx, 0x340
+            a.jnz("fail_whp_0d0")
+
+            a.mov_reg_imm64(RAX, 0x0D)
+            a.mov_reg_imm64(RCX, 2)
+            a.emit(b"\x0F\xA2")
+            a.cmp_eax_imm32(0x100)
+            a.jnz("fail_whp_0d2")
+            a.emit(b"\x81\xFB\x40\x02\x00\x00")      # cmp ebx, 0x240
+            a.jnz("fail_whp_0d2")
+
+            # Execute native 256-bit AVX2 vector add
+            a.lea_reg_rva(RCX, 0x3000)
+            a.lea_reg_rva(RDX, 0x3020)
+            a.lea_reg_rva(R8, 0x3040)
+            a.emit(b"\xC5\xFE\x6F\x01")              # vmovdqu ymm0, [rcx]
+            a.emit(b"\xC5\xFE\x6F\x0A")              # vmovdqu ymm1, [rdx]
+            a.emit(b"\xC5\xFD\xFE\xC1")              # vpaddd ymm0, ymm0, ymm1
+            a.emit(b"\xC4\xC1\x7E\x7F\x00")          # vmovdqu [r8], ymm0
+            a.emit(b"\xC5\xF8\x77")                  # vzeroupper
+            # Verify first and last dwords: 1+10=11, 8+80=88
+            a.emit(b"\x41\x83\x38\x0B")              # cmp dword ptr [r8], 11
+            a.jnz("fail_avx2_math")
+            a.emit(b"\x41\x83\x78\x1C\x58")          # cmp dword ptr [r8+0x1C], 88
+            a.jnz("fail_avx2_math")
+            a.xor_reg_reg(RAX)
+            a.jmp_label("done")
+
+            for name, err in (
+                ("fail_xcr0", 0xC0001501),
+                ("fail_uni_avx", 0xC0001502),
+                ("fail_uni_0d0", 0xC0001503),
+                ("fail_whp_avx", 0xC0001504),
+                ("fail_whp_0d0", 0xC0001505),
+                ("fail_whp_0d2", 0xC0001506),
+                ("fail_avx2_math", 0xC0001507),
+            ):
+                a.label(name)
+                a.mov_reg_imm64(RAX, err)
+                a.jmp_label("done")
+
+            a.label("done")
+            a.pop_reg(RBX)
+            a.ret()
+            return ep
+
+        drv = build_synthetic_sys([], code, bytes(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            w_dir = root / "whp"
+            w_dir.mkdir()
+            cp_w, sum_w = self.run_kevlar(w_dir, drv, ["--backend", "whp"])
+            self.assertEqual(cp_w.returncode, 0, cp_w.stdout + cp_w.stderr)
+            self.assertEqual(int(sum_w["driver_entry_status"], 16), 0, json.dumps(sum_w, indent=2))
+            self.assertEqual(sum_w["backend"]["active"], "whp")
+            self.assertEqual(sum_w["backend"]["switches"], 0)
+            self.assertEqual(int(sum_w["final_regs"]["r10"], 16), 0x7)
+
+            u_dir = root / "unicorn"
+            u_dir.mkdir()
+            cp_u, sum_u = self.run_kevlar(u_dir, drv, ["--backend", "unicorn"])
+            self.assertEqual(cp_u.returncode, 0, cp_u.stdout + cp_u.stderr)
+            self.assertEqual(int(sum_u["driver_entry_status"], 16), 0, json.dumps(sum_u, indent=2))
+            self.assertEqual(sum_u["backend"]["active"], "unicorn")
+            self.assertEqual(sum_u["backend"]["switches"], 0)
+            self.assertEqual(int(sum_u["final_regs"]["r10"], 16), 0x3)
+
 
 if __name__ == "__main__":
     unittest.main()

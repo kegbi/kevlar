@@ -1,5 +1,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
+#include "core/exec/whp_backend.h"
+#include "core/exec/whp_dynload.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
 #include "core/memory/unicorn_memory.h"
@@ -232,13 +234,24 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         }
     }
 
+    const bool WhpAvx = KevlarBackend::IsWhpAvxActiveOnCurrentThread();
+    WHV_PROCESSOR_XSAVE_FEATURES WhpXsave{};
+    if (WhpAvx) {
+        WhpXsave.AsUINT64 = WhpDynLoad::Probe().XsaveFeatures;
+    }
+
     if (Leaf32 == 1) {
         if (HvPresent) CpuInfo[2] |= (int)(1u << 31);
         else CpuInfo[2] &= ~(int)(1u << 31);
         if (!HasExplicitProfileLeaf) {
-            // Keep XSAVE/OSXSAVE enabled (CR4.OSXSAVE=1, XCR0=0x3) while masking AVX/FMA/F16C because XCR0.YMM=0
+            // Keep XSAVE/OSXSAVE enabled. Under Unicorn (XCR0=0x3) mask AVX/FMA/F16C;
+            // under WHP with host AvxSupport (XCR0=0x7) keep AVX coherent with XGETBV(0).
             CpuInfo[2] |= (1 << 26) | (1 << 27);
-            CpuInfo[2] &= ~((1 << 12) | (1 << 28) | (1 << 29));
+            if (!WhpAvx) {
+                CpuInfo[2] &= ~((1 << 12) | (1 << 28) | (1 << 29));
+            } else if (!WhpXsave.FmaSupport) {
+                CpuInfo[2] &= ~(1 << 12);
+            }
             uint32_t ClampedLogical = (VirtCpuCount > 255u) ? 255u : VirtCpuCount;
             uint32_t Apic8 = CurrentCpuIdx & 0xFFu;
             CpuInfo[1] = (int)((((uint32_t)CpuInfo[1]) & 0x0000FF00u) |
@@ -256,9 +269,14 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
     }
 
     if (Leaf32 == 7 && SubLeaf32 == 0 && !HasExplicitProfileLeaf) {
-        // Mask HLE, AVX2 (bit 5, consistent with XCR0=0x3), RTM, ENQCMD, and AVX-512 feature bits
-        CpuInfo[1] &= ~((1 << 4) | (1 << 5) | (1 << 11) | (1 << 16) | (1 << 17) | (1 << 21) |
-                        (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (int)(1u << 31));
+        // Mask HLE, RTM, ENQCMD, and AVX-512 feature bits (XCR0 never enables opmask/ZMM).
+        // Preserve AVX2 (bit 5) only on WHP when XCR0.AVX=1 and host supports AVX2.
+        uint32_t ClearEbx = (1u << 4) | (1u << 11) | (1u << 16) | (1u << 17) | (1u << 21) |
+                            (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30) | (1u << 31);
+        if (!(WhpAvx && WhpXsave.Avx2Support)) {
+            ClearEbx |= (1u << 5);
+        }
+        CpuInfo[1] &= ~(int)ClearEbx;
         CpuInfo[2] &= ~((1 << 1) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14));
         CpuInfo[3] &= ~((1 << 2) | (1 << 3) | (1 << 8) | (1 << 23));
     }
@@ -274,7 +292,26 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
         }
     }
     if (Leaf32 == 0x0D && !HasExplicitProfileLeaf && MaxBasicLeaf >= 0x0Du) {
-        if (SubLeaf32 == 0) {
+        if (WhpAvx) {
+            if (SubLeaf32 == 0) {
+                CpuInfo[0] = 0x7;   // XCR0 supported mask: x87 | SSE | AVX (matches WHP XGETBV(0))
+                CpuInfo[1] = 0x340; // Enabled XSAVE area size for x87+SSE+AVX (832 bytes)
+                CpuInfo[2] = 0x340; // Max XSAVE area size for supported XCR0=0x7
+                CpuInfo[3] = 0;
+            } else if (SubLeaf32 == 1) {
+                CpuInfo[0] &= 0xF;
+                CpuInfo[1] = 0x340;
+                CpuInfo[2] = 0;
+                CpuInfo[3] = 0;
+            } else if (SubLeaf32 == 2) {
+                CpuInfo[0] = 0x100; // YMM_Hi128 size (256 bytes)
+                CpuInfo[1] = 0x240; // YMM_Hi128 offset (576 bytes)
+                CpuInfo[2] = 0;
+                CpuInfo[3] = 0;
+            } else {
+                CpuInfo[0] = 0; CpuInfo[1] = 0; CpuInfo[2] = 0; CpuInfo[3] = 0;
+            }
+        } else if (SubLeaf32 == 0) {
             CpuInfo[0] = 0x3;   // XCR0 supported mask: x87 | SSE (matches XGETBV(0))
             CpuInfo[1] = 0x240; // Enabled XSAVE area size for x87+SSE
             CpuInfo[2] = 0x240; // Max XSAVE area size for supported XCR0=0x3

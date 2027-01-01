@@ -14,6 +14,7 @@ namespace {
 
 std::mutex gActiveWhpMu;
 std::vector<WhpBackend*> gActiveWhpBackends;
+thread_local bool gInWhpExec = false;
 
 void RegisterActiveWhp(WhpBackend* B) {
     std::lock_guard<std::mutex> Guard(gActiveWhpMu);
@@ -139,6 +140,25 @@ void CancelWhpBackendsForOsTid(DWORD OsTid) {
     for (WhpBackend* B : gActiveWhpBackends) {
         if (B && B->GetOwnerOsTid() == OsTid) B->Stop();
     }
+}
+
+bool IsCurrentThreadRunningWhp() noexcept {
+    return gInWhpExec;
+}
+
+bool IsWhpAvxActiveOnCurrentThread() noexcept {
+    if (!gInWhpExec) return false;
+    WHV_PROCESSOR_XSAVE_FEATURES XsaveCaps{};
+    XsaveCaps.AsUINT64 = WhpDynLoad::Probe().XsaveFeatures;
+    return XsaveCaps.AvxSupport != 0;
+}
+
+ScopedWhpExecThread::ScopedWhpExecThread() noexcept : Prev(gInWhpExec) {
+    gInWhpExec = true;
+}
+
+ScopedWhpExecThread::~ScopedWhpExecThread() noexcept {
+    gInWhpExec = Prev;
 }
 
 WhpBackend::WhpBackend(uc_engine* ShadowUc, bool AllowUnicornFallback, bool PreferVp0)
