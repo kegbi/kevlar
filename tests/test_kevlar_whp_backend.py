@@ -257,24 +257,47 @@ def _build_whp_seh_sys() -> bytes:
 
 
 def _build_whp_hybrid_handoff_sys() -> bytes:
-    """Seed R12/R13/XMM0 on WHP, read self-ref PML4 slot to trigger WHP->Unicorn handoff, return regs intact."""
-    data = bytearray(0x40)
+    """Seed R12/R13/XMM0 on WHP, queue APC at IRQL 1 (pending_apc_cr8_masked -> Unicorn), return regs intact."""
+    data = bytearray(0x100)
     struct.pack_into("<QQ", data, 0x00, 0x1122334455667788, 0x99AABBCCDDEEFF00)
+    imports = ["KeGetCurrentThread", "KfRaiseIrql", "KeInitializeApc", "KeInsertQueueApc"]
 
-    def code(asm: Asm64, _iat: dict[str, int]) -> int:
+    def code(asm: Asm64, iat: dict[str, int]) -> int:
         ep = asm.rva
+        asm.sub_rsp(0x48)
         asm.mov_reg_imm64(R12, 0xCAFEBABE12345678)
         asm.mov_reg_imm64(R13, 0x0123456789ABCDEF)
         asm.lea_reg_rva(RCX, 0x3000)
         asm.emit(b"\x0F\x10\x01")  # movups xmm0, [rcx]
 
-        # Read self-ref PXE slot (read-only bounce-step stays on WHP), then write it back
-        # (triggers write #PF -> SwitchToUnicorn "selfref_or_pfndb_access").
-        asm.mov_reg_imm64(RCX, 0xFFFFF6FB7DBEDF68)
-        asm.emit(b"\x48\x8B\x11")  # mov rdx, [rcx]
-        asm.emit(b"\x48\x89\x11")  # mov [rcx], rdx
+        asm.call_iat(iat["KeGetCurrentThread"])
+        asm.mov_reg_reg(R14, RAX)
+        asm.mov_reg_imm64(RCX, 1)  # APC_LEVEL
+        asm.call_iat(iat["KfRaiseIrql"])
 
-        # Verify R12, R13, and XMM0 survived the handoff
+        # Queue Special Kernel APC at CR8=1 -> triggers WHP->Unicorn "pending_apc_cr8_masked".
+        asm.lea_reg_rva(RCX, 0x3040)
+        asm.mov_reg_reg(RDX, R14)
+        asm.xor_reg_reg(R8)
+        asm.lea_reg_label(R9, "apc_noop")
+        asm.xor_reg_reg(RAX)
+        asm.mov_rsp_off_reg(0x20, RAX)
+        asm.mov_rsp_off_reg(0x28, RAX)
+        asm.mov_rsp_off_reg(0x30, RAX)
+        asm.mov_rsp_off_reg(0x38, RAX)
+        asm.call_iat(iat["KeInitializeApc"])
+
+        asm.lea_reg_rva(RCX, 0x3040)
+        asm.xor_reg_reg(RDX)
+        asm.xor_reg_reg(R8)
+        asm.xor_reg_reg(R9)
+        asm.call_iat(iat["KeInsertQueueApc"])
+
+        # Lower CR8 inline on Unicorn so APC delivers cleanly.
+        asm.xor_reg_reg(RAX)
+        asm.emit(b"\x44\x0F\x22\xC0")  # mov cr8, rax
+
+        # Verify R12, R13, and XMM0 survived the handoff.
         asm.mov_reg_imm64(RAX, 0xCAFEBABE12345678)
         asm.cmp_rax_reg(R12)
         asm.jnz("fail")
@@ -293,13 +316,17 @@ def _build_whp_hybrid_handoff_sys() -> bytes:
         asm.jnz("fail")
 
         asm.xor_reg_reg(RAX)
+        asm.add_rsp(0x48)
         asm.ret()
         asm.label("fail")
         asm.mov_reg_imm64(RAX, 0xC0001200)
+        asm.add_rsp(0x48)
+        asm.ret()
+        asm.label("apc_noop")
         asm.ret()
         return ep
 
-    return build_synthetic_sys([], code, bytes(data))
+    return build_synthetic_sys(imports, code, bytes(data))
 
 
 def _build_infinite_loop_sys() -> bytes:
@@ -389,18 +416,20 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(sum_a["final_regs"]["r13"], sum_u["final_regs"]["r13"])
 
     def test_whp_selfref_read_stays_on_whp(self) -> None:
-        """Read-only PXE_SELFMAP probe bounce-steps on ShadowUc and stays on WHP (switches=0)."""
+        """Self-ref PXE read + PTE write + INVLPG stay natively on WHP (switches=0)."""
         def code(asm: Asm64, _iat: dict[str, int]) -> int:
             ep = asm.rva
             asm.mov_reg_imm64(RCX, 0xFFFFF6FB7DBEDF68)
             asm.emit(b"\x48\x8B\x11")  # mov rdx, [rcx]
             asm.mov_reg_imm64(R12, 0x80000000001AD063)
             asm.emit(b"\x4C\x39\xE2")  # cmp rdx, r12
-            asm.jz("ok")
-            asm.mov_reg_imm64(RAX, 0xC0000E0A)
-            asm.ret()
-            asm.label("ok")
+            asm.jnz("fail")
+            asm.emit(b"\x48\x89\x11")  # mov [rcx], rdx (self-ref write stays on WHP)
+            asm.emit(b"\x0F\x01\x39")  # invlpg [rcx] (trapped by WhpInsnTraps)
             asm.xor_reg_reg(RAX)
+            asm.ret()
+            asm.label("fail")
+            asm.mov_reg_imm64(RAX, 0xC0000E0A)
             asm.ret()
             return ep
 
@@ -408,6 +437,61 @@ class TestKevlarWhpBackend(KevlarTestBase):
             cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys([], code), ["--backend", "whp"])
             self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+
+    def test_whp_2mb_large_page_split_stays_on_whp(self) -> None:
+        """Allocate 4 MiB pool (2 MiB PDE), RO-protect one 4 KB page via MDL, verify split + SEH + siblings."""
+        imports = ["ExAllocatePoolWithTag", "IoAllocateMdl", "MmBuildMdlForNonPagedPool", "MmProtectMdlSystemAddress", "__C_specific_handler"]
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            a.label("fn_begin")
+            a.push_reg(RBX); a.push_reg(R12); a.sub_rsp(0x38)
+            a.label("prolog_end")
+            a.xor_reg_reg(RCX); a.mov_reg_imm64(RDX, 0x400000); a.mov_reg_imm64(R8, 0x324D4257)
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.fail_if_zero(1, "epilog")
+            a.mov_reg_imm64(RCX, 0x1FFFFF); a.emit(b"\x48\x01\xC8"); a.emit(b"\x48\xF7\xD1"); a.emit(b"\x48\x21\xC8")  # align up 2M
+            a.mov_reg_reg(R12, RAX)  # R12 = 2 MiB-aligned Base2M
+            a.mov_reg_imm64(RCX, 0x1111222233334444); a.emit(b"\x49\x89\x8C\x24\x00\x40\x00\x00")
+            a.mov_reg_imm64(RCX, 0xAAAABBBBCCCCDDDD); a.emit(b"\x49\x89\x8C\x24\x00\x50\x00\x00")
+            a.mov_reg_imm64(RCX, 0x5555666677778888); a.emit(b"\x49\x89\x8C\x24\x00\x60\x00\x00")
+            a.lea_reg_reg_disp(RCX, R12, 0x5000) if hasattr(a, "lea_reg_reg_disp") else a.emit(b"\x49\x8D\x8C\x24\x00\x50\x00\x00")
+            a.mov_reg_imm64(RDX, 0x1000); a.xor_reg_reg(R8); a.xor_reg_reg(R9); a.mov_rsp_off_reg(0x20, R9)
+            a.call_iat(iat["IoAllocateMdl"]); a.fail_if_zero(2, "epilog"); a.mov_reg_reg(RBX, RAX)
+            a.mov_reg_reg(RCX, RBX); a.call_iat(iat["MmBuildMdlForNonPagedPool"])
+            a.mov_reg_reg(RCX, RBX); a.mov_reg_imm64(RDX, 0x02); a.call_iat(iat["MmProtectMdlSystemAddress"])
+            a.fail_if_nonzero_eax(3, "epilog")
+            a.emit(b"\x49\x8B\x84\x24\x00\x50\x00\x00"); a.mov_reg_imm64(RCX, 0xAAAABBBBCCCCDDDD); a.cmp_rax_reg(RCX); a.jz("ro_rd")
+            a.mov_reg_imm64(RAX, 0xC0000F01); a.jmp_label("epilog")
+            a.label("ro_rd")
+            a.label("try_w_begin")
+            a.xor_reg_reg(RAX); a.emit(b"\x49\x89\x84\x24\x00\x50\x00\x00")
+            a.mov_reg_imm64(RAX, 0xC0000F02); a.jmp_label("epilog")
+            a.label("try_w_end")
+            a.label("except_w")
+            a.cmp_eax_imm32(0xC0000005); a.jz("sib_ok"); a.mov_reg_imm64(RAX, 0xC0000F03); a.jmp_label("epilog")
+            a.label("sib_ok")
+            a.mov_reg_imm64(RCX, 0xDEADC0DECAFEBABE)
+            a.emit(b"\x49\x89\x8C\x24\x00\x40\x00\x00"); a.emit(b"\x49\x89\x8C\x24\x00\x60\x00\x00")
+            a.xor_reg_reg(RAX)
+            a.label("epilog"); a.add_rsp(0x38); a.pop_reg(R12); a.pop_reg(RBX); a.ret()
+            a.label("fn_end")
+            a.label("csh_thunk"); a.emit(b"\xFF\x25" + struct.pack("<i", iat["__C_specific_handler"] - (a.rva + 6)))
+            return 0x1000
+
+        def unwind(a: Asm64, _iat: dict[str, int], unw_rva: int):
+            ps = a.labels["prolog_end"] - a.labels["fn_begin"]
+            unw = struct.pack("<BBBBBBBBHII", 0x09, ps, 3, 0, ps, 0x62, 3, 0xC0, 0x0007, 0, 0)
+            unw = struct.pack("<BBBB", 0x09, ps, 3, 0) + struct.pack("<BBBBBBH", ps, 0x62, 3, 0xC0, 1, 0x30, 0)
+            unw += struct.pack("<IIIIII", a.labels["csh_thunk"], 1, a.labels["try_w_begin"], a.labels["try_w_end"], 1, a.labels["except_w"])
+            return unw, [(a.labels["fn_begin"], a.labels["fn_end"], unw_rva)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys(imports, code, unwind_builder=unwind), ["--backend", "whp"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["seh_count"], 1, json.dumps(summary, indent=2))
             self.assertEqual(summary["backend"]["active"], "whp")
             self.assertEqual(summary["backend"]["switches"], 0)
 

@@ -2,6 +2,7 @@
 
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/whp_exit_dispatch.h"
+#include "core/memory/unicorn_memory.h"
 #include <Logger/Logger.h>
 
 #include <algorithm>
@@ -152,6 +153,19 @@ void NotifyWhpPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32
     auto& Shared = WhpSharedPartition::Instance();
     if (!Shared.IsInitialized()) return;
     Shared.NotifyPageOverride(PageVa, Present, HostPage, UcPerms);
+}
+
+void NotifyWhpRangeUnmap(uint64_t StartVa, uint64_t Size) {
+    auto& Shared = WhpSharedPartition::Instance();
+    if (!Shared.IsInitialized()) return;
+    Shared.NotifyRangeUnmap(StartVa, Size);
+}
+
+void NotifyWhpPageOverridesBatch(const WhpPageOverrideItem* Items, size_t Count) {
+    if (!Items || Count == 0) return;
+    auto& Shared = WhpSharedPartition::Instance();
+    if (!Shared.IsInitialized()) return;
+    Shared.NotifyPageOverridesBatch(Items, Count);
 }
 
 bool IsCurrentThreadRunningWhp() noexcept {
@@ -339,6 +353,30 @@ bool WhpBackend::WriteGprs(const std::array<uint64_t, 16>& In) {
 
 bool WhpBackend::ReadMem(uint64_t GuestVa, void* OutBuf, size_t Size) const {
     return GetPtMgr().ReadGuestMemory(GuestVa, OutBuf, Size);
+}
+
+bool WhpBackend::ReadU64Fast(uint64_t GuestVa, uint64_t& OutVal) const {
+    const uint64_t CurMutEpoch = UnicornEmu::RegionsMutationEpoch.load(std::memory_order_acquire);
+    if (CurMutEpoch == CachedSpanMutEpoch_ &&
+        CachedSpanHost_ &&
+        GuestVa >= CachedSpanBase_ &&
+        GuestVa <= CachedSpanEnd_ - 8ULL &&
+        CachedSpanEnd_ >= CachedSpanBase_ + 8ULL) {
+        std::memcpy(&OutVal, CachedSpanHost_ + (GuestVa - CachedSpanBase_), 8);
+        return true;
+    }
+    uint64_t Base = 0, AllocSize = 0;
+    void* Host = nullptr;
+    if (UnicornMem::FindAllocation(GuestVa, Base, Host, AllocSize) && Host &&
+        GuestVa >= Base && AllocSize >= 8ULL && GuestVa <= Base + AllocSize - 8ULL) {
+        CachedSpanBase_ = Base;
+        CachedSpanEnd_ = Base + AllocSize;
+        CachedSpanHost_ = static_cast<const uint8_t*>(Host);
+        CachedSpanMutEpoch_ = CurMutEpoch;
+        std::memcpy(&OutVal, CachedSpanHost_ + (GuestVa - Base), 8);
+        return true;
+    }
+    return GetPtMgr().ReadGuestMemory(GuestVa, &OutVal, 8);
 }
 
 bool WhpBackend::WriteMem(uint64_t GuestVa, const void* InBuf, size_t Size) {

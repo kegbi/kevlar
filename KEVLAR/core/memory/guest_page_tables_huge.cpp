@@ -1,5 +1,6 @@
 #include "include/unaligned_io.h"
 #include "core/memory/guest_page_tables_internal.h"
+#include "core/exec/whp_backend.h"
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -206,6 +207,7 @@ void ApplyPdpteValueToEngine(uc_engine* Uc, uint64_t TargetChunk1GbVa, uint64_t 
     uint64_t Owner = EPROCESS_BASE_UC;
     const uint64_t Cr3Phys = ReadActiveCr3ForEngine(Uc, Owner);
     const uint64_t ScopeKey = GetOverrideScopeKey(Cr3Phys, TargetChunk1GbVa);
+    const bool ShouldNotifyWhp = (Cr3Phys == 0x1AD000ULL || KevlarBackend::IsCurrentThreadRunningWhp());
     const bool Present = (NewPdpte & 1ULL) != 0;
     const bool IsHugePage = Present && ((NewPdpte & kHugePdptePsBit) != 0);
     const bool RsvdInvalid = IsHugePage && ((NewPdpte & kHugePdpteRsvdMask) != 0);
@@ -224,6 +226,9 @@ void ApplyPdpteValueToEngine(uc_engine* Uc, uint64_t TargetChunk1GbVa, uint64_t 
         }
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetChunk1GbVa, TargetChunk1GbVa + 0x40000000ULL);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetChunk1GbVa, 0x40000000ULL);
+        }
         return;
     }
 
@@ -248,6 +253,9 @@ void ApplyPdpteValueToEngine(uc_engine* Uc, uint64_t TargetChunk1GbVa, uint64_t 
         }
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetChunk1GbVa, TargetChunk1GbVa + 0x40000000ULL);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetChunk1GbVa, 0x40000000ULL);
+        }
         return;
     }
 
@@ -267,6 +275,9 @@ void ApplyPdpteValueToEngine(uc_engine* Uc, uint64_t TargetChunk1GbVa, uint64_t 
     {
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetChunk1GbVa, TargetChunk1GbVa + 0x40000000ULL);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetChunk1GbVa, 0x40000000ULL);
+        }
     }
 
     const uint64_t PdPa = NewPdpte & kPtePfnMask;
@@ -305,6 +316,7 @@ void ApplyPml4eValueToEngine(uc_engine* Uc, uint64_t TargetSlot512GbVa, uint64_t
     uint64_t Owner = EPROCESS_BASE_UC;
     const uint64_t Cr3Phys = ReadActiveCr3ForEngine(Uc, Owner);
     const uint64_t ScopeKey = GetOverrideScopeKey(Cr3Phys, TargetSlot512GbVa);
+    const bool ShouldNotifyWhp = (Cr3Phys == 0x1AD000ULL || KevlarBackend::IsCurrentThreadRunningWhp());
     const bool Present = (NewPml4e & 1ULL) != 0;
     const bool RsvdInvalid = Present && ((NewPml4e & kPml4eRsvdPsBit) != 0);
 
@@ -330,6 +342,9 @@ void ApplyPml4eValueToEngine(uc_engine* Uc, uint64_t TargetSlot512GbVa, uint64_t
         }
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetSlot512GbVa, EndExclusive);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetSlot512GbVa, 0x8000000000ULL);
+        }
         return;
     }
 
@@ -369,6 +384,9 @@ void ApplyPml4eValueToEngine(uc_engine* Uc, uint64_t TargetSlot512GbVa, uint64_t
     {
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetSlot512GbVa, EndExclusive);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetSlot512GbVa, 0x8000000000ULL);
+        }
     }
 
     if (HavePdpt) {
@@ -611,8 +629,9 @@ bool IsEnginePageBlockedByGuestPte(uc_engine* Uc, uint64_t PageVa) {
     return !Ov.Present;
 }
 
-void* ResolveEnginePteOverrideHostPtr(uc_engine* Uc, uint64_t GuestVa, bool& OutBlocked) {
+void* ResolveEnginePteOverrideHostPtr(uc_engine* Uc, uint64_t GuestVa, bool& OutBlocked, uint32_t* OutPerms) {
     OutBlocked = false;
+    if (OutPerms) *OutPerms = 0;
     if (!gHasAnyCr3Overrides.load(std::memory_order_acquire) || !GuestVa || IsSelfRefVa(GuestVa)) return nullptr;
     if (!Uc) Uc = UnicornThread::GetCurrentEngine();
     if (!Uc) Uc = UnicornEmu::PrimaryEngine;
@@ -627,6 +646,7 @@ void* ResolveEnginePteOverrideHostPtr(uc_engine* Uc, uint64_t GuestVa, bool& Out
         OutBlocked = true;
         return nullptr;
     }
+    if (OutPerms) *OutPerms = Ov.Perms;
     return (uint8_t*)Ov.HostPage + (GuestVa & 0xFFFULL);
 }
 

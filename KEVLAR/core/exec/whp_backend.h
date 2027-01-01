@@ -32,6 +32,7 @@ public:
     bool ReadGprs(std::array<uint64_t, 16>& Out) const override;
     bool WriteGprs(const std::array<uint64_t, 16>& In) override;
     bool ReadMem(uint64_t GuestVa, void* OutBuf, size_t Size) const override;
+    bool ReadU64Fast(uint64_t GuestVa, uint64_t& OutVal) const;
     bool WriteMem(uint64_t GuestVa, const void* InBuf, size_t Size) override;
     bool MapHostMemory(uint64_t GuestAddr, uint64_t Size, MemProt Prot, void* HostPtr) override;
     bool UnmapMemory(uint64_t GuestAddr, uint64_t Size) override;
@@ -108,6 +109,10 @@ private:
     // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
     uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
     uint16_t CachedMxCsrMask_ = 0xFFFFu;
+    mutable uint64_t CachedSpanBase_ = 0;
+    mutable uint64_t CachedSpanEnd_ = 0;
+    mutable const uint8_t* CachedSpanHost_ = nullptr;
+    mutable uint64_t CachedSpanMutEpoch_ = 0;
     const std::atomic<bool>* ExternalStopFlag_ = nullptr;
     std::atomic<bool> StopRequested_{ false };
     std::string LastSwitchReason_;
@@ -121,6 +126,8 @@ void CancelWhpBackendsForOsTid(DWORD OsTid);
 // Called by UnicornMem::SetPageProtection and GuestPageTables::ApplyPteValueToEngine for cross-VP TLB shootdown.
 void NotifyWhpMemoryLayoutChanged();
 void NotifyWhpPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32_t UcPerms);
+void NotifyWhpRangeUnmap(uint64_t StartVa, uint64_t Size);
+void NotifyWhpPageOverridesBatch(const WhpPageOverrideItem* Items, size_t Count);
 
 // Thread-local marker indicating the current host thread is actively dispatching a WHP VP.
 bool IsCurrentThreadRunningWhp() noexcept;

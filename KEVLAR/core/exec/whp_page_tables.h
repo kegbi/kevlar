@@ -16,6 +16,13 @@ inline constexpr uint64_t kWhpPtPoolSizeBytes = 16ULL * 1024ULL * 1024ULL; // 16
 inline constexpr uint64_t kWhpGuestRamBaseGpa = 0x04000000ULL;
 inline constexpr uint64_t kWhpSysModSpanBytes = 0x80000000ULL;
 
+struct WhpPageOverrideItem {
+    uint64_t PageVa = 0;
+    bool Present = false;
+    void* HostPage = nullptr;
+    uint32_t UcPerms = 0;
+};
+
 class WhpGpaPageTableManager {
 public:
     WhpGpaPageTableManager() = default;
@@ -50,6 +57,16 @@ public:
         bool Present,
         void* HostPage,
         uint32_t UcPerms);
+
+    // Applies a batch of PTE overrides under one lock (fast-paths contiguous aligned 2 MiB PDEs).
+    bool ApplyPageOverridesBatch(
+        const WhpDynLoad::WhpApi& Api,
+        WHV_PARTITION_HANDLE Part,
+        const WhpPageOverrideItem* Items,
+        size_t Count);
+
+    // Unmaps non-protected emulator pages across [StartVa, StartVa + Size).
+    bool UnmapRange(uint64_t StartVa, uint64_t Size);
 
     bool TranslateGva(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte = nullptr) const;
     bool UpdatePageProtection(uint64_t PageVa, uint32_t UcPerms);
@@ -96,7 +113,15 @@ private:
 
     uint64_t AllocPtFrame();
     uint64_t* PtFramePtr(uint64_t FrameGpa) const noexcept;
+    bool ApplyPageOverrideLocked(
+        const WhpDynLoad::WhpApi& Api,
+        WHV_PARTITION_HANDLE Part,
+        uint64_t PageVa,
+        bool Present,
+        void* HostPage,
+        uint32_t UcPerms);
     bool TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte = nullptr) const;
+    static bool IsProtectedEmulatorVa(uint64_t PageVa) noexcept;
     bool SplitLargePdeLocked(uint64_t PageVa);
     bool Map2mPde(uint64_t LargeVa, uint64_t LargeGpa, uint32_t UcPerms, bool ForceRo = false);
     bool Map4kPte(uint64_t PageVa, uint64_t PageGpa, uint32_t UcPerms, bool ForceNonExec = false, bool ForceRo = false);

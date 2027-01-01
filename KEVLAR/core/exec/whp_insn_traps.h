@@ -17,6 +17,7 @@ enum class InsnTrapKind : uint8_t {
     Wrmsr = 2,
     MovFromCr3 = 3,
     MovToCr3 = 4,
+    Invlpg = 5,
 };
 
 struct InsnTrapSite {
@@ -25,8 +26,12 @@ struct InsnTrapSite {
     InsnTrapKind Kind = InsnTrapKind::Rdmsr;
     uint8_t InsLen = 0;
     uint8_t GprIdx = 0;
+    uint8_t BaseGpr = 0xFF;  // 0xFE = RIP-relative, 0xFF = none
+    uint8_t IndexGpr = 0xFF; // 0xFF = none
+    uint8_t Scale = 0;
     uint8_t OrigByte = 0;
     bool Patched = false;
+    int64_t Disp = 0;
 };
 
 // Persistent 0xCC trap table closing Hyper-V WHP architectural boundaries:

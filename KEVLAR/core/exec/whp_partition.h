@@ -34,6 +34,8 @@ public:
     bool SyncRegions(bool* OutPtesInvalidated = nullptr);
     void NotifyMemoryLayoutChanged();
     void NotifyPageOverride(uint64_t PageVa, bool Present, void* HostPage, uint32_t UcPerms);
+    void NotifyRangeUnmap(uint64_t StartVa, uint64_t Size);
+    void NotifyPageOverridesBatch(const WhpPageOverrideItem* Items, size_t Count);
     uint64_t GetTlbEpoch() const noexcept { return TlbEpoch_.load(std::memory_order_acquire); }
     void BumpTlbEpoch() noexcept { TlbEpoch_.fetch_add(1, std::memory_order_acq_rel); }
     uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);

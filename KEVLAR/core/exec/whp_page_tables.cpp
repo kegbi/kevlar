@@ -507,7 +507,16 @@ bool WhpGpaPageTableManager::RefreshProtections() {
     }
 }
 
-bool WhpGpaPageTableManager::ApplyPageOverride(
+bool WhpGpaPageTableManager::IsProtectedEmulatorVa(uint64_t PageVa) noexcept {
+    const uint64_t P = AlignDown4K(PageVa);
+    return P == 0 ||
+           P == (EXCEPTION_TRAMPOLINE_UC & kPageMask) ||
+           IsSentinelGva(P) ||
+           P == GDT_BASE_UC ||
+           P == IDT_BASE_UC;
+}
+
+bool WhpGpaPageTableManager::ApplyPageOverrideLocked(
     const WhpDynLoad::WhpApi& Api,
     WHV_PARTITION_HANDLE Part,
     uint64_t PageVa,
@@ -515,9 +524,9 @@ bool WhpGpaPageTableManager::ApplyPageOverride(
     void* HostPage,
     uint32_t UcPerms)
 {
-    std::unique_lock<std::shared_mutex> Lock(Mu_);
     if (!PtPool_) return false;
     const uint64_t Aligned = AlignDown4K(PageVa);
+    if (IsProtectedEmulatorVa(Aligned)) return false;
     if (!Present || !HostPage) {
         Unmap4kPte(Aligned);
         return true;
@@ -559,6 +568,165 @@ bool WhpGpaPageTableManager::ApplyPageOverride(
 
     if (!FoundGpa) return false;
     return Map4kPte(Aligned, Gpa & kPageMask, UcPerms, false, IsReadOnlyKusdGva(Aligned));
+}
+
+bool WhpGpaPageTableManager::ApplyPageOverride(
+    const WhpDynLoad::WhpApi& Api,
+    WHV_PARTITION_HANDLE Part,
+    uint64_t PageVa,
+    bool Present,
+    void* HostPage,
+    uint32_t UcPerms)
+{
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    return ApplyPageOverrideLocked(Api, Part, PageVa, Present, HostPage, UcPerms);
+}
+
+bool WhpGpaPageTableManager::ApplyPageOverridesBatch(
+    const WhpDynLoad::WhpApi& Api,
+    WHV_PARTITION_HANDLE Part,
+    const WhpPageOverrideItem* Items,
+    size_t Count)
+{
+    if (!Items || Count == 0) return false;
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    if (!PtPool_) return false;
+
+    // Fast path: 512 contiguous 4 KB pages forming a single 2 MiB-aligned large-page PDE.
+    if (Count == 512u && Items[0].Present && Items[0].HostPage &&
+        (Items[0].PageVa & (kLargePageSize - 1ULL)) == 0 &&
+        !IsProtectedEmulatorVa(Items[0].PageVa) &&
+        !IsReadOnlyKusdGva(Items[0].PageVa)) {
+        const uint64_t BaseVa = Items[0].PageVa;
+        const uint8_t* BaseHost = static_cast<const uint8_t*>(Items[0].HostPage);
+        const uint32_t Perms = Items[0].UcPerms;
+        bool CanUse2m = true;
+        for (size_t I = 1; I < 512u; ++I) {
+            const uint64_t Va = BaseVa + (static_cast<uint64_t>(I) << 12);
+            if (!Items[I].Present || Items[I].PageVa != Va || Items[I].UcPerms != Perms ||
+                static_cast<const uint8_t*>(Items[I].HostPage) != BaseHost + (static_cast<uint64_t>(I) << 12) ||
+                IsProtectedEmulatorVa(Va) || IsReadOnlyKusdGva(Va)) {
+                CanUse2m = false;
+                break;
+            }
+        }
+        if (CanUse2m) {
+            uint64_t GpaBase = 0;
+            bool FoundGpa = false;
+            for (const auto& [Base, Entry] : ActiveRegions_) {
+                (void)Base;
+                if (!Entry.HostPtr || Entry.Size < kLargePageSize) continue;
+                const auto* RegStart = static_cast<const uint8_t*>(Entry.HostPtr);
+                const auto* RegEnd = RegStart + Entry.Size;
+                if (BaseHost >= RegStart && BaseHost + kLargePageSize <= RegEnd) {
+                    const uint64_t Cand = Entry.GpaBase + static_cast<uint64_t>(BaseHost - RegStart);
+                    if ((Cand & (kLargePageSize - 1ULL)) == 0) {
+                        GpaBase = Cand;
+                        FoundGpa = true;
+                        break;
+                    }
+                }
+            }
+            if (!FoundGpa && Part && Api.MapGpaRange) {
+                auto AliasIt = HostPtrToGpa_.find(Items[0].HostPage);
+                if (AliasIt != HostPtrToGpa_.end() && (AliasIt->second & (kLargePageSize - 1ULL)) == 0) {
+                    GpaBase = AliasIt->second;
+                    FoundGpa = true;
+                } else {
+                    NextGuestGpa_ = (NextGuestGpa_ + (kLargePageSize - 1ULL)) & kLargePageMask;
+                    const uint64_t NewGpa = NextGuestGpa_;
+                    NextGuestGpa_ += kLargePageSize + kPageSize;
+                    const WHV_MAP_GPA_RANGE_FLAGS Flags =
+                        WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+                    if (SUCCEEDED(Api.MapGpaRange(Part, Items[0].HostPage, NewGpa, kLargePageSize, Flags))) {
+                        HostPtrToGpa_[Items[0].HostPage] = NewGpa;
+                        GpaBase = NewGpa;
+                        FoundGpa = true;
+                    }
+                }
+            }
+            if (FoundGpa) {
+                return Map2mPde(BaseVa, GpaBase, Perms, false);
+            }
+        }
+    }
+
+    bool AnyChanged = false;
+    for (size_t I = 0; I < Count; ++I) {
+        if (ApplyPageOverrideLocked(Api, Part, Items[I].PageVa, Items[I].Present, Items[I].HostPage, Items[I].UcPerms)) {
+            AnyChanged = true;
+        }
+    }
+    return AnyChanged;
+}
+
+bool WhpGpaPageTableManager::UnmapRange(uint64_t StartVa, uint64_t Size) {
+    if (Size == 0) return false;
+    std::unique_lock<std::shared_mutex> Lock(Mu_);
+    if (!PtPool_) return false;
+    const uint64_t Lo = AlignDown4K(StartVa);
+    const uint64_t HiIncl = (Size - 1ULL <= ~0ULL - Lo) ? (Lo + Size - 1ULL) : ~0ULL;
+
+    auto HasProtInChunk = [](uint64_t CStart, uint64_t CEndIncl) -> bool {
+        const uint64_t P0 = EXCEPTION_TRAMPOLINE_UC & kPageMask;
+        const uint64_t S0 = SENTINEL_BASE_UC;
+        const uint64_t S1 = SENTINEL_BASE_UC + SENTINEL_RANGE_SIZE - 1ULL;
+        if (CStart == 0) return true;
+        if (P0 >= CStart && P0 <= CEndIncl) return true;
+        if (S0 <= CEndIncl && S1 >= CStart) return true;
+        if (GDT_BASE_UC >= CStart && GDT_BASE_UC <= CEndIncl) return true;
+        if (IDT_BASE_UC >= CStart && IDT_BASE_UC <= CEndIncl) return true;
+        return false;
+    };
+
+    bool AnyChanged = false;
+    uint64_t* Pml4 = PtFramePtr(kWhpPtPoolBaseGpa);
+    for (uint64_t I4 = 0; I4 < 512ULL; ++I4) {
+        if (!(Pml4[I4] & kPtePresent)) continue;
+        uint64_t SlotBase = I4 << 39;
+        if (I4 >= 256ULL) SlotBase |= 0xFFFF000000000000ULL;
+        const uint64_t SlotEnd = SlotBase + 0x7FFFFFFFFFULL;
+        if (SlotEnd < Lo || SlotBase > HiIncl) continue;
+
+        uint64_t* Pdpt = PtFramePtr(Pml4[I4] & kPteAddrMask);
+        if (!Pdpt) continue;
+        for (uint64_t I3 = 0; I3 < 512ULL; ++I3) {
+            if (!(Pdpt[I3] & kPtePresent)) continue;
+            const uint64_t GbBase = SlotBase + (I3 << 30);
+            const uint64_t GbEnd = GbBase + 0x3FFFFFFFULL;
+            if (GbEnd < Lo || GbBase > HiIncl) continue;
+
+            uint64_t* Pd = PtFramePtr(Pdpt[I3] & kPteAddrMask);
+            if (!Pd) continue;
+            for (uint64_t I2 = 0; I2 < 512ULL; ++I2) {
+                if (!(Pd[I2] & kPtePresent)) continue;
+                const uint64_t MbBase = GbBase + (I2 << 21);
+                const uint64_t MbEnd = MbBase + 0x1FFFFFULL;
+                if (MbEnd < Lo || MbBase > HiIncl) continue;
+
+                const bool FullChunk = (MbBase >= Lo && MbEnd <= HiIncl);
+                if (FullChunk && !HasProtInChunk(MbBase, MbEnd)) {
+                    Pd[I2] = 0;
+                    AnyChanged = true;
+                    continue;
+                }
+                if (Pd[I2] & kPtePs) {
+                    if (!SplitLargePdeLocked(MbBase)) continue;
+                }
+                uint64_t* Pt = PtFramePtr(Pd[I2] & kPteAddrMask);
+                if (!Pt) continue;
+                for (uint64_t I1 = 0; I1 < 512ULL; ++I1) {
+                    const uint64_t Pg = MbBase + (I1 << 12);
+                    if (Pg < Lo || Pg > HiIncl || IsProtectedEmulatorVa(Pg)) continue;
+                    if (Pt[I1] != 0) {
+                        Pt[I1] = 0;
+                        AnyChanged = true;
+                    }
+                }
+            }
+        }
+    }
+    return AnyChanged;
 }
 
 bool WhpGpaPageTableManager::TranslateGvaLocked(uint64_t Gva, uint64_t& OutGpa, uint64_t* OutPte) const {

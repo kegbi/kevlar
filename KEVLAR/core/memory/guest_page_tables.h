@@ -72,7 +72,7 @@ bool IsEnginePageBlockedByGuestPte(uc_engine* Uc, uint64_t PageVa);
 
 // Resolve an active guest PTE / 2 MB PDE / 1 GB PDPTE override host pointer for GuestVa on Uc.
 // Sets OutBlocked = true and returns nullptr if Present=0 (or reserved bits invalid) was explicitly written.
-void* ResolveEnginePteOverrideHostPtr(uc_engine* Uc, uint64_t GuestVa, bool& OutBlocked);
+void* ResolveEnginePteOverrideHostPtr(uc_engine* Uc, uint64_t GuestVa, bool& OutBlocked, uint32_t* OutPerms = nullptr);
 
 // Monotonic epoch incremented whenever any CR3 / shared-kernel PTE, PDE, PDPTE, or PML4E override changes.
 uint64_t GetCr3OverrideEpoch();

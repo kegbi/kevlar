@@ -339,6 +339,32 @@ void WhpSharedPartition::NotifyPageOverride(uint64_t PageVa, bool Present, void*
     CancelAllVps();
 }
 
+void WhpSharedPartition::NotifyRangeUnmap(uint64_t StartVa, uint64_t Size) {
+    bool Changed = false;
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_ || !Part_) return;
+        Changed = PtMgr_.UnmapRange(StartVa, Size);
+    }
+    if (Changed) {
+        BumpTlbEpoch();
+        CancelAllVps();
+    }
+}
+
+void WhpSharedPartition::NotifyPageOverridesBatch(const WhpPageOverrideItem* Items, size_t Count) {
+    bool Changed = false;
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_ || !Part_) return;
+        Changed = PtMgr_.ApplyPageOverridesBatch(Api_, Part_, Items, Count);
+    }
+    if (Changed) {
+        BumpTlbEpoch();
+        CancelAllVps();
+    }
+}
+
 uint64_t WhpSharedPartition::QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker) {
     std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
     if (!Initialized_ || !Part_ || !UseHwDirtyTracking_) return 0;

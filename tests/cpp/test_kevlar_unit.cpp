@@ -620,6 +620,7 @@ void TestWhpInsnTraps() {
         0x0F, 0x22, 0xD9,
         0x0F, 0x32,
         0x0F, 0x30,
+        0x41, 0x0F, 0x01, 0x3C, 0x24,
         0x48, 0xB8, 0xD8, 0x20, 0x0F, 0x32, 0x0F, 0x30, 0x00, 0x00,
         0xC3,
     };
@@ -632,18 +633,21 @@ void TestWhpInsnTraps() {
     WhpInsnTraps& Traps = WhpInsnTraps::Instance();
     CHECK(Traps.ArmDriverImage(DrvBase, Img.data(), Img.size(), &Tracker));
     CHECK(Traps.IsArmed());
-    CHECK(Traps.ArmedCount() == 4);
-    CHECK(Img[0x1000] == 0xCC && Img[0x1003] == 0xCC && Img[0x1006] == 0xCC && Img[0x1008] == 0xCC);
-    CHECK(Img[0x100A] == 0x48 && Img[0x100E] == 0x0F && Img[0x100F] == 0x32);
+    CHECK(Traps.ArmedCount() == 5);
+    CHECK(Img[0x1000] == 0xCC && Img[0x1003] == 0xCC && Img[0x1006] == 0xCC &&
+          Img[0x1008] == 0xCC && Img[0x100A] == 0xCC);
+    CHECK(Img[0x100F] == 0x48 && Img[0x1013] == 0x0F && Img[0x1014] == 0x32);
 
     InsnTrapSite Site{};
     CHECK(Traps.Lookup(DrvBase + 0x1000, Site) && Site.Kind == InsnTrapKind::MovFromCr3 && Site.GprIdx == 0 && Site.InsLen == 3);
     CHECK(Traps.Lookup(DrvBase + 0x1003, Site) && Site.Kind == InsnTrapKind::MovToCr3 && Site.GprIdx == 2 && Site.InsLen == 3);
     CHECK(Traps.Lookup(DrvBase + 0x1006, Site) && Site.Kind == InsnTrapKind::Rdmsr && Site.InsLen == 2);
     CHECK(Traps.Lookup(DrvBase + 0x1008, Site) && Site.Kind == InsnTrapKind::Wrmsr && Site.InsLen == 2);
-    CHECK(!Traps.Lookup(DrvBase + 0x100E, Site));
+    CHECK(Traps.Lookup(DrvBase + 0x100A, Site) && Site.Kind == InsnTrapKind::Invlpg &&
+          Site.InsLen == 5 && Site.BaseGpr == 12 && Site.IndexGpr == 0xFF && Site.Scale == 0 && Site.Disp == 0);
+    CHECK(!Traps.Lookup(DrvBase + 0x1013, Site));
 
-    // Pristine page in DirtyPageTracker restores unpatched 0x0F bytes, not 0xCC.
+    // Pristine page in DirtyPageTracker restores unpatched 0x0F / 0x41 bytes, not 0xCC.
     Tracker.OnPreWrite(DrvBase + 0x1000, 1);
     Img[0x1000] = 0xAA;
     CHECK(Tracker.RestoreDirtyPages() == 1);
@@ -652,7 +656,8 @@ void TestWhpInsnTraps() {
     Img[0x1000] = 0xCC;
     Traps.RestoreAll();
     CHECK(!Traps.IsArmed());
-    CHECK(Img[0x1000] == 0x0F && Img[0x1003] == 0x0F && Img[0x1006] == 0x0F && Img[0x1008] == 0x0F);
+    CHECK(Img[0x1000] == 0x0F && Img[0x1003] == 0x0F && Img[0x1006] == 0x0F &&
+          Img[0x1008] == 0x0F && Img[0x100A] == 0x41);
     Traps.Reset();
 }
 

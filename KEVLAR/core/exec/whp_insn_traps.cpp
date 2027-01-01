@@ -207,6 +207,10 @@ bool WhpInsnTraps::ArmDriverImage(
             bool Matched = false;
             InsnTrapKind Kind = InsnTrapKind::Rdmsr;
             uint8_t GprIdx = 0;
+            uint8_t BaseGpr = 0xFF;
+            uint8_t IndexGpr = 0xFF;
+            uint8_t Scale = 0;
+            int64_t Disp = 0;
 
             if (Instr.mnemonic == ZYDIS_MNEMONIC_RDMSR) {
                 Matched = true;
@@ -214,6 +218,24 @@ bool WhpInsnTraps::ArmDriverImage(
             } else if (Instr.mnemonic == ZYDIS_MNEMONIC_WRMSR) {
                 Matched = true;
                 Kind = InsnTrapKind::Wrmsr;
+            } else if (Instr.mnemonic == ZYDIS_MNEMONIC_INVLPG &&
+                       Instr.operand_count >= 1 &&
+                       Ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                Matched = true;
+                Kind = InsnTrapKind::Invlpg;
+                if (Ops[0].mem.base == ZYDIS_REGISTER_RIP) {
+                    BaseGpr = 0xFE;
+                } else if (Ops[0].mem.base != ZYDIS_REGISTER_NONE) {
+                    ZydisGprToIdx(Ops[0].mem.base, BaseGpr);
+                }
+                if (Ops[0].mem.index != ZYDIS_REGISTER_NONE) {
+                    if (ZydisGprToIdx(Ops[0].mem.index, IndexGpr)) {
+                        Scale = Ops[0].mem.scale;
+                    }
+                }
+                if (Ops[0].mem.disp.has_displacement) {
+                    Disp = Ops[0].mem.disp.value;
+                }
             } else if (Instr.mnemonic == ZYDIS_MNEMONIC_MOV && Instr.operand_count >= 2) {
                 if (Ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && Ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
                     if (Ops[1].reg.value == ZYDIS_REGISTER_CR3 && ZydisGprToIdx(Ops[0].reg.value, GprIdx)) {
@@ -242,7 +264,19 @@ bool WhpInsnTraps::ArmDriverImage(
                     }
                     const uint8_t OrigByte = DecodeBuf[0];
                     DriverHostBase[Cur] = 0xCC;
-                    Sites_.emplace(Va, InsnTrapSite{ Va, Cur, Kind, static_cast<uint8_t>(Instr.length), GprIdx, OrigByte, true });
+                    InsnTrapSite NewSite{};
+                    NewSite.Va = Va;
+                    NewSite.Rva = Cur;
+                    NewSite.Kind = Kind;
+                    NewSite.InsLen = static_cast<uint8_t>(Instr.length);
+                    NewSite.GprIdx = GprIdx;
+                    NewSite.BaseGpr = BaseGpr;
+                    NewSite.IndexGpr = IndexGpr;
+                    NewSite.Scale = Scale;
+                    NewSite.OrigByte = OrigByte;
+                    NewSite.Patched = true;
+                    NewSite.Disp = Disp;
+                    Sites_.emplace(Va, NewSite);
                 }
             }
 

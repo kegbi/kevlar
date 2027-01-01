@@ -133,6 +133,7 @@
     <ClCompile Include="core\exec\whp_partition.cpp" />
     <ClCompile Include="core\exec\whp_backend.cpp" />
     <ClCompile Include="core\exec\whp_exit_dispatch.cpp" />
+    <ClCompile Include="core\exec\whp_exit_fastpath.cpp" />
     <ClCompile Include="core\exec\whp_coverage.cpp" />
     <ClCompile Include="core\exec\whp_insn_traps.cpp" />
     <ClCompile Include="core\exec\emulation_loop.cpp">
@@ -341,6 +342,7 @@
     <ClInclude Include="core\exec\whp_partition.h" />
     <ClInclude Include="core\exec\whp_backend.h" />
     <ClInclude Include="core\exec\whp_exit_dispatch.h" />
+    <ClInclude Include="core\exec\whp_exit_fastpath.h" />
     <ClInclude Include="core\exec\whp_coverage.h" />
     <ClInclude Include="core\exec\whp_insn_traps.h" />
     <ClInclude Include="core\exec\x64_regs.h" />

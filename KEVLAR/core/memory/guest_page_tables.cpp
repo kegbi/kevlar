@@ -341,6 +341,7 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
     uint64_t Owner = EPROCESS_BASE_UC;
     const uint64_t Cr3Phys = ReadActiveCr3ForEngine(Uc, Owner);
     const uint64_t ScopeKey = GetOverrideScopeKey(Cr3Phys, TargetChunk2MbVa);
+    const bool ShouldNotifyWhp = (Cr3Phys == 0x1AD000ULL || KevlarBackend::IsCurrentThreadRunningWhp());
     const bool Present = (NewPde & 1ULL) != 0;
     const bool IsLargePage = Present && ((NewPde & kLargePdePsBit) != 0);
     const bool RsvdInvalid = IsLargePage && ((NewPde & kLargePdeRsvdMask) != 0);
@@ -366,6 +367,9 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
         DropCachedSelfRefPagesOnEngine(Uc);
         std::lock_guard<std::mutex> MapGuard(UnicornEmu::UcMapLock);
         UnmapNonProtectedSpanOnEngineLocked(Uc, TargetChunk2MbVa, TargetChunk2MbVa + 0x200000ULL);
+        if (ShouldNotifyWhp) {
+            KevlarBackend::NotifyWhpRangeUnmap(TargetChunk2MbVa, 0x200000ULL);
+        }
         return;
     }
 
@@ -426,6 +430,19 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
             RunStart += RunLen;
         }
         uc_ctl_remove_cache(Uc, TargetChunk2MbVa, TargetChunk2MbVa + 0x200000ULL);
+        if (ShouldNotifyWhp) {
+            std::vector<KevlarBackend::WhpPageOverrideItem> Batch;
+            Batch.reserve(512u);
+            for (size_t I = 0; I < 512u; ++I) {
+                const uint64_t PageVa = TargetChunk2MbVa + ((uint64_t)I << 12);
+                if (!IsProtectedEmulatorPage(PageVa) && HostPages[I]) {
+                    Batch.push_back({ PageVa, true, HostPages[I], NewPerms });
+                }
+            }
+            if (!Batch.empty()) {
+                KevlarBackend::NotifyWhpPageOverridesBatch(Batch.data(), Batch.size());
+            }
+        }
         return;
     }
 
@@ -524,6 +541,14 @@ void ApplyPdeValueToEngine(uc_engine* Uc, uint64_t TargetChunk2MbVa, uint64_t Ne
                 I += Run;
             }
             uc_ctl_remove_cache(Uc, TargetChunk2MbVa, TargetChunk2MbVa + 0x200000ULL);
+            if (ShouldNotifyWhp) {
+                std::vector<KevlarBackend::WhpPageOverrideItem> Batch;
+                Batch.reserve(Resolved.size());
+                for (const auto& P : Resolved) {
+                    Batch.push_back({ P.Va, P.Present, P.HostPage, P.Perms });
+                }
+                KevlarBackend::NotifyWhpPageOverridesBatch(Batch.data(), Batch.size());
+            }
         }
     }
 }
