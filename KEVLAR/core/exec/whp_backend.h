@@ -106,9 +106,11 @@ private:
     bool SupportsRdtscExit_ = false;
     uint64_t LogicalCr3_ = 0x1AD002ULL;
     uint64_t LocalTlbEpoch_ = 0;
-    // Pre-D probe verified PCIDE (bit 17) and PKE (bit 22) are rejected on this host.
-    uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 22);
-    uint16_t CachedMxCsrMask_ = 0xFFFFu;
+    // Strip PCIDE (bit 17) and PKE (bit 22) rejected on this host, plus SMAP (bit 21):
+    // Windows x64 kernel leaves CR4.SMAP=0 so CPL0 reads of user-mapped pages (e.g. 0x7ffe0000
+    // KUSER_SHARED_DATA alias and IOCTL user buffers) succeed without STAC/CLAC.
+    uint64_t RejectedCr4Mask_ = (1ULL << 17) | (1ULL << 21) | (1ULL << 22);
+    uint32_t CachedMxCsrMask_ = 0xFFFFu;
     mutable uint64_t CachedSpanBase_ = 0;
     mutable uint64_t CachedSpanEnd_ = 0;
     mutable const uint8_t* CachedSpanHost_ = nullptr;

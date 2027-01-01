@@ -235,9 +235,10 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
     }
 
     // OnSentinelExec only writes RAX on normal return and relies on Unicorn executing 0xC3 (RET).
+    // Nested callbacks executed on ShadowUc (e.g., KeIpiGenericCall) terminate at SENTINEL_RET_ADDR.
     uint64_t ShadowRip = EffGva;
     uc_reg_read(Uc, UC_X86_REG_RIP, &ShadowRip);
-    if (ShadowRip == EffGva) {
+    if (ShadowRip == EffGva || ShadowRip == SENTINEL_RET_ADDR) {
         uint64_t ShadowRsp = 0;
         uc_reg_read(Uc, UC_X86_REG_RSP, &ShadowRsp);
         uint64_t RetAddr = 0;
@@ -255,6 +256,7 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
     uint64_t ShadowCr3 = 0;
     if (uc_reg_read(Uc, UC_X86_REG_CR3, &ShadowCr3) == UC_ERR_OK &&
         ShadowCr3 != 0 && ShadowCr3 != B.GetLogicalCr3()) {
+        B.SetLogicalCr3(ShadowCr3);
         SyncOut(true);
         OutStop = SwitchOrError(B, ShadowRip, RunExitReason::Error, 0, "cr3_attach_changed");
         return true;

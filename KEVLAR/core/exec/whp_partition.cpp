@@ -91,7 +91,7 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
     bool AppliedMsrActionList = false;
     if (EnableMsrActionList) {
         // Intercept GP/Fixed PMCs. Note: Hyper-V WHP rejects 0xE7/0xE8 (IA32_MPERF/APERF)
-        // at SetupPartition with 0xC0350006, so they are intentionally excluded.
+        // and 0x1D9 (IA32_DEBUGCTL) at SetupPartition with 0xC0350006, so they are excluded.
         static constexpr uint32_t kInterceptMsrs[] = {
             0xC1u, 0xC2u, 0xC3u, 0xC4u,
             0x309u, 0x30Au, 0x30Bu,

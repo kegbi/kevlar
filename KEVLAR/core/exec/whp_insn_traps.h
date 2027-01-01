@@ -7,10 +7,29 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace KevlarBackend {
+
+enum class InsnTrapPolicy : uint8_t {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+};
+
+struct ImageIntegrityReport {
+    bool IntegritySensitive = false;
+    bool HasWritableExec = false;
+    double MaxExecEntropy = 0.0;
+    uint64_t TotalExecBytes = 0;
+    std::string Reason;
+};
+
+bool ParseInsnTrapPolicy(const char* Str, InsnTrapPolicy& Out) noexcept;
+const char* InsnTrapPolicyName(InsnTrapPolicy Policy) noexcept;
+ImageIntegrityReport AssessImageIntegrityRisk(const uint8_t* DriverHostBase, uint64_t ImageSize);
 
 enum class InsnTrapKind : uint8_t {
     Rdmsr = 1,
@@ -46,7 +65,9 @@ public:
         uint64_t DriverBase,
         uint8_t* DriverHostBase,
         uint64_t ImageSize,
-        KevlarMem::DirtyPageTracker* OptionalTracker = nullptr);
+        KevlarMem::DirtyPageTracker* OptionalTracker = nullptr,
+        InsnTrapPolicy Policy = InsnTrapPolicy::Auto,
+        ImageIntegrityReport* OutReport = nullptr);
 
     void RegisterPristinePages(KevlarMem::DirtyPageTracker& Tracker) const;
 

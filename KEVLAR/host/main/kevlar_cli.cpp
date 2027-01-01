@@ -3,6 +3,7 @@
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/whp_coverage.h"
 #include "core/exec/whp_dynload.h"
+#include "core/exec/whp_insn_traps.h"
 #include "host/config/config.h"
 
 #include <cctype>
@@ -157,6 +158,7 @@ void PrintUsage(const char* Exe) {
     fprintf(stdout, "  --fast-tcg                        Skip global UC_HOOK_BLOCK to enable TCG block chaining\n");
     fprintf(stdout, "  --no-fast-tcg                     Disable TCG block chaining (even under --backend auto)\n");
     fprintf(stdout, "  --backend <unicorn|auto|whp>      Select CPU backend (default: auto; unicorn forces Unicorn 2)\n");
+    fprintf(stdout, "  --whp-insn-traps <auto|on|off>    WHP 0xCC trap policy (default: auto, integrity-safe)\n");
     fprintf(stdout, "  --whp-check                       Probe Windows Hypervisor Platform availability and exit\n");
     fprintf(stdout, "  --host-step-simd                  Opt-in native host CPU stepping for unhandled SIMD/BMI opcodes\n");
     fprintf(stdout, "  --afl-bitmap <file>               Write 65,536-byte AFL++ edge coverage bitmap\n");
@@ -224,6 +226,16 @@ ParseResult ParseArgs(int Argc, char* Argv[]) {
                     return Res;
                 }
                 KevlarGlobal::RequestedBackend = WhpDynLoad::BackendModeName(Mode);
+            } else if (Arg == "--whp-insn-traps") {
+                if (!RequireValue(Arg, I, Argc, Argv, Val, Res)) return Res;
+                KevlarBackend::InsnTrapPolicy Policy = KevlarBackend::InsnTrapPolicy::Auto;
+                if (!KevlarBackend::ParseInsnTrapPolicy(Val, Policy)) {
+                    fprintf(stderr, "Invalid value for --whp-insn-traps: '%s' (expected auto, on, or off)\n", Val ? Val : "");
+                    Res.Status = ParseStatus::ExitError;
+                    Res.ExitCode = 1;
+                    return Res;
+                }
+                KevlarGlobal::WhpInsnTrapsMode = KevlarBackend::InsnTrapPolicyName(Policy);
             } else if (Arg == "--host-step-simd") {
                 KevlarGlobal::HostStepSimdEnabled = true;
             } else if (Arg == "--diag") {

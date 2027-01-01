@@ -453,9 +453,20 @@ int main(int Argc, char* Argv[]) {
     if (KevlarGlobal::UseWhpBackend) {
         auto* DrvHost = static_cast<uint8_t*>(UnicornMem::UcToHost(DRIVER_BASE_UC));
         const uint64_t DrvVirtSize = MainModule->GetVirtualSize();
-        KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(DRIVER_BASE_UC, DrvHost, DrvVirtSize);
+        KevlarBackend::InsnTrapPolicy TrapPolicy = KevlarBackend::InsnTrapPolicy::Auto;
+        KevlarBackend::ParseInsnTrapPolicy(KevlarGlobal::WhpInsnTrapsMode.c_str(), TrapPolicy);
+        KevlarBackend::ImageIntegrityReport IntegrityReport{};
+        KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(
+            DRIVER_BASE_UC, DrvHost, DrvVirtSize, nullptr, TrapPolicy, &IntegrityReport);
         if (const size_t TrapCnt = KevlarBackend::WhpInsnTraps::Instance().ArmedCount(); TrapCnt > 0) {
-            Logger::Log("{CYN}[WHP-TRAP] Armed %zu RDMSR/WRMSR/CR3 trap sites{RESET}\n", TrapCnt);
+            Logger::Log("{CYN}[WHP-TRAP] Armed %zu RDMSR/WRMSR/CR3/INVLPG trap sites (policy=%s){RESET}\n",
+                TrapCnt, KevlarBackend::InsnTrapPolicyName(TrapPolicy));
+        } else if (TrapPolicy == KevlarBackend::InsnTrapPolicy::Auto && IntegrityReport.IntegritySensitive) {
+            Logger::Log("{CYN}[WHP-TRAP] Integrity-safe mode: skipped 0xCC patching (%s, max_exec_entropy=%.2f, exec_bytes=%.2f MiB); using native WHP intercepts (override: --whp-insn-traps on){RESET}\n",
+                IntegrityReport.Reason.c_str(), IntegrityReport.MaxExecEntropy,
+                static_cast<double>(IntegrityReport.TotalExecBytes) / (1024.0 * 1024.0));
+        } else if (TrapPolicy == KevlarBackend::InsnTrapPolicy::Off) {
+            Logger::Log("{CYN}[WHP-TRAP] Instruction traps disabled (--whp-insn-traps off); using native WHP intercepts{RESET}\n");
         }
     }
 
@@ -569,7 +580,21 @@ int main(int Argc, char* Argv[]) {
         } else {
             if (KevlarGlobal::UseWhpBackend) {
                 auto* DrvHost = static_cast<uint8_t*>(UnicornMem::UcToHost(DRIVER_BASE_UC));
-                KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(DRIVER_BASE_UC, DrvHost, MainModule->GetVirtualSize());
+                KevlarBackend::InsnTrapPolicy TrapPolicy = KevlarBackend::InsnTrapPolicy::Auto;
+                KevlarBackend::ParseInsnTrapPolicy(KevlarGlobal::WhpInsnTrapsMode.c_str(), TrapPolicy);
+                KevlarBackend::ImageIntegrityReport IntegrityReport{};
+                KevlarBackend::WhpInsnTraps::Instance().ArmDriverImage(
+                    DRIVER_BASE_UC, DrvHost, MainModule->GetVirtualSize(), nullptr, TrapPolicy, &IntegrityReport);
+                if (const size_t TrapCnt = KevlarBackend::WhpInsnTraps::Instance().ArmedCount(); TrapCnt > 0) {
+                    Logger::Log("{CYN}[WHP-TRAP] Armed %zu RDMSR/WRMSR/CR3/INVLPG trap sites (policy=%s){RESET}\n",
+                        TrapCnt, KevlarBackend::InsnTrapPolicyName(TrapPolicy));
+                } else if (TrapPolicy == KevlarBackend::InsnTrapPolicy::Auto && IntegrityReport.IntegritySensitive) {
+                    Logger::Log("{CYN}[WHP-TRAP] Integrity-safe mode: skipped 0xCC patching (%s, max_exec_entropy=%.2f, exec_bytes=%.2f MiB); using native WHP intercepts (override: --whp-insn-traps on){RESET}\n",
+                        IntegrityReport.Reason.c_str(), IntegrityReport.MaxExecEntropy,
+                        static_cast<double>(IntegrityReport.TotalExecBytes) / (1024.0 * 1024.0));
+                } else if (TrapPolicy == KevlarBackend::InsnTrapPolicy::Off) {
+                    Logger::Log("{CYN}[WHP-TRAP] Instruction traps disabled (--whp-insn-traps off); using native WHP intercepts{RESET}\n");
+                }
             }
             if (KevlarGlobal::WatchDrvWrites) {
                 KevlarSnapshot::EnableDrvWriteWatch(KevlarGlobal::WatchDrvLoRva, KevlarGlobal::WatchDrvHiRva);

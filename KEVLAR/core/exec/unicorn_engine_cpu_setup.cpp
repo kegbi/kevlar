@@ -430,11 +430,13 @@ void UnicornEmu::SetupControlRegisters(uc_engine* Uc) {
     uint64_t Cr3 = 0x1AD002;
     uint64_t Cr4 = 0x370678;
     uint64_t Cr8 = 0;
+    uint32_t MxCsr = 0x1F80u;
 
     uc_reg_write(Uc, UC_X86_REG_CR0, &Cr0);
     uc_reg_write(Uc, UC_X86_REG_CR3, &Cr3);
     uc_reg_write(Uc, UC_X86_REG_CR4, &Cr4);
     uc_reg_write(Uc, UC_X86_REG_CR8, &Cr8);
+    uc_reg_write(Uc, UC_X86_REG_MXCSR, &MxCsr);
 }
 
 void UnicornEmu::SetupMsrs(uc_engine* Uc) {

@@ -67,6 +67,7 @@ namespace KevlarGlobal {
     inline bool FastTcgExplicitOn = false;
     inline bool FastTcgExplicitOff = false;
     inline std::string RequestedBackend = "auto";
+    inline std::string WhpInsnTrapsMode = "auto";
     inline bool UseWhpBackend = false;
     inline bool WhpAllowFallbackToUnicorn = true;
     inline bool HostStepSimdEnabled = false;

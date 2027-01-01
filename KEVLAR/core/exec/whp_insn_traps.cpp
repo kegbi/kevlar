@@ -5,12 +5,55 @@
 #include <Zydis/Zydis.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstring>
 #include <queue>
 #include <windows.h>
 
 namespace KevlarBackend {
 namespace {
+
+constexpr double kHighEntropyThreshold = 6.65;
+constexpr uint64_t kLargeExecBytesThreshold = 8ULL * 1024ULL * 1024ULL;
+constexpr size_t kEntropyMinSectionBytes = 4096;
+constexpr size_t kEntropySampleBudget = 262144;
+constexpr size_t kEntropySampleBlockBytes = 4096;
+
+double ComputeSampledShannonEntropy(const uint8_t* Data, size_t Len) {
+    if (!Data || Len == 0) return 0.0;
+    std::array<uint64_t, 256> Counts{};
+    uint64_t Total = 0;
+
+    if (Len <= kEntropySampleBudget) {
+        for (size_t I = 0; I < Len; ++I) {
+            Counts[Data[I]]++;
+        }
+        Total = static_cast<uint64_t>(Len);
+    } else {
+        const size_t NumBlocks = kEntropySampleBudget / kEntropySampleBlockBytes;
+        const size_t MaxStart = Len - kEntropySampleBlockBytes;
+        for (size_t B = 0; B < NumBlocks; ++B) {
+            const size_t Start = (NumBlocks > 1)
+                ? static_cast<size_t>((static_cast<uint64_t>(B) * static_cast<uint64_t>(MaxStart)) / (NumBlocks - 1))
+                : 0;
+            for (size_t I = 0; I < kEntropySampleBlockBytes; ++I) {
+                Counts[Data[Start + I]]++;
+            }
+            Total += static_cast<uint64_t>(kEntropySampleBlockBytes);
+        }
+    }
+
+    if (Total == 0) return 0.0;
+    const double InvTotal = 1.0 / static_cast<double>(Total);
+    double Entropy = 0.0;
+    for (uint64_t C : Counts) {
+        if (C == 0) continue;
+        const double P = static_cast<double>(C) * InvTotal;
+        Entropy -= P * std::log2(P);
+    }
+    return Entropy;
+}
 
 bool ZydisGprToIdx(ZydisRegister Reg, uint8_t& OutIdx) noexcept {
     switch (Reg) {
@@ -154,14 +197,109 @@ WhpInsnTraps& WhpInsnTraps::Instance() {
     return sInstance;
 }
 
+bool ParseInsnTrapPolicy(const char* Str, InsnTrapPolicy& Out) noexcept {
+    if (!Str || Str[0] == '\0') return false;
+    std::string Lower;
+    for (const char* P = Str; *P != '\0'; ++P) {
+        Lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*P))));
+    }
+    if (Lower == "auto") { Out = InsnTrapPolicy::Auto; return true; }
+    if (Lower == "on")   { Out = InsnTrapPolicy::On;   return true; }
+    if (Lower == "off")  { Out = InsnTrapPolicy::Off;  return true; }
+    return false;
+}
+
+const char* InsnTrapPolicyName(InsnTrapPolicy Policy) noexcept {
+    switch (Policy) {
+    case InsnTrapPolicy::Auto: return "auto";
+    case InsnTrapPolicy::On:   return "on";
+    case InsnTrapPolicy::Off:  return "off";
+    default:                   return "auto";
+    }
+}
+
+ImageIntegrityReport AssessImageIntegrityRisk(const uint8_t* Img, uint64_t ImgSize) {
+    ImageIntegrityReport Report{};
+    if (!Img || ImgSize < sizeof(IMAGE_DOS_HEADER)) return Report;
+
+    const auto* Dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(Img);
+    if (Dos->e_magic != IMAGE_DOS_SIGNATURE || Dos->e_lfanew <= 0 ||
+        static_cast<uint64_t>(Dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > ImgSize) {
+        return Report;
+    }
+    const auto* Nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(Img + Dos->e_lfanew);
+    if (Nt->Signature != IMAGE_NT_SIGNATURE ||
+        Nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return Report;
+    }
+
+    const uint64_t SecOff = static_cast<uint64_t>(Dos->e_lfanew) +
+        FIELD_OFFSET(IMAGE_NT_HEADERS64, OptionalHeader) + Nt->FileHeader.SizeOfOptionalHeader;
+    const uint32_t NumSec = Nt->FileHeader.NumberOfSections;
+    if (SecOff + static_cast<uint64_t>(NumSec) * sizeof(IMAGE_SECTION_HEADER) > ImgSize) {
+        return Report;
+    }
+
+    const auto* Secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(Img + SecOff);
+    for (uint32_t I = 0; I < NumSec; ++I) {
+        if ((Secs[I].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+        const uint64_t Lo = Secs[I].VirtualAddress;
+        const uint64_t Span = (std::max)(Secs[I].Misc.VirtualSize, Secs[I].SizeOfRawData);
+        if (Lo >= ImgSize || Span == 0) continue;
+        const uint64_t Hi = (std::min)(ImgSize, Lo + Span);
+        if (Hi <= Lo) continue;
+        const uint64_t EffSpan = Hi - Lo;
+        Report.TotalExecBytes += EffSpan;
+        if ((Secs[I].Characteristics & IMAGE_SCN_MEM_WRITE) != 0) {
+            Report.HasWritableExec = true;
+        }
+        if (EffSpan >= kEntropyMinSectionBytes) {
+            const double Ent = ComputeSampledShannonEntropy(Img + Lo, static_cast<size_t>(EffSpan));
+            if (Ent > Report.MaxExecEntropy) {
+                Report.MaxExecEntropy = Ent;
+            }
+        }
+    }
+
+    if (Report.MaxExecEntropy >= kHighEntropyThreshold) {
+        Report.IntegritySensitive = true;
+        Report.Reason = "high_entropy_exec_section";
+    } else if (Report.TotalExecBytes > kLargeExecBytesThreshold) {
+        Report.IntegritySensitive = true;
+        Report.Reason = "large_exec_footprint";
+    } else if (Report.HasWritableExec) {
+        Report.IntegritySensitive = true;
+        Report.Reason = "rwx_exec_section";
+    }
+    return Report;
+}
+
 bool WhpInsnTraps::ArmDriverImage(
     uint64_t DriverBase,
     uint8_t* DriverHostBase,
     uint64_t ImageSize,
-    KevlarMem::DirtyPageTracker* OptionalTracker)
+    KevlarMem::DirtyPageTracker* OptionalTracker,
+    InsnTrapPolicy Policy,
+    ImageIntegrityReport* OutReport)
 {
     Reset();
     if (!DriverHostBase || ImageSize == 0) return false;
+
+    if (Policy == InsnTrapPolicy::Off) {
+        if (OutReport) {
+            *OutReport = {};
+            OutReport->Reason = "disabled_by_policy";
+        }
+        return true;
+    }
+
+    ImageIntegrityReport Report = AssessImageIntegrityRisk(DriverHostBase, ImageSize);
+    if (OutReport) {
+        *OutReport = Report;
+    }
+    if (Policy == InsnTrapPolicy::Auto && Report.IntegritySensitive) {
+        return true;
+    }
 
     std::vector<std::pair<uint64_t, uint64_t>> ExecRanges;
     std::vector<uint64_t> Seeds;

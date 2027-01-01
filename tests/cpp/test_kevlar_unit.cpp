@@ -661,6 +661,103 @@ void TestWhpInsnTraps() {
     Traps.Reset();
 }
 
+void BuildSyntheticPe64(std::vector<uint8_t>& Img, uint32_t TextSize, uint32_t TextChars, uint8_t FillByte, bool HighEntropy) {
+    const uint32_t ImageSize = 0x1000u + TextSize;
+    Img.assign(ImageSize, 0);
+    WriteLeAt<uint16_t>(Img.data(), 0x00, IMAGE_DOS_SIGNATURE);
+    WriteLeAt<int32_t>(Img.data(), 0x3C, 0x40);
+    WriteLeAt<uint32_t>(Img.data(), 0x40, IMAGE_NT_SIGNATURE);
+    WriteLeAt<uint16_t>(Img.data(), 0x44, IMAGE_FILE_MACHINE_AMD64);
+    WriteLeAt<uint16_t>(Img.data(), 0x46, 1); // NumberOfSections
+    WriteLeAt<uint16_t>(Img.data(), 0x54, sizeof(IMAGE_OPTIONAL_HEADER64));
+    WriteLeAt<uint16_t>(Img.data(), 0x58, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x10, 0x1000u); // EP
+    WriteLeAt<uint64_t>(Img.data(), 0x58 + 0x18, 0xFFFFF80100000000ULL); // ImageBase
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x38, ImageSize); // SizeOfImage
+    WriteLeAt<uint32_t>(Img.data(), 0x58 + 0x6C, IMAGE_NUMBEROF_DIRECTORY_ENTRIES);
+    const size_t SecOff = 0x58 + sizeof(IMAGE_OPTIONAL_HEADER64);
+    std::memcpy(Img.data() + SecOff, ".text", 5);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 8, TextSize);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 12, 0x1000u);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 16, TextSize);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 20, 0x1000u);
+    WriteLeAt<uint32_t>(Img.data(), SecOff + 36, TextChars);
+    if (HighEntropy) {
+        uint32_t State = 0x9E3779B9u;
+        for (uint32_t I = 0; I < TextSize; ++I) {
+            State ^= State << 13;
+            State ^= State >> 17;
+            State ^= State << 5;
+            Img[0x1000u + I] = static_cast<uint8_t>(State & 0xFFu);
+        }
+    } else {
+        std::memset(Img.data() + 0x1000u, FillByte, TextSize);
+    }
+    // 0x1000: rdmsr; mov rax, cr3; ret
+    Img[0x1000] = 0x0F; Img[0x1001] = 0x32;
+    Img[0x1002] = 0x0F; Img[0x1003] = 0x20; Img[0x1004] = 0xD8;
+    Img[0x1005] = 0xC3;
+}
+
+void TestWhpTrapPolicyAndIntegrityGuard() {
+    using namespace KevlarBackend;
+    const uint64_t DrvBase = 0xFFFFF80100000000ULL;
+    WhpInsnTraps& Traps = WhpInsnTraps::Instance();
+
+    // Policy parser checks
+    InsnTrapPolicy P = InsnTrapPolicy::Off;
+    CHECK(ParseInsnTrapPolicy("auto", P) && P == InsnTrapPolicy::Auto);
+    CHECK(ParseInsnTrapPolicy("AUTO", P) && P == InsnTrapPolicy::Auto);
+    CHECK(ParseInsnTrapPolicy("On", P) && P == InsnTrapPolicy::On);
+    CHECK(ParseInsnTrapPolicy("oFf", P) && P == InsnTrapPolicy::Off);
+    CHECK(!ParseInsnTrapPolicy("", P));
+    CHECK(!ParseInsnTrapPolicy(nullptr, P));
+    CHECK(!ParseInsnTrapPolicy("invalid", P));
+    CHECK(std::strcmp(InsnTrapPolicyName(InsnTrapPolicy::Auto), "auto") == 0);
+    CHECK(std::strcmp(InsnTrapPolicyName(InsnTrapPolicy::On), "on") == 0);
+    CHECK(std::strcmp(InsnTrapPolicyName(InsnTrapPolicy::Off), "off") == 0);
+
+    // 1. Clean low-entropy RX PE64 -> IntegritySensitive == false, Auto arms 2 traps
+    std::vector<uint8_t> CleanPe;
+    BuildSyntheticPe64(CleanPe, 0x2000u, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 0x90, false);
+    ImageIntegrityReport Rpt = AssessImageIntegrityRisk(CleanPe.data(), CleanPe.size());
+    CHECK(!Rpt.IntegritySensitive && !Rpt.HasWritableExec && Rpt.MaxExecEntropy < 1.0);
+    CHECK(Traps.ArmDriverImage(DrvBase, CleanPe.data(), CleanPe.size(), nullptr, InsnTrapPolicy::Auto, &Rpt));
+    CHECK(Traps.ArmedCount() == 2);
+    CHECK(CleanPe[0x1000] == 0xCC && CleanPe[0x1002] == 0xCC);
+    Traps.Reset();
+    CHECK(CleanPe[0x1000] == 0x0F && CleanPe[0x1002] == 0x0F);
+
+    // 2. High-entropy RX PE64 -> IntegritySensitive == true, Auto skips patching, On patches, Off skips
+    std::vector<uint8_t> PackedPe;
+    BuildSyntheticPe64(PackedPe, 0x2000u, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ, 0x90, true);
+    Rpt = AssessImageIntegrityRisk(PackedPe.data(), PackedPe.size());
+    CHECK(Rpt.IntegritySensitive && Rpt.Reason == "high_entropy_exec_section" && Rpt.MaxExecEntropy > 7.5);
+    CHECK(Traps.ArmDriverImage(DrvBase, PackedPe.data(), PackedPe.size(), nullptr, InsnTrapPolicy::Auto, &Rpt));
+    CHECK(Traps.ArmedCount() == 0 && !Traps.IsArmed());
+    CHECK(PackedPe[0x1000] == 0x0F && PackedPe[0x1002] == 0x0F);
+
+    CHECK(Traps.ArmDriverImage(DrvBase, PackedPe.data(), PackedPe.size(), nullptr, InsnTrapPolicy::On, &Rpt));
+    CHECK(Traps.ArmedCount() == 2 && PackedPe[0x1000] == 0xCC && PackedPe[0x1002] == 0xCC);
+    Traps.Reset();
+    CHECK(PackedPe[0x1000] == 0x0F && PackedPe[0x1002] == 0x0F);
+
+    CHECK(Traps.ArmDriverImage(DrvBase, PackedPe.data(), PackedPe.size(), nullptr, InsnTrapPolicy::Off, &Rpt));
+    CHECK(Traps.ArmedCount() == 0 && Rpt.Reason == "disabled_by_policy");
+    CHECK(PackedPe[0x1000] == 0x0F && PackedPe[0x1002] == 0x0F);
+    Traps.Reset();
+
+    // 3. Low-entropy RWX PE64 -> IntegritySensitive == true, HasWritableExec == true, Auto skips patching
+    std::vector<uint8_t> RwxPe;
+    BuildSyntheticPe64(RwxPe, 0x2000u, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, 0x90, false);
+    Rpt = AssessImageIntegrityRisk(RwxPe.data(), RwxPe.size());
+    CHECK(Rpt.IntegritySensitive && Rpt.HasWritableExec && Rpt.Reason == "rwx_exec_section");
+    CHECK(Traps.ArmDriverImage(DrvBase, RwxPe.data(), RwxPe.size(), nullptr, InsnTrapPolicy::Auto, &Rpt));
+    CHECK(Traps.ArmedCount() == 0 && !Traps.IsArmed());
+    CHECK(RwxPe[0x1000] == 0x0F && RwxPe[0x1002] == 0x0F);
+    Traps.Reset();
+}
+
 } // namespace
 
 int main() {
@@ -677,8 +774,9 @@ int main() {
     TestDirtyPageTrackerAndForkCache();
     TestWhpNodeCoverage();
     TestWhpInsnTraps();
+    TestWhpTrapPolicyAndIntegrityGuard();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 13 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 14 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

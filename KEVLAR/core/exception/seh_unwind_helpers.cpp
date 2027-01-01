@@ -19,6 +19,7 @@ uint32_t SehDispatch::IntNoToExceptionCode(uint32_t IntNo) {
     case 0x0D: return STATUS_PRIVILEGED_INSTRUCTION;
     case 0x0E: return STATUS_ACCESS_VIOLATION_EX;
     case 0x11: return STATUS_DATATYPE_MISALIGNMENT;
+    case 0x13: return 0xC00002B5u; // STATUS_FLOAT_MULTIPLE_TRAPS
     case 0x29: return STATUS_FAST_FAIL_EXCEPTION;
     case 0x2C: return STATUS_ASSERTION_FAILURE;
     default:   return 0xC0000005;
