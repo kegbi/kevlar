@@ -140,6 +140,7 @@ void Reset() {
     S.KstructAccesses.clear();
     S.MmCopyRecords.clear();
     S.Backend = {};
+    S.ReplayDirty = {};
 }
 
 std::string WideToUtf8(const std::wstring& W) {

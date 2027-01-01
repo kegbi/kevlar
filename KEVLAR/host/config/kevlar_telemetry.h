@@ -87,6 +87,15 @@ struct BackendTelemetry {
     uint64_t Switches = 0;
 };
 
+struct ReplayDirtyTelemetry {
+    uint64_t Checkpoints = 0;
+    uint64_t Restores = 0;
+    uint64_t PagesRestored = 0;
+    uint64_t BytesRestored = 0;
+    uint64_t ForkedPages = 0;
+    uint64_t TrackedPages = 0;
+};
+
 struct IoctlReplayRecord {
     std::string Op, OutputHeadHex, OutputFullHex;
     uint32_t IoctlCode = 0, Status = 0, OutputU32 = 0, ActionType = 0, Rights = 0;
@@ -157,6 +166,7 @@ struct State {
     std::unordered_map<KstructKey, KstructAccessRecord, KstructKeyHash, KstructKeyEq> KstructAccesses;
     std::vector<MmCopyRecord> MmCopyRecords;
     BackendTelemetry Backend;
+    ReplayDirtyTelemetry ReplayDirty;
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -200,6 +210,7 @@ void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size,
 void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAddr, uint64_t Size, uint64_t BytesTransferred, uint32_t Status, uint64_t CallerRva);
 void SetBackendInfo(const BackendTelemetry& Info);
 void IncrementBackendSwitches();
+void SetReplayDirtyStats(const ReplayDirtyTelemetry& Stats);
 
 namespace detail {
 std::string JsonEscape(const std::string& In);

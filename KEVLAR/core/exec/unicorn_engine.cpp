@@ -6,6 +6,7 @@
 #include <Logger/Logger.h>
 #include "core/exec/instruction_emulator.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/memory/dirty_page_tracker.h"
 #include "core/memory/guest_page_tables.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/diagnostics/diag_center.h"
@@ -531,6 +532,18 @@ uc_engine* UnicornEmu::CreateEngine(uint32_t TcgBufferSizeBytes) {
         InstallBatchExecutionHooks(Uc);
         if (!KevlarGlobal::WatchRvas.empty()) {
             ExecTrace::InstallWatchRvaHooks(Uc, KevlarGlobal::WatchRvas);
+        }
+        if (KevlarMem::GetActiveWriteHookTracker() != nullptr) {
+            static auto OnWorkerDirtyMemWrite = [](uc_engine*, uc_mem_type Type, uint64_t Address, int Size, int64_t, void*) {
+                if (Type == UC_MEM_WRITE && Size > 0) {
+                    if (auto* Tracker = KevlarMem::GetActiveWriteHookTracker()) {
+                        Tracker->OnPreWrite(Address, static_cast<uint64_t>(Size));
+                    }
+                }
+            };
+            using WriteHookFn = void(*)(uc_engine*, uc_mem_type, uint64_t, int, int64_t, void*);
+            static WriteHookFn WriteHookPtr = OnWorkerDirtyMemWrite;
+            uc_hook_add(Uc, &Hh, UC_HOOK_MEM_WRITE, (void*)WriteHookPtr, nullptr, 1, 0);
         }
     }
 

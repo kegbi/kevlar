@@ -1,6 +1,7 @@
 #include "include/unaligned_io.h"
 #include "host/config/kevlar_snapshot.h"
 #include "host/snapshot/kevlar_snapshot_internal.h"
+#include "host/snapshot/kevlar_replay_dirty.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include "host/config/mini_json.h"
@@ -154,11 +155,13 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
     uint32_t LastCtxSize = 0;
     uc_hook CtxMemHook = 0;
     auto TraceState = std::make_shared<detail::CtxMemTraceState>();
+    detail::ReplayDirtyState DirtyState;
     std::vector<uint8_t> DrvDataSnapshot;
     struct ReplayUserAlloc { uint64_t Addr = 0; uint64_t Size = 0; void* Host = nullptr; };
     std::vector<ReplayUserAlloc> ReplayUserAllocs;
 
     auto CleanupReplay = [&]() {
+        DirtyState.Cleanup(Uc);
         detail::g_DrvWriteWatch.Enabled = false;
         detail::SetActiveReplayTrace(nullptr);
         detail::RemoveReplayTraceHooks(Uc);
@@ -438,17 +441,21 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                     memset(ChildHost, 0, AllocSize);
                     if (!PatchBytes.empty()) memcpy(ChildHost, PatchBytes.data(), (PatchBytes.size() < AllocSize) ? PatchBytes.size() : AllocSize);
                 }
+                DirtyState.NotifyHostPreWrite(LastCtxUcAddr + Off, 8);
                 uc_mem_write(Uc, LastCtxUcAddr + Off, &ChildUc, 8);
                 Logger::Log("{GRN}[REPLAY] patch_ctx alloc: ctx+0x%llx -> child=0x%llx (sz=%u){RESET}\n", Off, ChildUc, AllocSize);
             } else if (!PatchBytes.empty() && Off + PatchBytes.size() <= LastCtxSize) {
+                DirtyState.NotifyHostPreWrite(LastCtxUcAddr + Off, PatchBytes.size());
                 uc_mem_write(Uc, LastCtxUcAddr + Off, PatchBytes.data(), PatchBytes.size());
                 Logger::Log("{GRN}[REPLAY] patch_ctx bytes: ctx+0x%llx (%zu B){RESET}\n", Off, PatchBytes.size());
             } else if (OpObj.Contains("u64") && Off + 8 <= LastCtxSize) {
                 uint64_t Val = OpObj.GetU64Or("u64", 0ULL);
+                DirtyState.NotifyHostPreWrite(LastCtxUcAddr + Off, 8);
                 uc_mem_write(Uc, LastCtxUcAddr + Off, &Val, 8);
                 Logger::Log("{GRN}[REPLAY] patch_ctx u64: ctx+0x%llx = 0x%llx{RESET}\n", Off, Val);
             } else if (OpObj.Contains("u32") && Off + 4 <= LastCtxSize) {
                 uint32_t Val = (uint32_t)OpObj.GetU64Or("u32", 0ULL);
+                DirtyState.NotifyHostPreWrite(LastCtxUcAddr + Off, 4);
                 uc_mem_write(Uc, LastCtxUcAddr + Off, &Val, 4);
                 Logger::Log("{GRN}[REPLAY] patch_ctx u32: ctx+0x%llx = 0x%x{RESET}\n", Off, Val);
             }
@@ -708,6 +715,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
         if (detail::TryHandleNetReplayOp(Uc, Op, OpObj, Freq)) continue;
         if (detail::TryHandleObReplayOp(Uc, Op, OpObj, Freq)) continue;
         if (detail::TryHandleSysReplayOp(Uc, Op, OpObj, Freq)) continue;
+        if (detail::TryHandleDirtyReplayOp(Uc, Op, OpObj, Freq, DirtyState)) continue;
 
         if (Op == "patch_drv") {
             uint64_t Rva = OpObj.GetU64Or("rva", 0ULL);
@@ -721,25 +729,31 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
                     memset(ChildHost, 0, AllocSize);
                     if (!PatchBytes.empty()) memcpy(ChildHost, PatchBytes.data(), (PatchBytes.size() < AllocSize) ? PatchBytes.size() : AllocSize);
                 }
+                DirtyState.NotifyHostPreWrite(TargetUc, 8);
                 uc_mem_write(Uc, TargetUc, &ChildUc, 8);
                 Logger::Log("{GRN}[REPLAY] patch_drv alloc: drv+0x%llx -> child=0x%llx (sz=%u){RESET}\n", Rva, ChildUc, AllocSize);
             } else if (!PatchBytes.empty()) {
+                DirtyState.NotifyHostPreWrite(TargetUc, PatchBytes.size());
                 uc_mem_write(Uc, TargetUc, PatchBytes.data(), PatchBytes.size());
                 Logger::Log("{GRN}[REPLAY] patch_drv bytes: drv+0x%llx (%zu B){RESET}\n", Rva, PatchBytes.size());
             } else if (OpObj.Contains("u64")) {
                 uint64_t Val = OpObj.GetU64Or("u64", 0ULL);
+                DirtyState.NotifyHostPreWrite(TargetUc, 8);
                 uc_mem_write(Uc, TargetUc, &Val, 8);
                 Logger::Log("{GRN}[REPLAY] patch_drv u64: drv+0x%llx = 0x%llx{RESET}\n", Rva, Val);
             } else if (OpObj.Contains("u32")) {
                 uint32_t Val = (uint32_t)OpObj.GetU64Or("u32", 0ULL);
+                DirtyState.NotifyHostPreWrite(TargetUc, 4);
                 uc_mem_write(Uc, TargetUc, &Val, 4);
                 Logger::Log("{GRN}[REPLAY] patch_drv u32: drv+0x%llx = 0x%x{RESET}\n", Rva, Val);
             } else if (OpObj.Contains("u16")) {
                 uint16_t Val = (uint16_t)OpObj.GetU64Or("u16", 0ULL);
+                DirtyState.NotifyHostPreWrite(TargetUc, 2);
                 uc_mem_write(Uc, TargetUc, &Val, 2);
                 Logger::Log("{GRN}[REPLAY] patch_drv u16: drv+0x%llx = 0x%x{RESET}\n", Rva, Val);
             } else if (OpObj.Contains("u8")) {
                 uint8_t Val = (uint8_t)OpObj.GetU64Or("u8", 0ULL);
+                DirtyState.NotifyHostPreWrite(TargetUc, 1);
                 uc_mem_write(Uc, TargetUc, &Val, 1);
                 Logger::Log("{GRN}[REPLAY] patch_drv u8: drv+0x%llx = 0x%x{RESET}\n", Rva, Val);
             }
@@ -925,6 +939,7 @@ bool ReplayIoctlScript(uc_engine* Uc, const std::string& JsonPath) {
             }
         }
         KevlarTelemetry::RecordIoctlReplay(Rec);
+        detail::MaybeAutoResetAfterOp(Uc, Op, DirtyState);
     }
 
     CleanupReplay();

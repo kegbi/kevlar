@@ -107,6 +107,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/loader/os_layout.cpp
     KEVLAR/core/memory/unicorn_memory.cpp
     KEVLAR/core/memory/unicorn_memory_prot.cpp
+    KEVLAR/core/memory/dirty_page_tracker.cpp
     KEVLAR/core/memory/guest_page_tables.cpp
     KEVLAR/core/memory/guest_page_tables_huge.cpp
     KEVLAR/core/memory/guest_pfn_database.cpp
@@ -222,6 +223,7 @@ set(KEVLAR_SOURCES
     KEVLAR/host/snapshot/kevlar_replay_net.cpp
     KEVLAR/host/snapshot/kevlar_replay_ob.cpp
     KEVLAR/host/snapshot/kevlar_replay_sys.cpp
+    KEVLAR/host/snapshot/kevlar_replay_dirty.cpp
     KEVLAR/host/telemetry/kevlar_telemetry.cpp
     KEVLAR/host/telemetry/kevlar_telemetry_ext.cpp
     KEVLAR/host/providers/provider.cpp
@@ -344,6 +346,7 @@ endif()
 add_executable(kevlar_cpp_unit_tests
     tests/cpp/test_kevlar_unit.cpp
     KEVLAR/core/exec/whp_dynload.cpp
+    KEVLAR/core/memory/dirty_page_tracker.cpp
     KEVLAR/host/config/mini_json.cpp
     KEVLAR/core/io/ioctl_framing_xxtea.cpp
     KEVLAR/core/runtime/subsystem_registry.cpp

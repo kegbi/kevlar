@@ -49,6 +49,12 @@ void IncrementBackendSwitches() {
     S.Backend.Switches++;
 }
 
+void SetReplayDirtyStats(const ReplayDirtyTelemetry& Stats) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.ReplayDirty = Stats;
+}
+
 namespace detail {
 
 void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
@@ -90,6 +96,16 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
     Out << "    \"fast_tcg\": " << (S.Backend.FastTcg ? "true" : "false") << ",\n";
     Out << "    \"switches\": " << S.Backend.Switches << "\n";
     Out << "  }";
+    if (S.ReplayDirty.Checkpoints > 0) {
+        Out << ",\n  \"replay_dirty_reset\": {\n";
+        Out << "    \"checkpoints\": " << S.ReplayDirty.Checkpoints << ",\n";
+        Out << "    \"restores\": " << S.ReplayDirty.Restores << ",\n";
+        Out << "    \"pages_restored\": " << S.ReplayDirty.PagesRestored << ",\n";
+        Out << "    \"bytes_restored\": " << S.ReplayDirty.BytesRestored << ",\n";
+        Out << "    \"forked_pages\": " << S.ReplayDirty.ForkedPages << ",\n";
+        Out << "    \"tracked_pages\": " << S.ReplayDirty.TrackedPages << "\n";
+        Out << "  }";
+    }
 }
 
 } // namespace detail

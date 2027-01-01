@@ -4,6 +4,7 @@
 #include "core/exec/instruction_emulator.h"
 #include "core/exception/seh_dispatch.h"
 #include "core/memory/unicorn_memory.h"
+#include "core/memory/dirty_page_tracker.h"
 #include "core/memory/guest_page_tables.h"
 #include "core/process/unicorn_threading.h"
 #include "core/debug/gdb_stub.h"
@@ -359,6 +360,18 @@ UnicornEmu::GuestCallbackSession::GuestCallbackSession(
         std::lock_guard<std::mutex> G(gTransientEnginesMu);
         gActiveTransientEngines[CallUc] = GetCurrentThreadId();
     }
+    if (KevlarMem::GetActiveWriteHookTracker() != nullptr) {
+        static auto OnSessionDirtyMemWrite = [](uc_engine*, uc_mem_type Type, uint64_t Address, int Size, int64_t, void*) {
+            if (Type == UC_MEM_WRITE && Size > 0) {
+                if (auto* Tracker = KevlarMem::GetActiveWriteHookTracker()) {
+                    Tracker->OnPreWrite(Address, static_cast<uint64_t>(Size));
+                }
+            }
+        };
+        using WriteHookFn = void(*)(uc_engine*, uc_mem_type, uint64_t, int, int64_t, void*);
+        static WriteHookFn WriteHookPtr = OnSessionDirtyMemWrite;
+        uc_hook_add(CallUc, &DirtyWriteHook, UC_HOOK_MEM_WRITE, (void*)WriteHookPtr, nullptr, 1, 0);
+    }
 }
 
 uint8_t UnicornEmu::GuestCallbackSession::GetExitIrql() const {
@@ -528,6 +541,10 @@ UnicornEmu::GuestCallbackSession::~GuestCallbackSession() {
     {
         std::lock_guard<std::mutex> G(gTransientEnginesMu);
         gActiveTransientEngines.erase(CallUc);
+    }
+    if (DirtyWriteHook != 0) {
+        uc_hook_del(CallUc, DirtyWriteHook);
+        DirtyWriteHook = 0;
     }
     if (DrSyncEngine) {
         for (int I = 0; I < 8; ++I) {

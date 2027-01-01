@@ -600,6 +600,12 @@
     <ClCompile Include="host\snapshot\kevlar_replay_sys.cpp">
       <Filter>host\snapshot</Filter>
     </ClCompile>
+    <ClCompile Include="host\snapshot\kevlar_replay_dirty.cpp">
+      <Filter>host\snapshot</Filter>
+    </ClCompile>
+    <ClCompile Include="core\memory\dirty_page_tracker.cpp">
+      <Filter>core\memory</Filter>
+    </ClCompile>
     <ClCompile Include="host\telemetry\kevlar_telemetry.cpp">
       <Filter>host\telemetry</Filter>
     </ClCompile>
@@ -988,6 +994,12 @@
     </ClInclude>
     <ClInclude Include="host\snapshot\kevlar_snapshot_internal.h">
       <Filter>host\snapshot</Filter>
+    </ClInclude>
+    <ClInclude Include="host\snapshot\kevlar_replay_dirty.h">
+      <Filter>host\snapshot</Filter>
+    </ClInclude>
+    <ClInclude Include="core\memory\dirty_page_tracker.h">
+      <Filter>core\memory</Filter>
     </ClInclude>
     <ClInclude Include="host\providers\provider.h">
       <Filter>host\providers</Filter>

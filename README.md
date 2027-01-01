@@ -135,7 +135,7 @@ KEVLAR.exe <driver.sys> [options]
 | `--save-snapshot-on-symlink <dir>` | Save live snapshot when `IoCreateSymbolicLink` is invoked |
 | `--load-snapshot <dir>` | Restore snapshot instead of running `DriverEntry` |
 | `--resume-snapshot` | Continue execution from restored snapshot RIP |
-| `--replay-ioctl <json>` | Dispatch scripted IRP, minifilter, WFP, WDF, notify, and context ops |
+| `--replay-ioctl <json>` | Dispatch scripted IRP, minifilter, WFP, WDF, notify, context, and dirty-page reset ops (`checkpoint_state`, `restore_state`, `dirty_page_stats`) |
 | `--watch-drv-writes <lo>:<hi>` | Watch driver state writes within explicit hex/dec RVA range (`hi > lo`) |
 | `--test-unload` | Invoke `DriverObject->DriverUnload` after `DriverEntry` / replay |
 | `--fast-tcg` | Skip global `UC_HOOK_BLOCK` to enable TCG block chaining |

@@ -1,6 +1,7 @@
 #include "host/config/mini_json.h"
 #include "core/exec/cpu_backend.h"
 #include "core/exec/whp_dynload.h"
+#include "core/memory/dirty_page_tracker.h"
 #include "core/io/ioctl_framing_xxtea.h"
 #include "core/runtime/subsystem_registry.h"
 #include <PEMapper/pefile.h>
@@ -440,6 +441,65 @@ void TestGuestCpuStateAndBackendContract() {
     CHECK(Diffs.size() == 5);
 }
 
+void TestDirtyPageTrackerAndForkCache() {
+    using namespace KevlarMem;
+
+    std::vector<uint8_t> SpanA(16 * kDirtyPageSize, 0x11u);
+    std::vector<uint8_t> SpanB(4 * kDirtyPageSize, 0x22u);
+    const uint64_t BaseA = 0xFFFFF80100000000ULL;
+    const uint64_t BaseB = 0xFFFFB00000000000ULL;
+
+    DirtyPageTracker T;
+    CHECK(T.AddSpan(BaseA, SpanA.size(), SpanA.data(), /*IsExecutable=*/true));
+    CHECK(T.AddSpan(BaseB, SpanB.size(), SpanB.data(), /*IsExecutable=*/false));
+    CHECK(!T.AddSpan(BaseA + kDirtyPageSize, kDirtyPageSize, SpanA.data(), false)); // overlap rejected
+    CHECK(T.GetTrackedPageCount() == 20);
+    CHECK(T.GetDirtyPageCount() == 0);
+
+    // Pre-write fork-on-first-write across two pages (including repeated writes).
+    T.OnPreWrite(BaseA + 0x100, 16);
+    std::memset(SpanA.data() + 0x100, 0xAA, 16);
+    T.OnPreWrite(BaseA + 0x200, 8); // same page -> no double-count
+    std::memset(SpanA.data() + 0x200, 0xBB, 8);
+    T.OnPreWrite(BaseB + kDirtyPageSize + 0x10, 4);
+    std::memset(SpanB.data() + kDirtyPageSize + 0x10, 0xCC, 4);
+
+    CHECK(T.GetDirtyPageCount() == 2);
+    bool TouchedExec = false;
+    CHECK(T.RestoreDirtyPages(&TouchedExec) == 2);
+    CHECK(TouchedExec);
+    CHECK(T.GetDirtyPageCount() == 0);
+    CHECK(SpanA[0x100] == 0x11u && SpanA[0x200] == 0x11u);
+    CHECK(SpanB[kDirtyPageSize + 0x10] == 0x22u);
+
+    // Ram_t-style ForkCleanPage override survives multiple restore cycles.
+    std::vector<uint8_t> ForkPage(kDirtyPageSize, 0xCCu);
+    CHECK(T.ForkCleanPage(BaseA + kDirtyPageSize, ForkPage.data()));
+    T.OnPreWrite(BaseA + kDirtyPageSize + 4, 8);
+    std::memset(SpanA.data() + kDirtyPageSize + 4, 0x90, 8);
+    CHECK(T.RestoreDirtyPages() == 1);
+    CHECK(SpanA[kDirtyPageSize + 4] == 0xCCu);
+    T.OnPreWrite(BaseA + kDirtyPageSize + 4, 8);
+    std::memset(SpanA.data() + kDirtyPageSize + 4, 0x55, 8);
+    CHECK(T.RestoreDirtyPages() == 1);
+    CHECK(SpanA[kDirtyPageSize + 4] == 0xCCu);
+    CHECK(T.RemoveForkedPage(BaseA + kDirtyPageSize));
+
+    // Eager baseline + post-write mark mode (for WHP dirty bitmap / RX->RWX fallback).
+    DirtyPageTracker Post;
+    std::vector<uint8_t> SpanC(4 * kDirtyPageSize, 0x33u);
+    const uint64_t BaseC = 0x0000000010000000ULL;
+    CHECK(Post.AddSpan(BaseC, SpanC.size(), SpanC.data(), /*IsExecutable=*/false));
+    CHECK(Post.CaptureEagerBaseline());
+    SpanC[2 * kDirtyPageSize + 7] = 0xFEu;
+    CHECK(Post.MarkDirtyPostWrite(BaseC + 2 * kDirtyPageSize));
+    CHECK(!Post.MarkDirtyPostWrite(0x99999000ULL));
+    TouchedExec = true;
+    CHECK(Post.RestoreDirtyPages(&TouchedExec) == 1);
+    CHECK(!TouchedExec);
+    CHECK(SpanC[2 * kDirtyPageSize + 7] == 0x33u);
+}
+
 } // namespace
 
 int main() {
@@ -453,8 +513,9 @@ int main() {
     TestUnalignedIo();
     TestWhpDynLoadAndBackendPolicy();
     TestGuestCpuStateAndBackendContract();
+    TestDirtyPageTrackerAndForkCache();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 10 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 11 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

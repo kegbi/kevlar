@@ -278,6 +278,7 @@ private:
     uint64_t SeenProtEpoch = 0;
     uint64_t SeenCr3Epoch = 0;
     uint8_t EffectiveIrql = 0;
+    uc_hook DirtyWriteHook = 0;
 };
 
 bool InvokeGuestFunction(
