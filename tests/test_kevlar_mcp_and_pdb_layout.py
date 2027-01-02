@@ -94,7 +94,7 @@ class TestKevlarMcpAndPdbLayout(unittest.TestCase):
                 ):
                     self.assertIn(expected, names)
                 rd_props = tools_by_name["run_driver"]["inputSchema"]["properties"]
-                for prop in ("backend", "whp_insn_traps", "host_cpuid", "whp_cov_out"):
+                for prop in ("backend", "whp_nested", "whp_insn_traps", "host_cpuid", "whp_cov_out"):
                     self.assertIn(prop, rd_props)
 
                 def call_tool(req_id: int, name: str, args: dict) -> dict:

@@ -1,6 +1,6 @@
 ---
 name: kevlar-driver-emulation
-description: Emulate x64 Windows kernel drivers (.sys) offline in user-mode with KEVLAR (WHP default with automatic Unicorn 2 fallback + Zydis) for API, IRP/IOCTL, WDF, FltMgr, NDIS/WFP, CPUID/MSR, and SEH analysis.
+description: Emulate x64 Windows kernel drivers (.sys) offline in user-mode with KEVLAR (WHP + default-on AMD Nested SVM, Unicorn 2 fallback + Zydis) for API, IRP/IOCTL, WDF, FltMgr, NDIS/WFP, CPUID/MSR, and SEH analysis.
 ---
 
 # KEVLAR Kernel Driver Emulation
@@ -11,7 +11,7 @@ Use KEVLAR alongside static reverse-engineering tools (IDA, Ghidra) and live deb
 
 - **Static RE tools (IDA / Ghidra)**: Best for `.text` structure, cross-references, and decompilation of unpacked code.
 - **Live debuggers (x64dbg / WinDbg)**: Best when you need real host/VM kernel or user-mode runtime behavior.
-- **KEVLAR (`KEVLAR.exe`)**: Best for safe user-mode tracing of `DriverEntry`, worker threads, dynamically resolved imports, IRP/IOCTL handling, KMDF/WDF queues, FltMgr callbacks and communication ports, `Cm*` registry callbacks, NDIS/WFP/WSK, CPUID/RDMSR/RDTSC/firmware probes, and multi-frame x64 SEH dispatch. Uses a dual-backend architecture: dynamically loaded Windows Hypervisor Platform (**WHP**, default `--backend auto`, zero static link, multi-vCPU hardware execution & hardware-atomic `KeIpiGenericCall`) with automatic **Unicorn 2** fallback + **Zydis**. Operates directly via CLI, JSON summaries, GDB RSP, or the bundled zero-dependency stdio MCP server (`mcp/kevlar_mcp`).
+- **KEVLAR (`KEVLAR.exe`)**: Best for safe user-mode tracing of `DriverEntry`, worker threads, dynamically resolved imports, IRP/IOCTL handling, KMDF/WDF queues, FltMgr callbacks and communication ports, `Cm*` registry callbacks, NDIS/WFP/WSK, CPUID/RDMSR/RDTSC/firmware probes, and multi-frame x64 SEH dispatch. Uses a dual-backend architecture: dynamically loaded Windows Hypervisor Platform (**WHP**, default `--backend auto`, zero static link, multi-vCPU hardware execution & hardware-atomic `KeIpiGenericCall`) with **default-on AMD Nested SVM (`--whp-nested auto`)** when supported for zero-patch hardware MSR/CR3/INVLPG/CR8 interception, plus automatic flat WHP fallback (Intel/non-nested hosts) and **Unicorn 2** fallback + **Zydis**. Operates directly via CLI, JSON summaries, GDB RSP, or the bundled zero-dependency stdio MCP server (`mcp/kevlar_mcp`).
 
 ## Build & Test
 
@@ -43,8 +43,8 @@ KEVLAR.exe <path-to-driver.sys> [options]
 
 **Execution, Backend & Telemetry:**
 - `--backend <auto|unicorn|whp>` — Select CPU backend (`auto` default: WHP when available with automatic Unicorn 2 handoff; `unicorn` forces Unicorn 2; `whp` requires WHP and fails fast if unavailable).
-- `--whp-check` — Probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable).
-- `--whp-nested <auto|on|off>` — AMD Nested SVM L1 trampoline mode on WHP (`auto` default: enables full hardware MSR/CR3/INVLPG/CR8 interception with zero driver byte-patching when supported; falls back cleanly to flat WHP otherwise).
+- `--whp-check` — Probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable); reports `supports_local_apic_emulation`, `supports_nested_virt`, `supports_nested_svm`, `nested_svm_smoke_ok`, and `nested_svm_smoke_hr`.
+- `--whp-nested <auto|on|off>` — AMD Nested SVM L1 trampoline mode on WHP (`auto` default: enabled automatically whenever supported for full hardware MSR/CR3/INVLPG/CR8 interception with zero `0xCC` patching on packed or dynamic code, APC `CR8` staying on WHP with `switches == 0`, hidden `EFER.SVME`, and SVM `#UD`; falls back cleanly to flat WHP on Intel/non-nested hosts; `on` fails fast if unsupported; `off` forces flat WHP).
 - `--whp-insn-traps <auto|on|off>` — WHP `0xCC` instruction-trap policy (`auto` default: skipped automatically under Nested SVM; on flat WHP skips high-entropy/packed/RWX executable sections).
 - `--fast-tcg` / `--no-fast-tcg` — Enable or disable QEMU TCG block chaining on Unicorn.
 - `--host-step-simd` — Opt in to native host CPU stepping for unhandled SIMD/BMI/FMA opcodes on Unicorn.
@@ -54,7 +54,7 @@ KEVLAR.exe <path-to-driver.sys> [options]
 - `--pdb-cache <dir>` — Custom local PDB cache directory.
 - `--batch` — Non-interactive exit without pausing.
 - `--out-dir <dir>` — Redirect `kevlar.log`, `threads/`, `vfs/`, `vreg/`, and `modreads.tsv` into an isolated directory.
-- `--summary-json <path>` (`--json-report <path>`) — Emit structured JSON telemetry (APIs, stubs, CPUID/RDMSR probes, devices, callbacks, replay outputs, instruction/block counts, SEH count, stop reason, `driver_entry_elapsed_seconds`, and `backend.{requested,active,whp_available,switches,whp_init_seconds,whp_exits}`).
+- `--summary-json <path>` (`--json-report <path>`) — Emit structured JSON telemetry (APIs, stubs, CPUID/RDMSR probes, devices, callbacks, replay outputs, instruction/block counts, SEH count, stop reason, `driver_entry_elapsed_seconds`, and `backend.{requested,active,whp_available,whp_nested_svm,switches,whp_init_seconds,whp_exits}` incl. `nested_cr3`/`nested_invlpg`/`nested_cr8`/`nested_vmexit_other`).
 - `--max-seconds <N>` / `--max-insns <N>` — Bound emulation wall time or instruction count.
 - `--profile <path>` — Apply RFC-8259 JSON hardware/CPUID/SMBIOS/OS version profile (defaults hermetically to `10.0.26100`).
 - `--timing-model <path>` — Apply calibrated CPUID/RDTSC timing model JSON.
@@ -63,6 +63,8 @@ KEVLAR.exe <path-to-driver.sys> [options]
 - `--host-proc-name <name>` / `--host-proc-path <nt_path>` — Customize synthetic calling process metadata.
 
 > **Backend selection note:** Fine-grained Unicorn-only hooks (`--diag`, `--modreads`, `--bb-ring`, `--trace`, `--check`, `--afl-bitmap`, `--coverage-out`, `--profile-kstruct`, `--watch-rva`, `--stop-rva`, `--gdb`, `--max-insns`) automatically fall back to Unicorn under `--backend auto`. Use `--whp-cov-*` for native-speed one-shot coverage on WHP.
+>
+> **Nested SVM note:** Default `--backend auto` + `--whp-nested auto` turns on AMD Nested SVM automatically on supported hosts (zero `0xCC` patching on packed/high-entropy/RWX images and dynamic `NonPagedPool` code, `~60–75 ms` one-time partition init delta with `0%` pure compute overhead vs flat WHP, `~4.8 µs` per CR8-changing fast-path API via `VMCB.VTpr` reload, inline `MOV CR8` native unless an APC is pending). Intel VT-x/VMX hosts are not implemented and transparently fall back to flat WHP.
 
 **Debugging, Snapshots & Replay:**
 - `--gdb <port>` — Start x86-64 GDB Remote Serial Protocol server on `127.0.0.1:<port>` (`vCont`, watchpoints, `monitor help`, `monitor info modules`, `monitor cr3`, `monitor irql`, `monitor threads`, `monitor devices`, `monitor va2pa <va>`).
