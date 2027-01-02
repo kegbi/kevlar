@@ -1,5 +1,6 @@
 #include "core/exec/whp_exit_dispatch.h"
 
+#include "core/diagnostics/exec_trace.h"
 #include "core/exec/whp_backend.h"
 #include "core/exec/whp_coverage.h"
 #include "core/exec/whp_exit_fastpath.h"
@@ -712,14 +713,53 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
         }
     }
 
+    // Stealth hardware DR0..DR3 breakpoints for --watch-rva and --stop-rva.
+    if (Vec == 1 && B.HasHostDrSlots()) {
+        uint64_t Dr6 = 0;
+        if (B.GetVpU64(WHvX64RegisterDr6, Dr6)) {
+            WhpBackend::HostDrSlot Slot{};
+            if (B.MatchHostDrSlot(Rip, Dr6, Slot)) {
+                if (Slot.IsWatch) {
+                    static constexpr WHV_REGISTER_NAME kWNames[7] = {
+                        WHvX64RegisterRax, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRbx,
+                        WHvX64RegisterRsp, WHvX64RegisterR8,  WHvX64RegisterR9,
+                    };
+                    WHV_REGISTER_VALUE WV[7]{};
+                    B.GetVpRegs(kWNames, 7, WV);
+                    ExecTrace::RecordWatchRvaHitFromRegs(
+                        Slot.Rva, Rip, WV[0].Reg64, WV[1].Reg64, WV[2].Reg64,
+                        WV[3].Reg64, WV[4].Reg64, WV[5].Reg64, WV[6].Reg64);
+                }
+                if (Slot.IsStop) {
+                    Logger::Log("{YEL}[STOP-RVA] hit rva=0x%llx addr=0x%llx{RESET}\n",
+                        (unsigned long long)Slot.Rva, (unsigned long long)Rip);
+                    KevlarGlobal::SetStopReason("stop_rva");
+                    KevlarGlobal::StopRequested = true;
+                    OutStop = MakeResult(RunExitReason::Stopped, Rip, 0, "stop_rva");
+                    return true;
+                }
+                // Watch-only hit: clear DR6 B0..B3 and set RFLAGS.RF=1 to step past this instruction.
+                WHV_REGISTER_NAME RNames[2] = { WHvX64RegisterDr6, WHvX64RegisterRflags };
+                WHV_REGISTER_VALUE RV[2]{};
+                RV[0].Reg64 = 0xFFFF0FF0ULL;
+                RV[1].Reg64 = Ex.VpContext.Rflags | 0x10000ULL | 0x2ULL;
+                B.SetVpRegs(RNames, 2, RV);
+                return false;
+            }
+        }
+    }
+
     // One-shot WHP coverage INT3 (#BP): restore original byte and re-execute transparently.
     // Genuine guest INT3 instructions not registered in WhpNodeCoverage fall through to SEH.
     if (Vec == 3 && WhpNodeCoverage::Instance().IsArmed()) {
-        if (WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip)) {
+        bool ReleasedNptPage = false;
+        if (WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip, nullptr, &ReleasedNptPage)) {
+            if (ReleasedNptPage) B.FlushTlb();
             B.SetVpU64(WHvX64RegisterRip, Rip);
             return false;
         }
-        if (Rip > 0 && WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip - 1)) {
+        if (Rip > 0 && WhpNodeCoverage::Instance().TryHandleBreakpoint(Rip - 1, nullptr, &ReleasedNptPage)) {
+            if (ReleasedNptPage) B.FlushTlb();
             B.SetVpU64(WHvX64RegisterRip, Rip - 1);
             return false;
         }
@@ -910,11 +950,123 @@ bool HandleNestedSvmExit(WhpBackend& B, RunSliceResult& OutStop) {
     const uint64_t Rflags = Vmcb->Rflags;
     const uint64_t NRipLen = (Vmcb->NRip > Rip) ? (Vmcb->NRip - Rip) : 0ULL;
 
+    if (ExitCode >= kSvmExitReadDr0 && ExitCode <= kSvmExitReadDr7) {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedDr);
+        const uint8_t DrIdx = static_cast<uint8_t>(ExitCode - kSvmExitReadDr0);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, false, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_dr_read_decode_failed");
+            return true;
+        }
+        B.SetGuestU64(SvmGprIndexToWhpReg(GprIdx), B.GetGuestDr(DrIdx));
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    if (ExitCode >= kSvmExitWriteDr0 && ExitCode <= kSvmExitWriteDr7) {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedDr);
+        const uint8_t DrIdx = static_cast<uint8_t>(ExitCode - kSvmExitWriteDr0);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, true, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_dr_write_decode_failed");
+            return true;
+        }
+        uint64_t NewVal = 0;
+        (void)B.GetGuestU64(SvmGprIndexToWhpReg(GprIdx), NewVal);
+        B.SetGuestDr(DrIdx, NewVal);
+        if (uc_engine* Uc = B.GetShadowUc()) {
+            static constexpr int kDrUcMap[8] = {
+                UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3,
+                UC_X86_REG_DR4, UC_X86_REG_DR5, UC_X86_REG_DR6, UC_X86_REG_DR7
+            };
+            uint64_t ShadowVal = B.GetGuestDr(DrIdx);
+            uc_reg_write(Uc, kDrUcMap[DrIdx], &ShadowVal);
+        }
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+
     switch (ExitCode) {
     case kSvmExitMsr: {
         KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Msr);
         const bool IsWrite = (Vmcb->ExitInfo1 & 1ULL) != 0ULL;
         return HandleMsrCommon(B, IsWrite, Rip, NRipLen ? NRipLen : 2ULL, Rflags, OutStop);
+    }
+    case kSvmExitReadCr0: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr0Cr4);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, false, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr0_read_decode_failed");
+            return true;
+        }
+        B.SetGuestU64(SvmGprIndexToWhpReg(GprIdx), B.GetLogicalCr0());
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitWriteCr0: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr0Cr4);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, true, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr0_write_decode_failed");
+            return true;
+        }
+        uint64_t NewCr0 = 0;
+        if (B.GetGuestU64(SvmGprIndexToWhpReg(GprIdx), NewCr0)) {
+            B.SetLogicalCr0(NewCr0);
+            Vmcb->Cr0 = (NewCr0 | 0x80000001ULL); // Preserve PE|PG; allow WP/TS toggles
+            if (uc_engine* Uc = B.GetShadowUc()) {
+                uc_reg_write(Uc, UC_X86_REG_CR0, &NewCr0);
+            }
+        }
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitReadCr4: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr0Cr4);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, false, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr4_read_decode_failed");
+            return true;
+        }
+        B.SetGuestU64(SvmGprIndexToWhpReg(GprIdx), B.GetLogicalCr4());
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitWriteCr4: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr0Cr4);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, true, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr4_write_decode_failed");
+            return true;
+        }
+        uint64_t NewCr4 = 0;
+        if (B.GetGuestU64(SvmGprIndexToWhpReg(GprIdx), NewCr4)) {
+            const uint64_t OldCr4 = B.GetLogicalCr4();
+            B.SetLogicalCr4(NewCr4);
+            Vmcb->Cr4 = B.SanitizeCr4Public(NewCr4);
+            if (((OldCr4 ^ NewCr4) & ((1ULL << 7) | (1ULL << 17))) != 0ULL) {
+                Vmcb->TlbControl = 1u; // Flush TLB on PGE or PCIDE change
+            }
+            if (uc_engine* Uc = B.GetShadowUc()) {
+                uc_reg_write(Uc, UC_X86_REG_CR4, &NewCr4);
+            }
+        }
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitNpf: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedNpf);
+        const NpfAction Act = WhpSharedPartition::Instance().GetNestedNpt().HandleNpf(
+            Vmcb->ExitInfo2, Vmcb->ExitInfo1, Vmcb);
+        if (Act == NpfAction::ResumedSplitExec) {
+            return false;
+        }
+        if (Act == NpfAction::BounceWriteWatch) {
+            bool Handled = false;
+            const bool Stop = WhpExitFastpath::TryBounceStepOnShadowUc(B, Rip, /*IsRepIo=*/false, Handled, OutStop);
+            if (Handled) return Stop;
+        }
+        OutStop = SwitchOrError(B, Rip, RunExitReason::MemoryFault, static_cast<uint32_t>(Vmcb->ExitInfo1), "svm_npf_unhandled");
+        return true;
     }
     case kSvmExitReadCr3: {
         KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr3);

@@ -202,18 +202,24 @@ void WhpNestedSvmManager::Shutdown(const WhpDynLoad::WhpApi* Api, WHV_PARTITION_
     VpColdInitMask_.store(0u, std::memory_order_release);
 }
 
-void WhpNestedSvmManager::ResetVmcbDefaults(SvmVmcb* Vmcb) noexcept {
+void WhpNestedSvmManager::ResetVmcbDefaults(SvmVmcb* Vmcb, uint64_t NCr3Gpa) noexcept {
     if (!Vmcb) return;
     std::memset(Vmcb, 0, sizeof(*Vmcb));
     Vmcb->InterceptCr = kSvmDefaultInterceptCr;
-    Vmcb->InterceptDr = 0u;
+    Vmcb->InterceptDr = kSvmDefaultInterceptDr;
     Vmcb->InterceptExceptions = 0u;
     Vmcb->InterceptMisc1 = kSvmDefaultInterceptMisc1;
     Vmcb->InterceptMisc2 = kSvmDefaultInterceptMisc2;
     Vmcb->MsrpmBasePa = kWhpNestedSvmBaseGpa + kWhpNestedMsrpmOffset;
     Vmcb->GuestAsid = 1u;
     Vmcb->TlbControl = 1u;
-    Vmcb->NpEnable = 0ULL;
+    if (NCr3Gpa != 0ULL) {
+        Vmcb->NpEnable = 1ULL;
+        Vmcb->NCr3 = NCr3Gpa;
+    } else {
+        Vmcb->NpEnable = 0ULL;
+        Vmcb->NCr3 = 0ULL;
+    }
     Vmcb->VmcbClean = 0u;
     Vmcb->Cpl = 0u;
     Vmcb->Efer = kSvmBaseEferMask;

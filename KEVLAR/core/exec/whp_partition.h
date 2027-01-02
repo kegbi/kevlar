@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/exec/whp_dynload.h"
+#include "core/exec/whp_nested_npt.h"
 #include "core/exec/whp_nested_svm.h"
 #include "core/exec/whp_page_tables.h"
 #include "core/memory/dirty_page_tracker.h"
@@ -48,7 +49,11 @@ public:
     const WhpGpaPageTableManager& GetPtMgr() const noexcept { return PtMgr_; }
     WhpNestedSvmManager& GetNestedSvm() noexcept { return NestedSvm_; }
     const WhpNestedSvmManager& GetNestedSvm() const noexcept { return NestedSvm_; }
+    WhpNestedNptManager& GetNestedNpt() noexcept { return NestedNpt_; }
+    const WhpNestedNptManager& GetNestedNpt() const noexcept { return NestedNpt_; }
     bool IsNestedSvmActive() const noexcept { return NestedSvmActive_; }
+    bool IsNestedNptActive() const noexcept { return NestedNptActive_; }
+    void SyncNestedNptHooks();
     bool EnsureVpColdInitialized(uint32_t VpIndex);
     uint32_t GetVpCount() const noexcept { return VpCount_; }
     bool UseHwDirtyTracking() const noexcept { return UseHwDirtyTracking_; }
@@ -86,9 +91,12 @@ private:
     bool SupportsRdtscExit_ = false;
     bool SupportsLbr_ = false;
     bool NestedSvmActive_ = false;
+    bool NestedNptActive_ = false;
+    std::atomic<bool> NptHooksSynced_{ false };
     std::atomic<uint64_t> TlbEpoch_{ 0 };
     WhpGpaPageTableManager PtMgr_;
     WhpNestedSvmManager NestedSvm_;
+    WhpNestedNptManager NestedNpt_;
 };
 
 } // namespace KevlarBackend

@@ -33,9 +33,17 @@ inline constexpr uint64_t kL1TrampLoopOff          = 30ULL; // mov eax, <VmcbGpa
 inline constexpr uint64_t kL1TrampVmexitTrapOff    = 38ULL; // out 0xE9, al after every VMRUN exit
 
 // AMD SVM VMEXIT codes (AMD APM Vol 2 Appendix C).
+inline constexpr uint64_t kSvmExitReadCr0          = 0x00ULL;
 inline constexpr uint64_t kSvmExitReadCr3          = 0x03ULL;
+inline constexpr uint64_t kSvmExitReadCr4          = 0x04ULL;
+inline constexpr uint64_t kSvmExitWriteCr0         = 0x10ULL;
 inline constexpr uint64_t kSvmExitWriteCr3         = 0x13ULL;
+inline constexpr uint64_t kSvmExitWriteCr4         = 0x14ULL;
 inline constexpr uint64_t kSvmExitWriteCr8         = 0x18ULL;
+inline constexpr uint64_t kSvmExitReadDr0          = 0x20ULL;
+inline constexpr uint64_t kSvmExitReadDr7          = 0x27ULL;
+inline constexpr uint64_t kSvmExitWriteDr0         = 0x30ULL;
+inline constexpr uint64_t kSvmExitWriteDr7         = 0x37ULL;
 inline constexpr uint64_t kSvmExitHlt              = 0x78ULL;
 inline constexpr uint64_t kSvmExitInvlpg           = 0x79ULL;
 inline constexpr uint64_t kSvmExitInvlpga          = 0x7AULL;
@@ -47,13 +55,21 @@ inline constexpr uint64_t kSvmExitVmsave           = 0x83ULL;
 inline constexpr uint64_t kSvmExitStgi             = 0x84ULL;
 inline constexpr uint64_t kSvmExitClgi             = 0x85ULL;
 inline constexpr uint64_t kSvmExitSkinit           = 0x86ULL;
+inline constexpr uint64_t kSvmExitNpf              = 0x400ULL;
 inline constexpr uint64_t kSvmExitInvalid          = 0xFFFFFFFFFFFFFFFFULL;
 
 // VMCB intercept bits.
+inline constexpr uint32_t kSvmInterceptCr0Read     = (1u << 0);
 inline constexpr uint32_t kSvmInterceptCr3Read     = (1u << 3);
+inline constexpr uint32_t kSvmInterceptCr4Read     = (1u << 4);
+inline constexpr uint32_t kSvmInterceptCr0Write    = (1u << 16);
 inline constexpr uint32_t kSvmInterceptCr3Write    = (1u << 19);
+inline constexpr uint32_t kSvmInterceptCr4Write    = (1u << 20);
 inline constexpr uint32_t kSvmInterceptCr8Write    = (1u << 24);
-inline constexpr uint32_t kSvmDefaultInterceptCr   = kSvmInterceptCr3Read | kSvmInterceptCr3Write;
+inline constexpr uint32_t kSvmDefaultInterceptCr   =
+    kSvmInterceptCr0Read | kSvmInterceptCr3Read | kSvmInterceptCr4Read |
+    kSvmInterceptCr0Write | kSvmInterceptCr3Write | kSvmInterceptCr4Write;
+inline constexpr uint32_t kSvmDefaultInterceptDr   = 0x00FF00FFu; // DR0..DR7 reads & writes
 inline constexpr uint32_t kSvmInterceptMisc1Hlt     = (1u << 24);
 inline constexpr uint32_t kSvmInterceptMisc1Invlpg  = (1u << 25);
 inline constexpr uint32_t kSvmInterceptMisc1Invlpga = (1u << 26);
@@ -96,7 +112,9 @@ struct SvmVmcb {
     uint64_t ExitInfo2;          // 0x080
     uint64_t ExitIntInfo;        // 0x088
     uint64_t NpEnable;           // 0x090
-    uint8_t  Reserved2[0x028];   // 0x098
+    uint8_t  Reserved2a[0x018];  // 0x098
+    uint64_t NCr3;               // 0x0B0
+    uint8_t  Reserved2b[0x008];  // 0x0B8
     uint32_t VmcbClean;          // 0x0C0
     uint32_t Reserved3;          // 0x0C4
     uint64_t NRip;               // 0x0C8
@@ -155,6 +173,7 @@ static_assert(offsetof(SvmVmcb, ExitInfo1) == 0x078, "ExitInfo1 offset");
 static_assert(offsetof(SvmVmcb, ExitInfo2) == 0x080, "ExitInfo2 offset");
 static_assert(offsetof(SvmVmcb, ExitIntInfo) == 0x088, "ExitIntInfo offset");
 static_assert(offsetof(SvmVmcb, NpEnable) == 0x090, "NpEnable offset");
+static_assert(offsetof(SvmVmcb, NCr3) == 0x0B0, "NCr3 offset");
 static_assert(offsetof(SvmVmcb, VmcbClean) == 0x0C0, "VmcbClean offset");
 static_assert(offsetof(SvmVmcb, NRip) == 0x0C8, "NRip offset");
 static_assert(offsetof(SvmVmcb, GuestBytesLen) == 0x0D0, "GuestBytesLen offset");
@@ -231,7 +250,7 @@ public:
         bool EnableOsxsave);
 
 private:
-    void ResetVmcbDefaults(SvmVmcb* Vmcb) noexcept;
+    void ResetVmcbDefaults(SvmVmcb* Vmcb, uint64_t NCr3Gpa = 0) noexcept;
 
     uint8_t* BaseMem_ = nullptr;
     std::mutex ColdInitMu_;

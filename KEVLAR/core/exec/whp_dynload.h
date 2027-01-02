@@ -138,6 +138,7 @@ struct WhpProbeResult {
     bool SupportsLocalApicEmulation = false;
     bool SupportsNestedVirt = false;
     bool SupportsNestedSvm = false;
+    bool SupportsNpt1Gb = false;
     bool NestedSvmSmokeOk = false;
     int32_t NestedSvmSmokeHr = 0;
     bool SmokePartitionOk = false;

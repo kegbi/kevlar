@@ -2,6 +2,7 @@
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/whp_backend.h"
 #include "core/exec/whp_dynload.h"
+#include "core/exec/whp_partition.h"
 #include "core/exec/timing_spoof.h"
 #include <Logger/Logger.h>
 #include "core/memory/unicorn_memory.h"
@@ -586,6 +587,16 @@ void UnicornEmu::Hooks::OnCpuid(uc_engine* Uc, void* UserData) {
     if (Leaf32 == 0x80000001u && !HasExplicitProfileLeaf && MaxExtLeaf >= 0x80000001u) {
         // Advertise NX (20), PDPE1GB (26), RDTSCP (27), and LM (29) matching 4-level x64 + 1 GB huge-page support.
         CpuInfo[3] |= (1 << 20) | (1 << 26) | (1 << 27) | (1 << 29);
+    }
+    if (UseHostCpuid && KevlarBackend::WhpSharedPartition::Instance().IsNestedSvmActive()) {
+        if (Leaf32 == 0x80000001u) {
+            CpuInfo[2] &= ~(1 << 2); // Hide AMD SVM feature bit even under --host-cpuid.
+        } else if (Leaf32 == 0x8000000Au) {
+            CpuInfo[0] = 0;
+            CpuInfo[1] = 0;
+            CpuInfo[2] = 0;
+            CpuInfo[3] = 0; // Hide SVM revision & features leaf.
+        }
     }
     if (Leaf32 == 0x8000001Eu && EffIsAmd && MaxExtLeaf >= 0x8000001Eu) {
         CpuInfo[0] = (int)CurrentCpuIdx; // ExtendedApicId coherent with pinned virtual CPU

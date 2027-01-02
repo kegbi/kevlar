@@ -87,6 +87,9 @@ void RecordWhpExit(WhpExitCounter Counter) noexcept {
     case WhpExitCounter::NestedCr3:         S.WhpNestedCr3.fetch_add(1, std::memory_order_relaxed); break;
     case WhpExitCounter::NestedInvlpg:      S.WhpNestedInvlpg.fetch_add(1, std::memory_order_relaxed); break;
     case WhpExitCounter::NestedCr8:         S.WhpNestedCr8.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedCr0Cr4:      S.WhpNestedCr0Cr4.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedDr:          S.WhpNestedDr.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedNpf:         S.WhpNestedNpf.fetch_add(1, std::memory_order_relaxed); break;
     case WhpExitCounter::NestedVmexitOther: S.WhpNestedVmexitOther.fetch_add(1, std::memory_order_relaxed); break;
     }
 }
@@ -154,6 +157,9 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
     Out << "      \"nested_cr3\": " << S.WhpNestedCr3.load(std::memory_order_relaxed) << ",\n";
     Out << "      \"nested_invlpg\": " << S.WhpNestedInvlpg.load(std::memory_order_relaxed) << ",\n";
     Out << "      \"nested_cr8\": " << S.WhpNestedCr8.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_cr0_cr4\": " << S.WhpNestedCr0Cr4.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_dr\": " << S.WhpNestedDr.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_npf\": " << S.WhpNestedNpf.load(std::memory_order_relaxed) << ",\n";
     Out << "      \"nested_vmexit_other\": " << S.WhpNestedVmexitOther.load(std::memory_order_relaxed) << "\n";
     Out << "    }\n";
     Out << "  }";

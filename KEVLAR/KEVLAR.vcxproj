@@ -136,6 +136,7 @@
     <ClCompile Include="core\exec\whp_exit_fastpath.cpp" />
     <ClCompile Include="core\exec\whp_coverage.cpp" />
     <ClCompile Include="core\exec\whp_insn_traps.cpp" />
+    <ClCompile Include="core\exec\whp_nested_npt.cpp" />
     <ClCompile Include="core\exec\whp_nested_svm.cpp" />
     <ClCompile Include="core\exec\emulation_loop.cpp">
       <ExceptionHandling>Async</ExceptionHandling>
@@ -346,6 +347,7 @@
     <ClInclude Include="core\exec\whp_exit_fastpath.h" />
     <ClInclude Include="core\exec\whp_coverage.h" />
     <ClInclude Include="core\exec\whp_insn_traps.h" />
+    <ClInclude Include="core\exec\whp_nested_npt.h" />
     <ClInclude Include="core\exec\whp_nested_svm.h" />
     <ClInclude Include="core\exec\x64_regs.h" />
     <ClInclude Include="core\exec\instruction_emulator.h" />

@@ -69,6 +69,24 @@ public:
     bool SyncTlbEpochIfNeeded();
     uint64_t GetLogicalCr3() const noexcept { return LogicalCr3_; }
     void SetLogicalCr3(uint64_t Cr3) noexcept { LogicalCr3_ = Cr3; }
+    uint64_t GetLogicalCr0() const noexcept { return LogicalCr0_; }
+    void SetLogicalCr0(uint64_t Cr0) noexcept { LogicalCr0_ = Cr0; }
+    uint64_t GetLogicalCr4() const noexcept { return LogicalCr4_; }
+    void SetLogicalCr4(uint64_t Cr4) noexcept { LogicalCr4_ = Cr4; }
+    uint64_t SanitizeCr4Public(uint64_t RequestedCr4) { return SanitizeCr4(RequestedCr4); }
+
+    struct HostDrSlot {
+        uint64_t Va = 0;
+        uint64_t Rva = 0;
+        bool IsWatch = false;
+        bool IsStop = false;
+        bool Active = false;
+    };
+    uint64_t GetGuestDr(uint8_t Idx) const noexcept { return GuestDr_[Idx & 7u]; }
+    void SetGuestDr(uint8_t Idx, uint64_t Val);
+    void ApplyEffectiveDebugRegs();
+    bool HasHostDrSlots() const noexcept { return HostDrActiveMask_ != 0u; }
+    bool MatchHostDrSlot(uint64_t Rip, uint64_t Dr6, HostDrSlot& OutSlot) const noexcept;
     static WHV_REGISTER_NAME GprRegName(size_t Idx) noexcept;
     uint64_t QueryAndSyncDirtyPages(KevlarMem::DirtyPageTracker& Tracker);
 
@@ -125,6 +143,11 @@ private:
     uint64_t L1LoopRip_ = 0;
     uint64_t L1VmexitTrapRip_ = 0;
     uint64_t LogicalCr3_ = 0x1AD002ULL;
+    uint64_t LogicalCr0_ = 0x80050033ULL;
+    uint64_t LogicalCr4_ = 0x000406F8ULL;
+    std::array<uint64_t, 8> GuestDr_{ 0, 0, 0, 0, 0, 0, 0xFFFF0FF0ULL, 0x400ULL };
+    std::array<HostDrSlot, 4> HostDrSlots_{};
+    uint8_t HostDrActiveMask_ = 0;
     uint64_t LocalTlbEpoch_ = 0;
     // Strip PCIDE (bit 17) and PKE (bit 22) rejected on this host, plus SMAP (bit 21):
     // Windows x64 kernel leaves CR4.SMAP=0 so CPL0 reads of user-mapped pages (e.g. 0x7ffe0000

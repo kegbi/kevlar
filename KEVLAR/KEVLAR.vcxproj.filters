@@ -138,6 +138,9 @@
     <ClCompile Include="core\exec\whp_insn_traps.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
+    <ClCompile Include="core\exec\whp_nested_npt.cpp">
+      <Filter>core\exec</Filter>
+    </ClCompile>
     <ClCompile Include="core\exec\whp_nested_svm.cpp">
       <Filter>core\exec</Filter>
     </ClCompile>
@@ -669,6 +672,9 @@
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_insn_traps.h">
+      <Filter>core\exec</Filter>
+    </ClInclude>
+    <ClInclude Include="core\exec\whp_nested_npt.h">
       <Filter>core\exec</Filter>
     </ClInclude>
     <ClInclude Include="core\exec\whp_nested_svm.h">

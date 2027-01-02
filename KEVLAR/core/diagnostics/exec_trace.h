@@ -42,6 +42,11 @@ void OnBlock(uc_engine* Uc, uint64_t Addr, uint32_t Size);
 bool Finalize(bool& OutDiverged);
 DivergenceInfo GetDivergenceInfo();
 
+void InitWatchRvas(const std::vector<uint64_t>& WatchRvas);
+void RecordWatchRvaHitFromRegs(
+    uint64_t Rva, uint64_t Address,
+    uint64_t Rax, uint64_t Rcx, uint64_t Rdx, uint64_t Rbx,
+    uint64_t Rsp, uint64_t R8, uint64_t R9);
 bool InstallWatchRvaHooks(uc_engine* Uc, const std::vector<uint64_t>& WatchRvas);
 bool InstallStopRvaHook(uc_engine* Uc, uint64_t StopRva);
 std::vector<WatchRvaHit> GetWatchRvaHits();

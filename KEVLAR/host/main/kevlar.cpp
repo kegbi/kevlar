@@ -445,10 +445,21 @@ int main(int Argc, char* Argv[]) {
                 CovRvas.insert(CovRvas.end(), RangeRvas.begin(), RangeRvas.end());
             }
         }
-        KevlarBackend::WhpNodeCoverage::Instance().ArmNodes(DRIVER_BASE_UC, DrvHost, DrvVirtSize, CovRvas);
+        WhpDynLoad::NestedVirtPolicy NestedPolCov = WhpDynLoad::NestedVirtPolicy::Auto;
+        WhpDynLoad::ParseNestedVirtPolicy(KevlarGlobal::WhpNestedMode.c_str(), NestedPolCov);
+        const bool DeferToNptSplit =
+            (NestedPolCov != WhpDynLoad::NestedVirtPolicy::Off) &&
+            WhpDynLoad::Probe().SupportsNestedSvm &&
+            WhpDynLoad::Probe().SupportsNpt1Gb;
+        KevlarBackend::WhpNodeCoverage::Instance().ArmNodes(
+            DRIVER_BASE_UC, DrvHost, DrvVirtSize, CovRvas, nullptr, DeferToNptSplit);
         const auto CovSt = KevlarBackend::WhpNodeCoverage::Instance().GetStats();
-        Logger::Log("{CYN}[WHP-COV] Armed %zu nodes across %zu pristine forked pages{RESET}\n",
-            CovSt.ArmedNodes, CovSt.PristineForkedPages);
+        Logger::Log("{CYN}[WHP-COV] Armed %zu nodes across %zu pristine forked pages (npt_split=%d){RESET}\n",
+            CovSt.ArmedNodes, CovSt.PristineForkedPages, DeferToNptSplit ? 1 : 0);
+    }
+
+    if (KevlarGlobal::UseWhpBackend && !KevlarGlobal::WatchRvas.empty()) {
+        ExecTrace::InitWatchRvas(KevlarGlobal::WatchRvas);
     }
 
     if (KevlarGlobal::UseWhpBackend) {

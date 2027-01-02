@@ -93,6 +93,9 @@ struct WhpExitStats {
     uint64_t NestedCr3 = 0;
     uint64_t NestedInvlpg = 0;
     uint64_t NestedCr8 = 0;
+    uint64_t NestedCr0Cr4 = 0;
+    uint64_t NestedDr = 0;
+    uint64_t NestedNpf = 0;
     uint64_t NestedVmexitOther = 0;
 };
 
@@ -123,6 +126,9 @@ enum class WhpExitCounter : uint8_t {
     NestedCr3,
     NestedInvlpg,
     NestedCr8,
+    NestedCr0Cr4,
+    NestedDr,
+    NestedNpf,
     NestedVmexitOther,
 };
 
@@ -222,6 +228,9 @@ struct State {
     std::atomic<uint64_t> WhpNestedCr3{0};
     std::atomic<uint64_t> WhpNestedInvlpg{0};
     std::atomic<uint64_t> WhpNestedCr8{0};
+    std::atomic<uint64_t> WhpNestedCr0Cr4{0};
+    std::atomic<uint64_t> WhpNestedDr{0};
+    std::atomic<uint64_t> WhpNestedNpf{0};
     std::atomic<uint64_t> WhpNestedVmexitOther{0};
 };
 

@@ -1,5 +1,6 @@
 #include "core/exec/whp_coverage.h"
 
+#include "core/exec/whp_nested_npt.h"
 #include <Zydis/Zydis.h>
 
 #include <algorithm>
@@ -157,7 +158,8 @@ bool WhpNodeCoverage::ArmNodes(
     uint8_t* DriverHostBase,
     uint64_t ImageSize,
     const std::vector<uint64_t>& Rvas,
-    KevlarMem::DirtyPageTracker* OptionalTracker)
+    KevlarMem::DirtyPageTracker* OptionalTracker,
+    bool DeferToNptSplit)
 {
     Reset();
     if (!DriverHostBase || ImageSize == 0) return false;
@@ -167,6 +169,8 @@ bool WhpNodeCoverage::ArmNodes(
     DriverHostBase_ = DriverHostBase;
     ImageSize_ = ImageSize;
     HitCount_ = 0;
+    NptSplitMode_ = DeferToNptSplit;
+    NptSplitBoundCount_ = 0;
 
     for (uint64_t Rva : Rvas) {
         if (Rva >= ImageSize) continue;
@@ -187,12 +191,40 @@ bool WhpNodeCoverage::ArmNodes(
             }
         }
 
-        DriverHostBase[Rva] = 0xCC;
-        Nodes_.emplace(Va, NodeEntry{ Rva, OrigByte, true, false });
+        if (!DeferToNptSplit) {
+            DriverHostBase[Rva] = 0xCC;
+        }
+        Nodes_.emplace(Va, NodeEntry{ Rva, OrigByte, !DeferToNptSplit, false });
     }
 
     ArmedFast_.store(!Nodes_.empty(), std::memory_order_release);
     return true;
+}
+
+size_t WhpNodeCoverage::BindNptSplitPages(WhpNestedNptManager& Npt, GvaTranslateFn TranslateFn, void* TranslateCtx) {
+    std::lock_guard<std::mutex> Lock(Mu_);
+    if (!NptSplitMode_ || Nodes_.empty() || !TranslateFn) return 0;
+    BoundNpt_ = &Npt;
+    for (auto& [PageVa, Clean] : PristinePages_) {
+        if (NptPages_.find(PageVa) != NptPages_.end()) continue;
+        uint64_t PageGpa = 0;
+        if (!TranslateFn(TranslateCtx, PageVa, PageGpa)) continue;
+        uint8_t* ShadowHost = nullptr;
+        if (!Npt.ArmSplitExecPage(PageGpa, Clean.data(), ShadowHost) || !ShadowHost) continue;
+        NptPages_.emplace(PageVa, NptPageState{ PageGpa & ~0xFFFULL, ShadowHost, 0 });
+    }
+    for (auto& [Va, Entry] : Nodes_) {
+        (void)Va;
+        if (Entry.Hit) continue;
+        const uint64_t PageVa = (DriverBase_ + Entry.Rva) & ~0xFFFULL;
+        auto It = NptPages_.find(PageVa);
+        if (It == NptPages_.end() || !It->second.ShadowHost) continue;
+        It->second.ShadowHost[Entry.Rva & 0xFFFULL] = 0xCC;
+        Entry.Patched = true;
+        It->second.RemainingArmed++;
+    }
+    NptSplitBoundCount_ = NptPages_.size();
+    return NptSplitBoundCount_;
 }
 
 void WhpNodeCoverage::RegisterPristinePages(KevlarMem::DirtyPageTracker& Tracker) const {
@@ -202,12 +234,24 @@ void WhpNodeCoverage::RegisterPristinePages(KevlarMem::DirtyPageTracker& Tracker
     }
 }
 
-bool WhpNodeCoverage::TryHandleBreakpoint(uint64_t CandidateVa, uint8_t* OutOrigByte) {
+bool WhpNodeCoverage::TryHandleBreakpoint(uint64_t CandidateVa, uint8_t* OutOrigByte, bool* OutReleasedNptPage) {
+    if (OutReleasedNptPage) *OutReleasedNptPage = false;
     if (!ArmedFast_.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> Lock(Mu_);
     auto It = Nodes_.find(CandidateVa);
     if (It == Nodes_.end() || It->second.Hit) return false;
-    if (DriverHostBase_ && It->second.Patched && It->second.Rva < ImageSize_) {
+    if (NptSplitMode_) {
+        const uint64_t PageVa = CandidateVa & ~0xFFFULL;
+        auto Pit = NptPages_.find(PageVa);
+        if (Pit != NptPages_.end() && Pit->second.ShadowHost && It->second.Patched) {
+            Pit->second.ShadowHost[It->second.Rva & 0xFFFULL] = It->second.OrigByte;
+            It->second.Patched = false;
+            if (Pit->second.RemainingArmed > 0 && --Pit->second.RemainingArmed == 0) {
+                if (BoundNpt_) BoundNpt_->ReleaseSplitExecPage(Pit->second.PageGpa);
+                if (OutReleasedNptPage) *OutReleasedNptPage = true;
+            }
+        }
+    } else if (DriverHostBase_ && It->second.Patched && It->second.Rva < ImageSize_) {
         DriverHostBase_[It->second.Rva] = It->second.OrigByte;
         It->second.Patched = false;
     }
@@ -258,12 +302,14 @@ bool WhpNodeCoverage::WriteReportJson(const std::string& OutPath) const {
     size_t ArmedCount = 0;
     size_t HitCount = 0;
     size_t ForkedCount = 0;
+    size_t NptSplitCount = 0;
     {
         std::lock_guard<std::mutex> Lock(Mu_);
         DriverBase = DriverBase_;
         ArmedCount = Nodes_.size();
         HitCount = HitCount_;
         ForkedCount = PristinePages_.size();
+        NptSplitCount = NptSplitBoundCount_;
         HitRvas.reserve(HitCount_);
         MissedRvas.reserve(Nodes_.size() - HitCount_);
         for (const auto& [Va, Entry] : Nodes_) {
@@ -282,6 +328,7 @@ bool WhpNodeCoverage::WriteReportJson(const std::string& OutPath) const {
     Out << "  \"armed_nodes\": " << ArmedCount << ",\n";
     Out << "  \"hit_nodes\": " << HitCount << ",\n";
     Out << "  \"pristine_forked_pages\": " << ForkedCount << ",\n";
+    Out << "  \"npt_split_pages\": " << NptSplitCount << ",\n";
     Out << "  \"hit_rvas\": [";
     for (size_t I = 0; I < HitRvas.size(); ++I) {
         if (I > 0) Out << ", ";
@@ -300,18 +347,22 @@ bool WhpNodeCoverage::WriteReportJson(const std::string& OutPath) const {
 
 WhpNodeCoverage::Stats WhpNodeCoverage::GetStats() const {
     std::lock_guard<std::mutex> Lock(Mu_);
-    return Stats{ DriverBase_, Nodes_.size(), HitCount_, PristinePages_.size() };
+    return Stats{ DriverBase_, Nodes_.size(), HitCount_, PristinePages_.size(), NptSplitBoundCount_ };
 }
 
 void WhpNodeCoverage::Reset() {
     RestoreAllUnpatched();
     std::lock_guard<std::mutex> Lock(Mu_);
+    NptSplitMode_ = false;
+    BoundNpt_ = nullptr;
     DriverBase_ = 0;
     DriverHostBase_ = nullptr;
     ImageSize_ = 0;
     HitCount_ = 0;
+    NptSplitBoundCount_ = 0;
     Nodes_.clear();
     PristinePages_.clear();
+    NptPages_.clear();
     ArmedFast_.store(false, std::memory_order_release);
 }
 

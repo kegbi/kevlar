@@ -17,6 +17,7 @@ from _synth_pe64 import (
     RAX,
     RBX,
     RCX,
+    RDX,
     build_synthetic_sys,
 )
 
@@ -242,6 +243,71 @@ class TestKevlarWhpCoverage(KevlarTestBase):
             self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
             self.assertEqual(summary["backend"]["active"], "whp")
             self.assertEqual(summary["backend"]["switches"], 0)
+
+    def test_whp_npt_split_page_coverage_stealth(self) -> None:
+        """Under Nested SVM + 1 GiB NPT, coverage 0xCC lives only in shadow exec page (0xCC scan finds 0)."""
+        assert self.kevlar_exe is not None
+        cp_probe = subprocess.run([str(self.kevlar_exe), "--whp-check"], capture_output=True, text=True, timeout=15)
+        if cp_probe.returncode != 0:
+            self.skipTest("WHP unavailable")
+        probe = json.loads(cp_probe.stdout)
+        if not (probe.get("supports_nested_svm") and probe.get("nested_svm_smoke_ok") and probe.get("supports_npt_1gb")):
+            self.skipTest("AMD Nested SVM with 1 GiB NPT unavailable on this host")
+
+        def code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            # Scan .data page 0x3000 (0x3000..0x3020) for 0xCC before calling it: MUST find zero!
+            a.emit(b"\xB0\xCB\xFE\xC0")                      # mov al, 0xCB; inc al (0xCC without literal)
+            a.lea_reg_rva(RCX, 0x3000)
+            a.lea_reg_rva(RDX, 0x3020)
+            a.label("scan")
+            a.emit(b"\x48\x39\xD1")                          # cmp rcx, rdx
+            a.emit(b"\x73\x10")                              # jae scan_ok (+16)
+            a.emit(b"\x38\x01")                              # cmp [rcx], al
+            a.jz("fail_spotted_cc")
+            a.emit(b"\x48\xFF\xC1")                          # inc rcx
+            a.jmp_label("scan")
+            a.label("scan_ok")
+            a.lea_reg_rva(RCX, 0x3000)
+            a.emit(b"\xFF\xD1")                              # call target_fn on page 0x3000
+            a.cmp_eax_imm32(0x1337BEEF)
+            a.jnz("fail_ret")
+            a.xor_reg_reg(RAX)
+            a.ret()
+            a.label("fail_spotted_cc")
+            a.mov_reg_imm64(RAX, 0xC0002401)
+            a.ret()
+            a.label("fail_ret")
+            a.mov_reg_imm64(RAX, 0xC0002402)
+            a.ret()
+            return ep
+
+        # Put target_fn (`mov eax, 0x1337BEEF; ret`) on its own 4 KB page (.data @ RVA 0x3000)
+        # and mark .data executable (0xE0000020) in the test PE header without touching shared helpers.
+        target_page = b"\xB8" + struct.pack("<I", 0x1337BEEF) + b"\xC3" + bytes(0x3A)
+        sys_buf = bytearray(build_synthetic_sys([], code, data_blob=target_page))
+        # .data is section index 2 at pe_off(0x80) + 24 + 0xF0 + 2*40 = 0x1D8; Characteristics at +36 (0x1FC).
+        assert struct.unpack_from("<I", sys_buf, 0x1FC)[0] == 0xC0000040
+        struct.pack_into("<I", sys_buf, 0x1FC, 0xE0000020)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nodes = root / "nodes.txt"
+            cov_out = root / "cov.json"
+            nodes.write_text("0x3000\n", encoding="utf-8")
+            cp, summary = self.run_kevlar(
+                root,
+                bytes(sys_buf),
+                ["--backend", "whp", "--whp-nested", "on", "--whp-cov-nodes", str(nodes), "--whp-cov-out", str(cov_out)],
+            )
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            self.assertEqual(summary["backend"]["active"], "whp")
+            self.assertEqual(summary["backend"]["switches"], 0)
+            self.assertGreaterEqual(summary["backend"]["whp_exits"]["nested_npf"], 1)
+            cov = json.loads(cov_out.read_text(encoding="utf-8"))
+            self.assertEqual(cov["armed_nodes"], 1, cov)
+            self.assertEqual(cov["hit_nodes"], 1, cov)
+            self.assertEqual(cov["npt_split_pages"], 1, cov)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
 #include "core/exec/whp_partition.h"
 
+#include "core/exec/unicorn_engine.h"
+#include "core/exec/whp_coverage.h"
 #include "host/config/config.h"
 #include "host/config/kevlar_telemetry.h"
 #include <Logger/Logger.h>
@@ -276,8 +278,21 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         NestedSvmActive_ = false;
         return false;
     }
+    NestedNptActive_ = false;
+    NptHooksSynced_.store(false, std::memory_order_release);
+    if (NestedSvmActive_ && ProbeRes.SupportsNpt1Gb) {
+        if (NestedNpt_.Initialize(Api_, Part_)) {
+            NestedNptActive_ = true;
+        } else {
+            Logger::Log("{YEL}[WHP-NPT] Failed to initialize L1 NPT; continuing with NpEnable=0{RESET}\n");
+        }
+    }
     if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
         if (OutErr) *OutErr = "sync_regions_failed";
+        if (NestedNptActive_) {
+            NestedNpt_.Shutdown(&Api_, Part_);
+            NestedNptActive_ = false;
+        }
         if (NestedSvmActive_) {
             NestedSvm_.Shutdown(&Api_, Part_);
         }
@@ -321,6 +336,47 @@ bool WhpSharedPartition::EnsureVpColdInitialized(uint32_t VpIndex) {
     return NestedSvm_.EnsureVpColdInitialized(Api_, Part_, VpIndex, XsaveCaps.XsaveSupport != 0);
 }
 
+void WhpSharedPartition::SyncNestedNptHooks() {
+    if (!NestedNptActive_) return;
+    bool Expected = false;
+    if (!NptHooksSynced_.compare_exchange_strong(Expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    bool Changed = false;
+    {
+        std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+        if (!Initialized_ || !Part_ || !NestedNptActive_) return;
+        if (WhpNodeCoverage::Instance().IsNptSplitMode()) {
+            auto TranslateCb = [](void* Ctx, uint64_t Gva, uint64_t& OutGpa) -> bool {
+                return static_cast<WhpGpaPageTableManager*>(Ctx)->TranslateGva(Gva, OutGpa);
+            };
+            const size_t SplitPages = WhpNodeCoverage::Instance().BindNptSplitPages(NestedNpt_, TranslateCb, &PtMgr_);
+            if (SplitPages > 0) {
+                Logger::Log("{CYN}[WHP-NPT] Armed %zu stealth split-exec coverage page(s){RESET}\n", SplitPages);
+                Changed = true;
+            }
+        }
+        if (KevlarGlobal::WatchDrvWrites && KevlarGlobal::WatchDrvHiRva > KevlarGlobal::WatchDrvLoRva) {
+            const uint64_t StartVa = (DRIVER_BASE_UC + KevlarGlobal::WatchDrvLoRva) & ~0xFFFULL;
+            const uint64_t EndVa = (DRIVER_BASE_UC + KevlarGlobal::WatchDrvHiRva + 0xFFFULL) & ~0xFFFULL;
+            size_t Armed = 0;
+            for (uint64_t PageVa = StartVa; PageVa < EndVa; PageVa += 0x1000ULL) {
+                uint64_t Gpa = 0;
+                if (PtMgr_.TranslateGva(PageVa, Gpa) && NestedNpt_.ArmWriteWatchPage(Gpa)) {
+                    ++Armed;
+                }
+            }
+            if (Armed > 0) {
+                Logger::Log("{CYN}[WHP-NPT] Armed %zu write-watch page(s) for --watch-drv-writes{RESET}\n", Armed);
+                Changed = true;
+            }
+        }
+    }
+    if (Changed) {
+        BumpTlbEpoch();
+    }
+}
+
 void WhpSharedPartition::Shutdown() {
     std::unique_lock<std::shared_mutex> WriteLock(PartLock_);
     if (!Part_ && !Initialized_) return;
@@ -331,6 +387,11 @@ void WhpSharedPartition::Shutdown() {
             }
         }
     }
+    if (NestedNptActive_) {
+        NestedNpt_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
+        NestedNptActive_ = false;
+    }
+    NptHooksSynced_.store(false, std::memory_order_release);
     if (NestedSvmActive_) {
         NestedSvm_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
     }

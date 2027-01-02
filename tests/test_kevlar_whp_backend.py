@@ -1420,6 +1420,165 @@ class TestKevlarWhpBackend(KevlarTestBase):
             self.assertEqual(sum_tf["seh_count"], 2)
             self.assertEqual(sum_tf["backend"]["switches"], 0)
 
+    def test_whp_nested_svm_cr0_cr4_dr_and_host_cpuid_stealth(self) -> None:
+        """Verify CR0.WP, synthetic CR4.PCIDE, DR0/DR7 virtualization, and --host-cpuid SVM masking."""
+        assert self.kevlar_exe is not None
+        if not _nested_svm_available(self.kevlar_exe):
+            self.skipTest("AMD Nested SVM unavailable on this host")
+
+        def code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.push_reg(RBX)
+
+            # 1) CR0.WP (bit 16) toggle + readback + restore
+            a.emit(b"\x0F\x20\xC0")                          # mov rax, cr0
+            a.mov_reg_reg(R8, RAX)
+            a.emit(b"\x48\x25\xFF\xFF\xFE\xFF")              # and eax, ~0x10000
+            a.emit(b"\x0F\x22\xC0")                          # mov cr0, rax
+            a.emit(b"\x0F\x20\xC1")                          # mov rcx, cr0
+            a.emit(b"\xF7\xC1\x00\x00\x01\x00")              # test ecx, 0x10000
+            a.jnz("fail_cr0")
+            a.mov_reg_reg(RAX, R8)
+            a.emit(b"\x0F\x22\xC0")                          # restore cr0
+
+            # 2) CR4 synthetic PCIDE (bit 17 = 0x20000) write + readback + restore
+            a.emit(b"\x0F\x20\xE0")                          # mov rax, cr4
+            a.mov_reg_reg(R8, RAX)
+            a.emit(b"\x48\x0D\x00\x00\x02\x00")              # or rax, 0x20000
+            a.emit(b"\x0F\x22\xE0")                          # mov cr4, rax
+            a.emit(b"\x0F\x20\xE1")                          # mov rcx, cr4
+            a.emit(b"\xF7\xC1\x00\x00\x02\x00")              # test ecx, 0x20000
+            a.jz("fail_cr4")
+            a.mov_reg_reg(RAX, R8)
+            a.emit(b"\x0F\x22\xE0")                          # restore cr4
+
+            # 3) DR0 + DR7 roundtrip + restore
+            a.mov_reg_imm64(RAX, 0xFFFFF80100001234)
+            a.emit(b"\x0F\x23\xC0")                          # mov dr0, rax
+            a.emit(b"\x0F\x21\xC1")                          # mov rcx, dr0
+            a.cmp_rax_reg(RCX)
+            a.jnz("fail_dr0")
+            a.mov_reg_imm64(RAX, 0x401)
+            a.emit(b"\x0F\x23\xF8")                          # mov dr7, rax
+            a.emit(b"\x0F\x21\xF9")                          # mov rcx, dr7
+            a.cmp_rax_reg(RCX)
+            a.jnz("fail_dr7")
+            a.xor_reg_reg(RAX)
+            a.emit(b"\x0F\x23\xC0")                          # clear dr0
+            a.mov_reg_imm64(RAX, 0x400)
+            a.emit(b"\x0F\x23\xF8")                          # restore dr7
+
+            # 4) CPUID 0x80000001 (SVM bit 2 == 0) & 0x8000000A (all zeros) even under --host-cpuid
+            a.mov_reg_imm64(RAX, 0x80000001)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\xA2")
+            a.emit(b"\xF6\xC1\x04")                          # test cl, 4 (SVM)
+            a.jnz("fail_cpuid_svm")
+
+            a.mov_reg_imm64(RAX, 0x8000000A)
+            a.xor_reg_reg(RCX)
+            a.emit(b"\x0F\xA2")
+            a.emit(b"\x09\xD8\x09\xC8\x09\xD0")              # or eax, ebx; or eax, ecx; or eax, edx
+            a.jnz("fail_cpuid_svm_leaf")
+
+            a.xor_reg_reg(RAX)
+            a.jmp_label("done")
+
+            for name, err in (
+                ("fail_cr0", 0xC0002301),
+                ("fail_cr4", 0xC0002302),
+                ("fail_dr0", 0xC0002303),
+                ("fail_dr7", 0xC0002304),
+                ("fail_cpuid_svm", 0xC0002305),
+                ("fail_cpuid_svm_leaf", 0xC0002306),
+            ):
+                a.label(name)
+                a.mov_reg_imm64(RAX, err)
+                a.jmp_label("done")
+
+            a.label("done")
+            a.pop_reg(RBX)
+            a.ret()
+            return ep
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(
+                Path(tmp),
+                build_synthetic_sys([], code),
+                ["--backend", "whp", "--whp-nested", "on", "--host-cpuid"],
+            )
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            b = summary["backend"]
+            self.assertEqual(b["active"], "whp")
+            self.assertTrue(b["whp_nested_svm"])
+            self.assertEqual(b["switches"], 0)
+            self.assertGreaterEqual(b["whp_exits"]["nested_cr0_cr4"], 4)
+            self.assertGreaterEqual(b["whp_exits"]["nested_dr"], 4)
+
+    def test_whp_nested_svm_watch_rva_stop_rva_and_drv_writes(self) -> None:
+        """Verify stealth HW DR0/DR1 --watch-rva/--stop-rva and L1 NPT --watch-drv-writes on WHP."""
+        assert self.kevlar_exe is not None
+        probe = _whp_probe(self.kevlar_exe)
+        if not (probe.get("supports_nested_svm") and probe.get("nested_svm_smoke_ok") and probe.get("supports_npt_1gb")):
+            self.skipTest("AMD Nested SVM with 1 GiB NPT unavailable on this host")
+
+        rvas: dict[str, int] = {}
+        data = bytes(0x100)
+
+        def code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            # Write to .data @ RVA 0x3000 to exercise L1 NPT --watch-drv-writes.
+            a.lea_reg_rva(RCX, 0x3000)
+            a.mov_reg_imm64(RAX, 0x1122334455667788)
+            a.emit(b"\x48\x89\x01")                          # mov [rcx], rax
+
+            # Verify guest sees DR0 == 0 and DR7 == 0x400 (host watch/stop breakpoints are hidden!).
+            a.emit(b"\x49\x0F\x21\xC2")                      # mov r10, dr0
+            a.emit(b"\x49\x0F\x21\xFB")                      # mov r11, dr7
+
+            # 3-iteration loop watching loop_rva, stopping at stop_rva.
+            a.mov_reg_imm64(RCX, 3)
+            a.label("loop")
+            rvas["loop"] = a.rva
+            a.emit(b"\x48\xFF\xC0")                          # inc rax
+            a.emit(b"\x48\xFF\xC9")                          # dec rcx
+            a.jnz("loop")
+            rvas["stop"] = a.rva
+            a.xor_reg_reg(RAX)
+            a.ret()
+            return ep
+
+        drv = build_synthetic_sys([], code, data)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d1 = root / "hwbp"
+            d1.mkdir()
+            cp1, sum1 = self.run_kevlar(
+                d1, drv,
+                ["--backend", "whp", "--whp-nested", "on", "--watch-rva", hex(rvas["loop"]), "--stop-rva", hex(rvas["stop"])],
+            )
+            self.assertIn(cp1.returncode, (0, 1), cp1.stdout + cp1.stderr)
+            self.assertEqual(sum1["stop_reason"], "stop_rva", json.dumps(sum1, indent=2))
+            self.assertEqual(sum1["backend"]["active"], "whp")
+            self.assertEqual(sum1["backend"]["switches"], 0)
+            self.assertEqual(sum1["watch_rva_hits"], [{"rva": hex(rvas["loop"]), "hits": 3}], json.dumps(sum1, indent=2))
+            self.assertEqual(int(sum1["final_regs"]["r10"], 16), 0)
+            self.assertEqual(int(sum1["final_regs"]["r11"], 16), 0x400)
+
+            d2 = root / "drv_w"
+            d2.mkdir()
+            cp2, sum2 = self.run_kevlar(
+                d2, drv,
+                ["--backend", "whp", "--whp-nested", "on", "--watch-drv-writes", "0x3000:0x3010"],
+            )
+            self.assertEqual(cp2.returncode, 0, cp2.stdout + cp2.stderr)
+            self.assertEqual(int(sum2["driver_entry_status"], 16), 0, json.dumps(sum2, indent=2))
+            self.assertEqual(sum2["backend"]["active"], "whp")
+            self.assertEqual(sum2["backend"]["switches"], 0)
+            self.assertGreaterEqual(sum2["backend"]["whp_exits"]["nested_npf"], 1)
+            self.assertIn("[DRV_W] drv+0x3000", cp2.stdout + cp2.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

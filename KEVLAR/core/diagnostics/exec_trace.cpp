@@ -220,6 +220,36 @@ DivergenceInfo GetDivergenceInfo() {
     return gDiv;
 }
 
+void InitWatchRvas(const std::vector<uint64_t>& WatchRvas) {
+    if (WatchRvas.empty()) return;
+    std::lock_guard<std::mutex> Guard(gMu);
+    for (uint64_t Rva : WatchRvas) {
+        if (!gWatchCounts.contains(Rva)) {
+            gWatchCounts[Rva] = 0;
+        }
+    }
+}
+
+void RecordWatchRvaHitFromRegs(
+    uint64_t Rva, uint64_t Address,
+    uint64_t Rax, uint64_t Rcx, uint64_t Rdx, uint64_t Rbx,
+    uint64_t Rsp, uint64_t R8, uint64_t R9)
+{
+    uint64_t HitNum = 0;
+    {
+        std::lock_guard<std::mutex> Guard(gMu);
+        HitNum = ++gWatchCounts[Rva];
+    }
+    if (HitNum <= 256 || (HitNum % 1000) == 0) {
+        Logger::Log(
+            "{YEL}[WATCH-RVA] rva=0x%llx addr=0x%llx hit=%llu RAX=0x%llx RCX=0x%llx RDX=0x%llx RBX=0x%llx RSP=0x%llx R8=0x%llx R9=0x%llx{RESET}\n",
+            (unsigned long long)Rva, (unsigned long long)Address, (unsigned long long)HitNum,
+            (unsigned long long)Rax, (unsigned long long)Rcx, (unsigned long long)Rdx,
+            (unsigned long long)Rbx, (unsigned long long)Rsp,
+            (unsigned long long)R8, (unsigned long long)R9);
+    }
+}
+
 bool InstallWatchRvaHooks(uc_engine* Uc, const std::vector<uint64_t>& WatchRvas) {
     if (!Uc || WatchRvas.empty()) return true;
     {

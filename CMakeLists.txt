@@ -72,6 +72,7 @@ set(KEVLAR_SOURCES
     KEVLAR/core/exec/whp_exit_fastpath.cpp
     KEVLAR/core/exec/whp_coverage.cpp
     KEVLAR/core/exec/whp_insn_traps.cpp
+    KEVLAR/core/exec/whp_nested_npt.cpp
     KEVLAR/core/exec/whp_nested_svm.cpp
     KEVLAR/core/exec/emulation_loop.cpp
     KEVLAR/core/exec/timing_spoof.cpp
@@ -358,6 +359,7 @@ add_executable(kevlar_cpp_unit_tests
     KEVLAR/host/config/mini_json.cpp
     KEVLAR/core/exec/whp_coverage.cpp
     KEVLAR/core/exec/whp_insn_traps.cpp
+    KEVLAR/core/exec/whp_nested_npt.cpp
     KEVLAR/core/exec/whp_nested_svm.cpp
     KEVLAR/core/io/ioctl_framing_xxtea.cpp
     KEVLAR/core/runtime/subsystem_registry.cpp

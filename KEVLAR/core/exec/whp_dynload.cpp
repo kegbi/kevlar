@@ -86,11 +86,16 @@ const char* FindWhpIncompatibleFlag(const BackendFlagRequirements& Flags, const 
     if (Flags.BbRing) return "--bb-ring";
     if (Flags.MaxInsns) return "--max-insns";
     if (Flags.ProfileKstruct) return "--profile-kstruct";
-    if (Flags.WatchDrvWrites) return "--watch-drv-writes";
+    if (Flags.WatchDrvWrites &&
+        !(ProbeResult.SupportsNestedSvm && ProbeResult.SupportsNpt1Gb && Flags.RequestedNested != NestedVirtPolicy::Off)) {
+        return "--watch-drv-writes";
+    }
     if (Flags.Gdb) return "--gdb";
-    if (Flags.HasStopRva) return "--stop-rva";
+    const size_t TotalHwBpSlots = Flags.WatchRvaCount + (Flags.HasStopRva ? 1u : 0u);
+    if (TotalHwBpSlots > 4u) {
+        return (Flags.WatchRvaCount > 0) ? "--watch-rva" : "--stop-rva";
+    }
     if (Flags.HostStepSimd) return "--host-step-simd";
-    if (Flags.WatchRvaCount > 0) return "--watch-rva";
     if (Flags.TimingModel && !ProbeResult.SupportsRdtscExit) return "--timing-model";
     return nullptr;
 }
@@ -235,13 +240,19 @@ void RunProbeLocked() {
         gProbe.ProcessorClockFrequency = ProcClk;
     }
 
+    WHV_X64_PROCESSOR_FEATURES Feat0{};
+    Feat0.AsUINT64 = gProbe.ProcessorFeaturesBank0;
+    WHV_X64_PROCESSOR_FEATURES1 Feat1{};
+    Feat1.AsUINT64 = gProbe.ProcessorFeaturesBank1;
     gProbe.SupportsNestedVirt =
-        (gProbe.ProcessorFeaturesBanksCount >= 2) &&
-        ((gProbe.ProcessorFeaturesBank1 & (1ULL << 6)) != 0);
+        (gProbe.ProcessorFeaturesBanksCount >= 2) && (Feat1.NestedVirtSupport != 0);
     gProbe.SupportsNestedSvm =
         gProbe.SupportsNestedVirt &&
         gProbe.SupportsLocalApicEmulation &&
         (gProbe.ProcessorVendor == static_cast<uint32_t>(WHvProcessorVendorAmd));
+    gProbe.SupportsNpt1Gb =
+        ((gProbe.ProcessorFeaturesBanksCount >= 2) && (Feat1.Npt1GbPageSupport != 0)) ||
+        (gProbe.SupportsNestedSvm && (Feat0.Page1GbSupport != 0));
 
     // Fast capability-only probe: skip creating a throwaway smoke partition on normal runs.
     // Call ProbeWithSmokePartition() (used by --whp-check) to run the full smoke partition test.
@@ -402,6 +413,7 @@ std::string FormatProbeJson(const WhpProbeResult& R) {
     Out << "  \"supports_local_apic_emulation\": " << (R.SupportsLocalApicEmulation ? "true" : "false") << ",\n";
     Out << "  \"supports_nested_virt\": " << (R.SupportsNestedVirt ? "true" : "false") << ",\n";
     Out << "  \"supports_nested_svm\": " << (R.SupportsNestedSvm ? "true" : "false") << ",\n";
+    Out << "  \"supports_npt_1gb\": " << (R.SupportsNpt1Gb ? "true" : "false") << ",\n";
     Out << "  \"nested_svm_smoke_ok\": " << (R.NestedSvmSmokeOk ? "true" : "false") << ",\n";
     Out << "  \"nested_svm_smoke_hr\": \"" << HexU32((uint32_t)R.NestedSvmSmokeHr) << "\",\n";
     Out << "  \"smoke_partition_ok\": " << (R.SmokePartitionOk ? "true" : "false") << ",\n";

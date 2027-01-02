@@ -834,6 +834,33 @@ void TestWhpNestedSvmHelpers() {
     FakeProbe.SupportsNestedSvm = true;
     const BackendSelection SelOk = ResolveBackendSelection(BackendMode::Whp, Flags, FakeProbe, true);
     CHECK(SelOk.Ok && SelOk.Active == BackendMode::Whp);
+
+    // 6. Options 2/3/4: NCr3 layout, CR0/CR4/DR intercepts, MOV DR fallback decoder, and WHP flag gating.
+    CHECK(offsetof(SvmVmcb, NCr3) == 0x0B0u);
+    CHECK((kSvmDefaultInterceptCr & (kSvmInterceptCr0Read | kSvmInterceptCr0Write | kSvmInterceptCr4Read | kSvmInterceptCr4Write)) ==
+          (kSvmInterceptCr0Read | kSvmInterceptCr0Write | kSvmInterceptCr4Read | kSvmInterceptCr4Write));
+    CHECK(kSvmDefaultInterceptDr == 0x00FF00FFu);
+    {
+        const uint8_t MovRaxDr7[] = { 0x0F, 0x21, 0xF8 };       // mov rax, dr7
+        const uint8_t MovDr0R9[]  = { 0x41, 0x0F, 0x23, 0xC1 }; // mov dr0, r9
+        uint8_t Idx = 0; uint64_t Len = 0;
+        CHECK(DecodeSvmMovCrGpr(MovRaxDr7, sizeof(MovRaxDr7), false, Idx, Len) && Idx == 0 && Len == 3);
+        CHECK(DecodeSvmMovCrGpr(MovDr0R9, sizeof(MovDr0R9), true, Idx, Len) && Idx == 9 && Len == 4);
+    }
+    {
+        BackendFlagRequirements Gf{};
+        Gf.WatchRvaCount = 3;
+        Gf.HasStopRva = true;
+        CHECK(ResolveBackendSelection(BackendMode::Whp, Gf, FakeProbe, true).Ok); // 4 HW DR slots
+        Gf.WatchRvaCount = 4;
+        CHECK(!ResolveBackendSelection(BackendMode::Whp, Gf, FakeProbe, true).Ok); // 5 > 4 slots
+        Gf = {};
+        Gf.WatchDrvWrites = true;
+        FakeProbe.SupportsNpt1Gb = false;
+        CHECK(!ResolveBackendSelection(BackendMode::Whp, Gf, FakeProbe, true).Ok);
+        FakeProbe.SupportsNpt1Gb = true;
+        CHECK(ResolveBackendSelection(BackendMode::Whp, Gf, FakeProbe, true).Ok);
+    }
 }
 
 } // namespace
