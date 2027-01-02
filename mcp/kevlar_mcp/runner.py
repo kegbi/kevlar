@@ -192,6 +192,11 @@ class RunManager:
             if backend not in {"auto", "unicorn", "whp"}:
                 raise ValueError(f"Invalid backend: {backend!r} (expected auto, unicorn, or whp)")
             cmd.extend(["--backend", backend])
+        if opts.get("whp_nested") is not None:
+            nested = str(opts["whp_nested"])
+            if nested not in {"auto", "on", "off"}:
+                raise ValueError(f"Invalid whp_nested: {nested!r} (expected auto, on, or off)")
+            cmd.extend(["--whp-nested", nested])
         if opts.get("whp_insn_traps") is not None:
             traps = str(opts["whp_insn_traps"])
             if traps not in {"auto", "on", "off"}:

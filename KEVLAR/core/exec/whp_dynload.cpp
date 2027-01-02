@@ -176,6 +176,7 @@ void RunProbeLocked() {
         gProbe.Features = Cap.Features.AsUINT64;
         gProbe.SupportsDirtyPageTracking = (Cap.Features.DirtyPageTracking != 0) && gProbe.HasDirtyBitmapExport;
         gProbe.SupportsXsaveState = (Cap.Features.Xsave != 0) && (gProbe.HasVpStateExports || gProbe.HasLegacyXsaveExports);
+        gProbe.SupportsLocalApicEmulation = (Cap.Features.LocalApicEmulation != 0);
     }
 
     Cap = {};
@@ -234,10 +235,20 @@ void RunProbeLocked() {
         gProbe.ProcessorClockFrequency = ProcClk;
     }
 
+    gProbe.SupportsNestedVirt =
+        (gProbe.ProcessorFeaturesBanksCount >= 2) &&
+        ((gProbe.ProcessorFeaturesBank1 & (1ULL << 6)) != 0);
+    gProbe.SupportsNestedSvm =
+        gProbe.SupportsNestedVirt &&
+        gProbe.SupportsLocalApicEmulation &&
+        (gProbe.ProcessorVendor == static_cast<uint32_t>(WHvProcessorVendorAmd));
+
     // Fast capability-only probe: skip creating a throwaway smoke partition on normal runs.
     // Call ProbeWithSmokePartition() (used by --whp-check) to run the full smoke partition test.
     gProbe.SmokePartitionOk = false;
     gProbe.SmokePartitionHr = 0;
+    gProbe.NestedSvmSmokeOk = false;
+    gProbe.NestedSvmSmokeHr = 0;
     gProbe.Available = true;
     gProbe.Reason = "ok";
 }
@@ -302,6 +313,42 @@ void RunSmokePartitionLocked() {
     gProbe.SmokePartitionOk = true;
     gProbe.Available = true;
     gProbe.Reason = "ok";
+
+    if (gProbe.SupportsNestedSvm && gApi.CreateVirtualProcessor && gApi.DeleteVirtualProcessor) {
+        WHV_PARTITION_HANDLE NPart = nullptr;
+        HRESULT NHr = gApi.CreatePartition(&NPart);
+        if (SUCCEEDED(NHr) && NPart) {
+            WHV_PARTITION_PROPERTY NProp{};
+            NProp.ProcessorCount = 1;
+            NHr = gApi.SetPartitionProperty(NPart, WHvPartitionPropertyCodeProcessorCount, &NProp, sizeof(NProp.ProcessorCount));
+            if (SUCCEEDED(NHr)) {
+                NProp = {};
+                NProp.NestedVirtualization = TRUE;
+                NHr = gApi.SetPartitionProperty(NPart, WHvPartitionPropertyCodeNestedVirtualization, &NProp, sizeof(NProp.NestedVirtualization));
+            }
+            if (SUCCEEDED(NHr)) {
+                NProp = {};
+                NProp.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+                NHr = gApi.SetPartitionProperty(NPart, WHvPartitionPropertyCodeLocalApicEmulationMode, &NProp, sizeof(NProp.LocalApicEmulationMode));
+            }
+            if (SUCCEEDED(NHr)) {
+                NHr = gApi.SetupPartition(NPart);
+            }
+            if (SUCCEEDED(NHr)) {
+                NHr = gApi.CreateVirtualProcessor(NPart, 0, 0);
+                if (SUCCEEDED(NHr)) {
+                    gApi.DeleteVirtualProcessor(NPart, 0);
+                }
+            }
+            gApi.DeletePartition(NPart);
+        }
+        gProbe.NestedSvmSmokeHr = (int32_t)NHr;
+        gProbe.NestedSvmSmokeOk = SUCCEEDED(NHr);
+        if (!gProbe.NestedSvmSmokeOk) {
+            // Leave flat WHP available; only disable Nested SVM so auto mode falls back cleanly.
+            gProbe.SupportsNestedSvm = false;
+        }
+    }
 }
 
 } // namespace
@@ -352,6 +399,11 @@ std::string FormatProbeJson(const WhpProbeResult& R) {
     Out << "  \"supports_dirty_page_tracking\": " << (R.SupportsDirtyPageTracking ? "true" : "false") << ",\n";
     Out << "  \"supports_xsave_state\": " << (R.SupportsXsaveState ? "true" : "false") << ",\n";
     Out << "  \"supports_lbr\": " << (R.SupportsLbr ? "true" : "false") << ",\n";
+    Out << "  \"supports_local_apic_emulation\": " << (R.SupportsLocalApicEmulation ? "true" : "false") << ",\n";
+    Out << "  \"supports_nested_virt\": " << (R.SupportsNestedVirt ? "true" : "false") << ",\n";
+    Out << "  \"supports_nested_svm\": " << (R.SupportsNestedSvm ? "true" : "false") << ",\n";
+    Out << "  \"nested_svm_smoke_ok\": " << (R.NestedSvmSmokeOk ? "true" : "false") << ",\n";
+    Out << "  \"nested_svm_smoke_hr\": \"" << HexU32((uint32_t)R.NestedSvmSmokeHr) << "\",\n";
     Out << "  \"smoke_partition_ok\": " << (R.SmokePartitionOk ? "true" : "false") << ",\n";
     Out << "  \"smoke_partition_hr\": \"" << HexU32((uint32_t)R.SmokePartitionHr) << "\"\n";
     Out << "}\n";
@@ -379,6 +431,32 @@ bool ParseBackendMode(const char* Str, BackendMode& Out) {
     }
     if (std::strcmp(Str, "whp") == 0) {
         Out = BackendMode::Whp;
+        return true;
+    }
+    return false;
+}
+
+const char* NestedVirtPolicyName(NestedVirtPolicy P) noexcept {
+    switch (P) {
+    case NestedVirtPolicy::Auto: return "auto";
+    case NestedVirtPolicy::On:   return "on";
+    case NestedVirtPolicy::Off:  return "off";
+    }
+    return "auto";
+}
+
+bool ParseNestedVirtPolicy(const char* Str, NestedVirtPolicy& Out) noexcept {
+    if (!Str || Str[0] == '\0') return false;
+    if (std::strcmp(Str, "auto") == 0) {
+        Out = NestedVirtPolicy::Auto;
+        return true;
+    }
+    if (std::strcmp(Str, "on") == 0) {
+        Out = NestedVirtPolicy::On;
+        return true;
+    }
+    if (std::strcmp(Str, "off") == 0) {
+        Out = NestedVirtPolicy::Off;
         return true;
     }
     return false;
@@ -420,6 +498,11 @@ BackendSelection ResolveBackendSelection(
         if (!WhpExecutionImplemented) {
             Sel.Ok = false;
             Sel.ErrorMessage = "Backend 'whp' execution engine is not yet implemented (Phase D); use --backend auto or --backend unicorn";
+            return Sel;
+        }
+        if (Flags.RequestedNested == NestedVirtPolicy::On && !ProbeResult.SupportsNestedSvm) {
+            Sel.Ok = false;
+            Sel.ErrorMessage = "Option '--whp-nested on' requires AMD Nested SVM support in WHP";
             return Sel;
         }
         Sel.Ok = true;

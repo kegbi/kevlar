@@ -90,12 +90,17 @@ struct WhpExitStats {
     uint64_t IoPort = 0;
     uint64_t Exception = 0;
     uint64_t Canceled = 0;
+    uint64_t NestedCr3 = 0;
+    uint64_t NestedInvlpg = 0;
+    uint64_t NestedCr8 = 0;
+    uint64_t NestedVmexitOther = 0;
 };
 
 struct BackendTelemetry {
     std::string Requested = "auto";
     std::string Active = "unicorn";
     bool WhpAvailable = false;
+    bool WhpNestedSvm = false;
     std::string WhpProbeReason = "not_probed";
     std::string FallbackReason;
     bool FastTcg = false;
@@ -115,6 +120,10 @@ enum class WhpExitCounter : uint8_t {
     IoPort,
     Exception,
     Canceled,
+    NestedCr3,
+    NestedInvlpg,
+    NestedCr8,
+    NestedVmexitOther,
 };
 
 struct ReplayDirtyTelemetry {
@@ -210,6 +219,10 @@ struct State {
     std::atomic<uint64_t> WhpIoPort{0};
     std::atomic<uint64_t> WhpException{0};
     std::atomic<uint64_t> WhpCanceled{0};
+    std::atomic<uint64_t> WhpNestedCr3{0};
+    std::atomic<uint64_t> WhpNestedInvlpg{0};
+    std::atomic<uint64_t> WhpNestedCr8{0};
+    std::atomic<uint64_t> WhpNestedVmexitOther{0};
 };
 
 struct SysinfoModuleRecord { std::string Name; uint64_t UcBase = 0, Size = 0; };
@@ -255,6 +268,7 @@ void RecordKstructAccess(const char* StructName, uint64_t Offset, uint32_t Size,
 void RecordMmCopyMemory(bool IsPhysical, uint64_t SourceAddr, uint64_t TargetAddr, uint64_t Size, uint64_t BytesTransferred, uint32_t Status, uint64_t CallerRva);
 void SetBackendInfo(const BackendTelemetry& Info);
 void SetBackendActive(const std::string& Active, const std::string& FallbackReason = {});
+void SetWhpNestedSvm(bool Active);
 void IncrementBackendSwitches();
 void SetWhpInitSeconds(double InitSeconds);
 void RecordWhpExit(WhpExitCounter Counter) noexcept;

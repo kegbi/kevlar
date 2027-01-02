@@ -2,6 +2,7 @@
 
 #include "core/exec/cpu_backend.h"
 #include "core/exec/whp_dynload.h"
+#include "core/exec/whp_nested_svm.h"
 #include "core/exec/whp_page_tables.h"
 #include "core/exec/whp_partition.h"
 
@@ -77,6 +78,19 @@ public:
     bool GetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, WHV_REGISTER_VALUE* Vals) const;
     bool SetVpRegs(const WHV_REGISTER_NAME* Names, uint32_t Count, const WHV_REGISTER_VALUE* Vals);
 
+    // Nested SVM guest-state helpers (transparent on flat WHP).
+    bool IsNestedSvmActive() const noexcept { return NestedSvmActive_; }
+    bool IsInL1Trap() const noexcept { return InL1Trap_; }
+    void SetInL1Trap(bool V) noexcept { InL1Trap_ = V; }
+    SvmVmcb* GetVmcb() const noexcept { return Vmcb_; }
+    uint64_t GetL1LoopRip() const noexcept { return L1LoopRip_; }
+    uint64_t GetL1VmexitTrapRip() const noexcept { return L1VmexitTrapRip_; }
+    bool QueryVpInNestedL2() const noexcept;
+    bool IsGuestStateInVmcb() const noexcept;
+    bool GetGuestU64(WHV_REGISTER_NAME Name, uint64_t& Out) const;
+    bool SetGuestU64(WHV_REGISTER_NAME Name, uint64_t Val);
+    bool BounceL2ToL1ForVmcbReload(uint64_t ResumeRip);
+
     // Synchronize state between WHP VP0 and ShadowUc for legacy Unicorn hook callbacks.
     bool SyncCoreRegsToShadow(uint64_t OverrideRip = 0) const;
     bool SyncCoreRegsFromShadow(bool SyncRip = true);
@@ -104,6 +118,12 @@ private:
     bool SupportsVpStateXsave_ = false;
     bool SupportsLegacyXsave_ = false;
     bool SupportsRdtscExit_ = false;
+    bool NestedSvmActive_ = false;
+    bool InL1Trap_ = false;
+    mutable uint8_t LastSyncedCr8_ = 0;
+    SvmVmcb* Vmcb_ = nullptr;
+    uint64_t L1LoopRip_ = 0;
+    uint64_t L1VmexitTrapRip_ = 0;
     uint64_t LogicalCr3_ = 0x1AD002ULL;
     uint64_t LocalTlbEpoch_ = 0;
     // Strip PCIDE (bit 17) and PKE (bit 22) rejected on this host, plus SMAP (bit 21):

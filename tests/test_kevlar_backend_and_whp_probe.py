@@ -164,6 +164,11 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
                 "supports_dirty_page_tracking",
                 "supports_xsave_state",
                 "supports_lbr",
+                "supports_local_apic_emulation",
+                "supports_nested_virt",
+                "supports_nested_svm",
+                "nested_svm_smoke_ok",
+                "nested_svm_smoke_hr",
                 "perfmon_features",
                 "smoke_partition_ok",
             ):
@@ -374,7 +379,7 @@ class TestKevlarBackendAndWhpProbe(KevlarTestBase):
                 dbg_drv = build_synthetic_sys([], debugctl_code)
                 out_dir = root / "debugctl_whp"
                 out_dir.mkdir()
-                cp, summary = self.run_kevlar(out_dir, dbg_drv, ["--backend", "whp", "--whp-insn-traps", "off"])
+                cp, summary = self.run_kevlar(out_dir, dbg_drv, ["--backend", "whp", "--whp-insn-traps", "off", "--whp-nested", "off"])
                 self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
                 # Record outcome without assuming nested Hyper-V allows DEBUGCTL bits 0..1 when unconfigured.
                 self.assertIn(int(summary["driver_entry_status"], 16), (0, 0xC0001D90))

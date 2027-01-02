@@ -44,7 +44,8 @@ KEVLAR.exe <path-to-driver.sys> [options]
 **Execution, Backend & Telemetry:**
 - `--backend <auto|unicorn|whp>` — Select CPU backend (`auto` default: WHP when available with automatic Unicorn 2 handoff; `unicorn` forces Unicorn 2; `whp` requires WHP and fails fast if unavailable).
 - `--whp-check` — Probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable).
-- `--whp-insn-traps <auto|on|off>` — WHP `0xCC` instruction-trap policy (`auto` default: integrity-safe guard skips patching high-entropy/packed/RWX executable sections and uses native WHP intercepts).
+- `--whp-nested <auto|on|off>` — AMD Nested SVM L1 trampoline mode on WHP (`auto` default: enables full hardware MSR/CR3/INVLPG/CR8 interception with zero driver byte-patching when supported; falls back cleanly to flat WHP otherwise).
+- `--whp-insn-traps <auto|on|off>` — WHP `0xCC` instruction-trap policy (`auto` default: skipped automatically under Nested SVM; on flat WHP skips high-entropy/packed/RWX executable sections).
 - `--fast-tcg` / `--no-fast-tcg` — Enable or disable QEMU TCG block chaining on Unicorn.
 - `--host-step-simd` — Opt in to native host CPU stepping for unhandled SIMD/BMI/FMA opcodes on Unicorn.
 - `--host-cpuid` — Opt in to raw host CPUID passthrough (default is a hermetic synthetic CPUID baseline with zero host brand/stepping leakage).

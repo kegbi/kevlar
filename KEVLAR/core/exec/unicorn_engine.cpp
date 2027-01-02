@@ -191,6 +191,9 @@ bool UnicornEmu::Initialize() {
     CfgHost[0x20] = 0xC3; // CFG_CHECK_STUB_UC (+0x020): ret
     CfgHost[0x30] = 0xFF; // CFG_DISPATCH_STUB_UC (+0x030): jmp rax
     CfgHost[0x31] = 0xE0;
+    CfgHost[0x40] = 0x0F; // WHP_NESTED_VMMCALL_STUB_UC (+0x040): vmmcall
+    CfgHost[0x41] = 0x01;
+    CfgHost[0x42] = 0xD9;
 
     Err = uc_mem_map_ptr(PrimaryEngine, CFG_STUB_PAGE_UC, CFG_STUB_PAGE_SIZE, UC_PROT_READ | UC_PROT_EXEC, CfgStubMemory);
     if (Err != UC_ERR_OK) {

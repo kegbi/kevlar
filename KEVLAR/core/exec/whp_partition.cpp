@@ -27,7 +27,9 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
     uint32_t RequestedVps,
     std::string& OutErr,
     bool EnableMsrActionList,
-    bool EnablePerfmonLbr)
+    bool EnablePerfmonLbr,
+    bool EnableNestedSvm,
+    bool AllowNestedFallback)
 {
     HRESULT Hr = Api_.CreatePartition(&Part_);
     if (FAILED(Hr) || !Part_) {
@@ -49,10 +51,40 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         return false;
     }
 
+    bool AppliedNestedSvm = false;
+    if (EnableNestedSvm) {
+        Prop = {};
+        Prop.NestedVirtualization = TRUE;
+        Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeNestedVirtualization, &Prop, sizeof(Prop.NestedVirtualization));
+        if (SUCCEEDED(Hr)) {
+            Prop = {};
+            Prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+            Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeLocalApicEmulationMode, &Prop, sizeof(Prop.LocalApicEmulationMode));
+        }
+        if (SUCCEEDED(Hr)) {
+            AppliedNestedSvm = true;
+        } else {
+            Api_.DeletePartition(Part_);
+            Part_ = nullptr;
+            if (AllowNestedFallback) {
+                Logger::Log("{YEL}[WHP] Nested SVM partition properties rejected hr=0x%08lX; falling back to flat WHP{RESET}\n", Hr);
+                return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, EnableMsrActionList, EnablePerfmonLbr, false, false);
+            }
+            char Buf[64] = {};
+            std::snprintf(Buf, sizeof(Buf), "nested_svm_prop_failed_0x%08lx", (unsigned long)Hr);
+            OutErr = Buf;
+            return false;
+        }
+    }
+
     WHV_EXTENDED_VM_EXITS Ext{};
     Ext.ExceptionExit = 1;
     Ext.X64CpuidExit = 1;
-    Ext.X64MsrExit = 1;
+    if (!AppliedNestedSvm) {
+        // Under Nested SVM, L1's cold init executes WRMSR EFER/VM_HSAVE_PA natively while L2 MSRs
+        // are 100% trapped by SVM's 8 KiB MSRPM + hardware out-of-range MSR intercepts.
+        Ext.X64MsrExit = 1;
+    }
     if (SupportsRdtscExit_) {
         Ext.X64RdtscExit = 1;
     }
@@ -80,19 +112,21 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         Logger::Log("{YEL}[WHP] SetExceptionExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
     }
 
-    WHV_X64_MSR_EXIT_BITMAP Msr{};
-    Msr.UnhandledMsrs = 1;
-    Msr.TscMsrRead = 1;
-    Msr.TscMsrWrite = 1;
-    Prop = {};
-    Prop.X64MsrExitBitmap.AsUINT64 = Msr.AsUINT64 & ProbeRes.X64MsrExitBitmap;
-    Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeX64MsrExitBitmap, &Prop, sizeof(Prop));
-    if (FAILED(Hr)) {
-        Logger::Log("{YEL}[WHP] SetX64MsrExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
+    if (!AppliedNestedSvm) {
+        WHV_X64_MSR_EXIT_BITMAP Msr{};
+        Msr.UnhandledMsrs = 1;
+        Msr.TscMsrRead = 1;
+        Msr.TscMsrWrite = 1;
+        Prop = {};
+        Prop.X64MsrExitBitmap.AsUINT64 = Msr.AsUINT64 & ProbeRes.X64MsrExitBitmap;
+        Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeX64MsrExitBitmap, &Prop, sizeof(Prop));
+        if (FAILED(Hr)) {
+            Logger::Log("{YEL}[WHP] SetX64MsrExitBitmap failed hr=0x%08lX{RESET}\n", Hr);
+        }
     }
 
     bool AppliedMsrActionList = false;
-    if (EnableMsrActionList) {
+    if (!AppliedNestedSvm && EnableMsrActionList) {
         // Intercept GP/Fixed PMCs. Note: Hyper-V WHP rejects 0xE7/0xE8 (IA32_MPERF/APERF)
         // and 0x1D9 (IA32_DEBUGCTL) at SetupPartition with 0xC0350006, so they are excluded.
         static constexpr uint32_t kInterceptMsrs[] = {
@@ -115,7 +149,7 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
     }
 
     bool AppliedPerfmonLbr = false;
-    if (EnablePerfmonLbr && ProbeRes.SupportsLbr) {
+    if (!AppliedNestedSvm && EnablePerfmonLbr && ProbeRes.SupportsLbr) {
         Prop = {};
         Prop.ProcessorPerfmonFeatures.LbrSupport = 1;
         Hr = Api_.SetPartitionProperty(Part_, WHvPartitionPropertyCodeProcessorPerfmonFeatures, &Prop.ProcessorPerfmonFeatures, sizeof(Prop.ProcessorPerfmonFeatures));
@@ -130,13 +164,17 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
     if (FAILED(Hr)) {
         Api_.DeletePartition(Part_);
         Part_ = nullptr;
+        if (AppliedNestedSvm && AllowNestedFallback) {
+            Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with Nested SVM; falling back to flat WHP{RESET}\n", Hr);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, EnableMsrActionList, EnablePerfmonLbr, false, false);
+        }
         if (AppliedPerfmonLbr) {
             Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with LbrSupport; retrying without it{RESET}\n", Hr);
-            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, EnableMsrActionList, false);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, EnableMsrActionList, false, false, false);
         }
         if (AppliedMsrActionList) {
             Logger::Log("{YEL}[WHP] SetupPartition failed (hr=0x%08lX) with MsrActionList; retrying without it{RESET}\n", Hr);
-            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, false, false);
+            return ConfigureAndCreateVps(ProbeRes, RequestedVps, OutErr, false, false, false, false);
         }
         char Buf[64] = {};
         std::snprintf(Buf, sizeof(Buf), "setup_partition_failed_0x%08lx", (unsigned long)Hr);
@@ -144,6 +182,7 @@ bool WhpSharedPartition::ConfigureAndCreateVps(
         return false;
     }
     SupportsLbr_ = AppliedPerfmonLbr;
+    NestedSvmActive_ = AppliedNestedSvm;
 
     // Lazy VP creation: create only VP0 upfront; VP1..N are created on demand in AcquireVp.
     Hr = Api_.CreateVirtualProcessor(Part_, 0, 0);
@@ -186,10 +225,19 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
     SupportsLegacyXsave_ = ProbeRes.HasLegacyXsaveExports && Api_.GetVirtualProcessorXsaveState && Api_.SetVirtualProcessorXsaveState;
     SupportsRdtscExit_ = ProbeRes.SupportsRdtscExit;
 
+    WhpDynLoad::NestedVirtPolicy NestedPolicy = WhpDynLoad::NestedVirtPolicy::Auto;
+    (void)WhpDynLoad::ParseNestedVirtPolicy(KevlarGlobal::WhpNestedMode.c_str(), NestedPolicy);
+    if (NestedPolicy == WhpDynLoad::NestedVirtPolicy::On && !ProbeRes.SupportsNestedSvm) {
+        if (OutErr) *OutErr = "nested_svm_unsupported";
+        return false;
+    }
+    const bool WantNestedSvm = (NestedPolicy != WhpDynLoad::NestedVirtPolicy::Off) && ProbeRes.SupportsNestedSvm;
+    const bool AllowNestedFallback = (NestedPolicy == WhpDynLoad::NestedVirtPolicy::Auto);
+
     std::string Err;
     bool Ok = false;
     for (uint32_t Candidate : { kWhpMaxSharedVps, 4u, 1u }) {
-        if (ConfigureAndCreateVps(ProbeRes, Candidate, Err)) {
+        if (ConfigureAndCreateVps(ProbeRes, Candidate, Err, true, true, WantNestedSvm, AllowNestedFallback)) {
             Ok = true;
             break;
         }
@@ -210,10 +258,11 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         Part_ = nullptr;
         VpCount_ = 0;
         VpCreatedMask_ = 0;
+        NestedSvmActive_ = false;
         return false;
     }
-    if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
-        if (OutErr) *OutErr = "sync_regions_failed";
+    if (NestedSvmActive_ && !NestedSvm_.Initialize(Api_, Part_)) {
+        if (OutErr) *OutErr = "nested_svm_init_failed";
         PtMgr_.Shutdown(&Api_, Part_);
         for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
             if ((VpCreatedMask_ & (1u << Vp)) != 0u && Api_.DeleteVirtualProcessor) {
@@ -224,6 +273,25 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         Part_ = nullptr;
         VpCount_ = 0;
         VpCreatedMask_ = 0;
+        NestedSvmActive_ = false;
+        return false;
+    }
+    if (!PtMgr_.SyncMappedRegions(Api_, Part_, UseHwDirtyTracking_, EnableRxDirtyFallback_)) {
+        if (OutErr) *OutErr = "sync_regions_failed";
+        if (NestedSvmActive_) {
+            NestedSvm_.Shutdown(&Api_, Part_);
+        }
+        PtMgr_.Shutdown(&Api_, Part_);
+        for (uint32_t Vp = 0; Vp < VpCount_; ++Vp) {
+            if ((VpCreatedMask_ & (1u << Vp)) != 0u && Api_.DeleteVirtualProcessor) {
+                Api_.DeleteVirtualProcessor(Part_, Vp);
+            }
+        }
+        Api_.DeletePartition(Part_);
+        Part_ = nullptr;
+        VpCount_ = 0;
+        VpCreatedMask_ = 0;
+        NestedSvmActive_ = false;
         return false;
     }
 
@@ -232,15 +300,25 @@ bool WhpSharedPartition::EnsureInitialized(std::string* OutErr) {
         VpInUseMask_ = 0;
     }
     Initialized_ = true;
+    KevlarTelemetry::SetWhpNestedSvm(NestedSvmActive_);
     LARGE_INTEGER InitEnd{};
     QueryPerformanceCounter(&InitEnd);
     const double InitSec = (InitFreq.QuadPart > 0)
         ? (static_cast<double>(InitEnd.QuadPart - InitStart.QuadPart) / static_cast<double>(InitFreq.QuadPart))
         : 0.0;
     KevlarTelemetry::SetWhpInitSeconds(InitSec);
-    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d, lbr=%d, init=%.3fs){RESET}\n",
-        VpCount_, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0, SupportsLbr_ ? 1 : 0, InitSec);
+    Logger::Log("{GRN}[WHP] Shared partition ready (vps=%u, nested_svm=%d, hw_dirty=%d, xsave_vp_state=%d, rdtsc_exit=%d, lbr=%d, init=%.3fs){RESET}\n",
+        VpCount_, NestedSvmActive_ ? 1 : 0, UseHwDirtyTracking_ ? 1 : 0, SupportsVpStateXsave_ ? 1 : 0, SupportsRdtscExit_ ? 1 : 0, SupportsLbr_ ? 1 : 0, InitSec);
     return true;
+}
+
+bool WhpSharedPartition::EnsureVpColdInitialized(uint32_t VpIndex) {
+    std::shared_lock<std::shared_mutex> ReadLock(PartLock_);
+    if (!Initialized_ || !Part_ || !NestedSvmActive_) return true;
+    const auto& ProbeRes = WhpDynLoad::Probe();
+    WHV_PROCESSOR_XSAVE_FEATURES XsaveCaps{};
+    XsaveCaps.AsUINT64 = ProbeRes.XsaveFeatures;
+    return NestedSvm_.EnsureVpColdInitialized(Api_, Part_, VpIndex, XsaveCaps.XsaveSupport != 0);
 }
 
 void WhpSharedPartition::Shutdown() {
@@ -252,6 +330,9 @@ void WhpSharedPartition::Shutdown() {
                 Api_.CancelRunVirtualProcessor(Part_, Vp, 0);
             }
         }
+    }
+    if (NestedSvmActive_) {
+        NestedSvm_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
     }
     PtMgr_.Shutdown(Part_ ? &Api_ : nullptr, Part_);
     if (Part_) {
@@ -271,6 +352,7 @@ void WhpSharedPartition::Shutdown() {
     }
     VpCount_ = 0;
     VpCreatedMask_ = 0;
+    NestedSvmActive_ = false;
     Initialized_ = false;
 }
 

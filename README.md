@@ -144,7 +144,8 @@ KEVLAR.exe <driver.sys> [options]
 | `--no-fast-tcg` | Disable TCG block chaining (even under `--backend auto`) |
 | `--backend <unicorn\|auto\|whp>` | Select CPU backend (`auto` default: runs on WHP when available with automatic Unicorn handoff, or falls back to Unicorn + auto-`--fast-tcg`; `unicorn` forces Unicorn 2; `whp` requires WHP and fails fast if unavailable or incompatible) |
 | `--whp-check` | Dynamically probe Windows Hypervisor Platform (`WinHvPlatform.dll`) capabilities and exit (`0` available, `2` unavailable) |
-| `--whp-insn-traps <auto\|on\|off>` | WHP `0xCC` instruction-trap policy (`auto` default: integrity-safe guard skips patching high-entropy/packed/RWX exec sections and relies on native WHP intercepts) |
+| `--whp-nested <auto\|on\|off>` | AMD Nested SVM L1 trampoline mode on WHP (`auto` default: enables full hardware MSR/CR3/INVLPG/CR8 interception with zero driver byte-patching when supported; falls back cleanly to flat WHP otherwise) |
+| `--whp-insn-traps <auto\|on\|off>` | WHP `0xCC` instruction-trap policy (`auto` default: skipped automatically under Nested SVM; on flat WHP skips high-entropy/packed/RWX exec sections) |
 | `--whp-cov-nodes <file>` | Opt-in WHP one-shot `0xCC` coverage node RVAs file (one per line) backed by `DirtyPageTracker` pristine 4 KB page snapshots |
 | `--whp-cov-range <lo:hi>` | Opt-in WHP one-shot `0xCC` Zydis BB-head scan RVA range |
 | `--whp-cov-out <file>` | Write WHP one-shot node coverage JSON report (`hit_rvas`, `missed_rvas`, `pristine_forked_pages`) |
@@ -226,7 +227,7 @@ Pass a strict RFC-8259 JSON file containing an `"ops"` array (or a top-level arr
 
 ## Companion Tools: MCP Server, `pdb_layout` & CI
 
-- **Local Python stdio MCP Server (`mcp/`)**: Zero-dependency Python 3.10+ JSON-RPC 2.0 server (`python -m kevlar_mcp` with `PYTHONPATH=mcp`; sample config in [`.mcp.json`](.mcp.json)). Exposes `inspect_driver`, `run_driver` (incl. `backend`, `whp_insn_traps`, `host_cpuid`, `no_fast_tcg`, and `whp_cov_{nodes,range,out}`), `wait_run`, `cancel_run`, `get_run`, `list_runs`, `read_run_log`, `search_run_log`, `diff_runs`, `get_coverage_summary`, and `prune_runs`. Set `KEVLAR_MCP_ALLOWLIST` to restrict accessible paths.
+- **Local Python stdio MCP Server (`mcp/`)**: Zero-dependency Python 3.10+ JSON-RPC 2.0 server (`python -m kevlar_mcp` with `PYTHONPATH=mcp`; sample config in [`.mcp.json`](.mcp.json)). Exposes `inspect_driver`, `run_driver` (incl. `backend`, `whp_nested`, `whp_insn_traps`, `host_cpuid`, `no_fast_tcg`, and `whp_cov_{nodes,range,out}`), `wait_run`, `cancel_run`, `get_run`, `list_runs`, `read_run_log`, `search_run_log`, `diff_runs`, `get_coverage_summary`, and `prune_runs`. Set `KEVLAR_MCP_ALLOWLIST` to restrict accessible paths.
 - **DIA `pdb_layout` Generator (`tools/pdb_layout/`)**: Uses the Visual Studio DIA SDK to emit `#define GEN_<STRUCT>_SIZE` / `GEN_<STRUCT>_<FIELD>_OFFSET` headers from a local `ntoskrnl.pdb` (built automatically by CMake when DIA SDK is present, or via `tools\pdb_layout\build_pdb_layout.bat`).
 - **GitHub Actions CI (`.github/workflows/build.yml`)**: Builds Release x64 on `windows-2022` with cached vcpkg dependencies, runs `ctest --preset vs2022-release --output-on-failure`, and uploads Release artifacts.
 

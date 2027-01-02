@@ -52,6 +52,12 @@ void SetBackendActive(const std::string& Active, const std::string& FallbackReas
     }
 }
 
+void SetWhpNestedSvm(bool Active) {
+    auto& S = Get();
+    std::lock_guard<std::mutex> G(S.Lock);
+    S.Backend.WhpNestedSvm = Active;
+}
+
 void IncrementBackendSwitches() {
     auto& S = Get();
     std::lock_guard<std::mutex> G(S.Lock);
@@ -76,8 +82,12 @@ void RecordWhpExit(WhpExitCounter Counter) noexcept {
     case WhpExitCounter::Rdtsc:        S.WhpRdtsc.fetch_add(1, std::memory_order_relaxed); break;
     case WhpExitCounter::Msr:          S.WhpMsr.fetch_add(1, std::memory_order_relaxed); break;
     case WhpExitCounter::IoPort:       S.WhpIoPort.fetch_add(1, std::memory_order_relaxed); break;
-    case WhpExitCounter::Exception:    S.WhpException.fetch_add(1, std::memory_order_relaxed); break;
-    case WhpExitCounter::Canceled:     S.WhpCanceled.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Exception:         S.WhpException.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::Canceled:          S.WhpCanceled.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedCr3:         S.WhpNestedCr3.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedInvlpg:      S.WhpNestedInvlpg.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedCr8:         S.WhpNestedCr8.fetch_add(1, std::memory_order_relaxed); break;
+    case WhpExitCounter::NestedVmexitOther: S.WhpNestedVmexitOther.fetch_add(1, std::memory_order_relaxed); break;
     }
 }
 
@@ -123,6 +133,7 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
     Out << "    \"requested\": \"" << JsonEscape(S.Backend.Requested) << "\",\n";
     Out << "    \"active\": \"" << JsonEscape(S.Backend.Active) << "\",\n";
     Out << "    \"whp_available\": " << (S.Backend.WhpAvailable ? "true" : "false") << ",\n";
+    Out << "    \"whp_nested_svm\": " << (S.Backend.WhpNestedSvm ? "true" : "false") << ",\n";
     Out << "    \"whp_probe_reason\": \"" << JsonEscape(S.Backend.WhpProbeReason) << "\",\n";
     Out << "    \"fallback_reason\": \"" << JsonEscape(S.Backend.FallbackReason) << "\",\n";
     Out << "    \"fast_tcg\": " << (S.Backend.FastTcg ? "true" : "false") << ",\n";
@@ -139,7 +150,11 @@ void WriteExtendedSummaryFields(std::ostream& Out, const State& S) {
     Out << "      \"msr\": " << S.WhpMsr.load(std::memory_order_relaxed) << ",\n";
     Out << "      \"io_port\": " << S.WhpIoPort.load(std::memory_order_relaxed) << ",\n";
     Out << "      \"exception\": " << S.WhpException.load(std::memory_order_relaxed) << ",\n";
-    Out << "      \"canceled\": " << S.WhpCanceled.load(std::memory_order_relaxed) << "\n";
+    Out << "      \"canceled\": " << S.WhpCanceled.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_cr3\": " << S.WhpNestedCr3.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_invlpg\": " << S.WhpNestedInvlpg.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_cr8\": " << S.WhpNestedCr8.load(std::memory_order_relaxed) << ",\n";
+    Out << "      \"nested_vmexit_other\": " << S.WhpNestedVmexitOther.load(std::memory_order_relaxed) << "\n";
     Out << "    }\n";
     Out << "  }";
     if (S.ReplayDirty.Checkpoints > 0) {

@@ -34,6 +34,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "fast_tcg": {"type": "boolean"},
                 "no_fast_tcg": {"type": "boolean"},
                 "backend": {"type": "string", "enum": ["auto", "unicorn", "whp"]},
+                "whp_nested": {"type": "string", "enum": ["auto", "on", "off"]},
                 "whp_insn_traps": {"type": "string", "enum": ["auto", "on", "off"]},
                 "host_cpuid": {"type": "boolean"},
                 "host_step_simd": {"type": "boolean"},

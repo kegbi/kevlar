@@ -117,6 +117,33 @@ bool TryFastApiCall(
         B.SetVpRegs(W, 2, V);
     };
 
+    auto SetCr8Ret = [&](bool HasRax, uint64_t RaxVal, uint8_t NewIrql, uint64_t Rsp, uint64_t RetAddr) {
+        UnicornEmu::SetEngineIrql(Uc, NewIrql);
+        if (B.IsNestedSvmActive()) {
+            WHV_REGISTER_NAME W[3];
+            WHV_REGISTER_VALUE WV[3]{};
+            uint32_t N = 0;
+            if (HasRax) { W[N] = WHvX64RegisterRax; WV[N].Reg64 = RaxVal; ++N; }
+            W[N] = WHvX64RegisterRsp; WV[N].Reg64 = Rsp + 8ULL; ++N;
+            W[N] = WHvX64RegisterRip; WV[N].Reg64 = RetAddr; ++N;
+            B.SetVpRegs(W, N, WV);
+            if ((NewIrql & 0xFu) != (ExitCr8 & 0xFu)) {
+                if (B.BounceL2ToL1ForVmcbReload(RetAddr)) {
+                    B.SetGuestU64(WHvX64RegisterCr8, NewIrql);
+                }
+            }
+            return;
+        }
+        WHV_REGISTER_NAME W[4];
+        WHV_REGISTER_VALUE WV[4]{};
+        uint32_t N = 0;
+        if (HasRax) { W[N] = WHvX64RegisterRax; WV[N].Reg64 = RaxVal; ++N; }
+        W[N] = WHvX64RegisterCr8; WV[N].Reg64 = NewIrql; ++N;
+        W[N] = WHvX64RegisterRsp; WV[N].Reg64 = Rsp + 8ULL; ++N;
+        W[N] = WHvX64RegisterRip; WV[N].Reg64 = RetAddr; ++N;
+        B.SetVpRegs(W, N, WV);
+    };
+
     uint64_t RetAddr = 0;
     if (IsIrqlGet || IsThreadGet || IsTimeInc) {
         uint64_t Rsp = 0;
@@ -130,11 +157,7 @@ bool TryFastApiCall(
     if (IsRaiseDpc) {
         uint64_t Rsp = 0;
         if (!B.GetVpU64(WHvX64RegisterRsp, Rsp) || !PopAndRecord(Rsp, RetAddr)) return false;
-        UnicornEmu::SetEngineIrql(Uc, 2u);
-        WHV_REGISTER_NAME W[4] = { WHvX64RegisterRax, WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE WV[4]{};
-        WV[0].Reg64 = ExitCr8 & 0xFu; WV[1].Reg64 = 2ULL; WV[2].Reg64 = Rsp + 8ULL; WV[3].Reg64 = RetAddr;
-        B.SetVpRegs(W, 4, WV);
+        SetCr8Ret(true, ExitCr8 & 0xFu, 2u, Rsp, RetAddr);
         return true;
     }
     if (IsPsLookup || IsSListPush || IsSpinRel) {
@@ -159,11 +182,7 @@ bool TryFastApiCall(
             }
         }
         const uint8_t NewIrql = static_cast<uint8_t>(RV[1].Reg64 & 0xFFu);
-        UnicornEmu::SetEngineIrql(Uc, NewIrql);
-        WHV_REGISTER_NAME W[3] = { WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE WV[3]{};
-        WV[0].Reg64 = NewIrql; WV[1].Reg64 = RV[2].Reg64 + 8ULL; WV[2].Reg64 = RetAddr;
-        B.SetVpRegs(W, 3, WV);
+        SetCr8Ret(false, 0, NewIrql, RV[2].Reg64, RetAddr);
         return true;
     }
     WHV_REGISTER_NAME R[2] = { WHvX64RegisterRcx, WHvX64RegisterRsp };
@@ -198,11 +217,7 @@ bool TryFastApiCall(
                 }
             }
         }
-        UnicornEmu::SetEngineIrql(Uc, 2u);
-        WHV_REGISTER_NAME W[4] = { WHvX64RegisterRax, WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE WV[4]{};
-        WV[0].Reg64 = ExitCr8 & 0xFu; WV[1].Reg64 = 2ULL; WV[2].Reg64 = RV[1].Reg64 + 8ULL; WV[3].Reg64 = RetAddr;
-        B.SetVpRegs(W, 4, WV);
+        SetCr8Ret(true, ExitCr8 & 0xFu, 2u, RV[1].Reg64, RetAddr);
         return true;
     }
     if (IsRtlRand) {
@@ -212,20 +227,12 @@ bool TryFastApiCall(
     }
     if (IsRaise) {
         const uint8_t NewIrql = static_cast<uint8_t>(RV[0].Reg64 & 0xFFu);
-        UnicornEmu::SetEngineIrql(Uc, NewIrql);
-        WHV_REGISTER_NAME W[4] = { WHvX64RegisterRax, WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE WV[4]{};
-        WV[0].Reg64 = ExitCr8 & 0xFu; WV[1].Reg64 = NewIrql; WV[2].Reg64 = RV[1].Reg64 + 8ULL; WV[3].Reg64 = RetAddr;
-        B.SetVpRegs(W, 4, WV);
+        SetCr8Ret(true, ExitCr8 & 0xFu, NewIrql, RV[1].Reg64, RetAddr);
         return true;
     }
     if (IsLower) {
         const uint8_t NewIrql = static_cast<uint8_t>(RV[0].Reg64 & 0xFFu);
-        UnicornEmu::SetEngineIrql(Uc, NewIrql);
-        WHV_REGISTER_NAME W[3] = { WHvX64RegisterCr8, WHvX64RegisterRsp, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE WV[3]{};
-        WV[0].Reg64 = NewIrql; WV[1].Reg64 = RV[1].Reg64 + 8ULL; WV[2].Reg64 = RetAddr;
-        B.SetVpRegs(W, 3, WV);
+        SetCr8Ret(false, 0, NewIrql, RV[1].Reg64, RetAddr);
         return true;
     }
     if (RV[0].Reg64 != 0) {
@@ -270,7 +277,7 @@ bool TryBounceStepOnShadowUc(WhpBackend& B, uint64_t Rip, bool IsRepIo, bool& Ou
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
         B.SyncFullStateFromShadow(false);
-        B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+        B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
         OutHandled = true;
         return false;
     }

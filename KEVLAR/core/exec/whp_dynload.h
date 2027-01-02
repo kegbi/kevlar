@@ -135,6 +135,11 @@ struct WhpProbeResult {
     bool SupportsDirtyPageTracking = false;
     bool SupportsXsaveState = false;
     bool SupportsLbr = false;
+    bool SupportsLocalApicEmulation = false;
+    bool SupportsNestedVirt = false;
+    bool SupportsNestedSvm = false;
+    bool NestedSvmSmokeOk = false;
+    int32_t NestedSvmSmokeHr = 0;
     bool SmokePartitionOk = false;
     int32_t SmokePartitionHr = 0;
     bool Available = false;
@@ -145,6 +150,12 @@ enum class BackendMode {
     Unicorn,
     Auto,
     Whp,
+};
+
+enum class NestedVirtPolicy {
+    Auto,
+    On,
+    Off,
 };
 
 struct BackendFlagRequirements {
@@ -165,6 +176,7 @@ struct BackendFlagRequirements {
     bool HostStepSimd = false;
     bool ExplicitFastTcg = false;
     bool ExplicitNoFastTcg = false;
+    NestedVirtPolicy RequestedNested = NestedVirtPolicy::Auto;
     size_t WatchRvaCount = 0;
 };
 
@@ -187,6 +199,8 @@ std::string FormatProbeJson(const WhpProbeResult& R);
 
 const char* BackendModeName(BackendMode M);
 bool ParseBackendMode(const char* Str, BackendMode& Out);
+const char* NestedVirtPolicyName(NestedVirtPolicy P) noexcept;
+bool ParseNestedVirtPolicy(const char* Str, NestedVirtPolicy& Out) noexcept;
 BackendSelection ResolveBackendSelection(
     BackendMode Requested,
     const BackendFlagRequirements& Flags,

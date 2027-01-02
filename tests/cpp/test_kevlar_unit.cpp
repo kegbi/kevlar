@@ -2,6 +2,7 @@
 #include "core/exec/cpu_backend.h"
 #include "core/exec/whp_coverage.h"
 #include "core/exec/whp_insn_traps.h"
+#include "core/exec/whp_nested_svm.h"
 #include "core/exec/whp_dynload.h"
 #include "core/memory/dirty_page_tracker.h"
 #include "core/io/ioctl_framing_xxtea.h"
@@ -758,6 +759,83 @@ void TestWhpTrapPolicyAndIntegrityGuard() {
     Traps.Reset();
 }
 
+void TestWhpNestedSvmHelpers() {
+    using namespace KevlarBackend;
+    using namespace WhpDynLoad;
+
+    // 1. VMCB layout & size invariants (AMD APM Vol 2 Appendix B).
+    CHECK(sizeof(SvmVmcb) == 0x1000u);
+    CHECK(offsetof(SvmVmcb, InterceptCr) == 0x000u);
+    CHECK(offsetof(SvmVmcb, MsrpmBasePa) == 0x048u);
+    CHECK(offsetof(SvmVmcb, VTpr) == 0x060u);
+    CHECK(offsetof(SvmVmcb, ExitCode) == 0x070u);
+    CHECK(kSvmExitInvlpga == 0x7AULL);
+    CHECK((kSvmDefaultInterceptMisc1 & kSvmInterceptMisc1Invlpga) != 0u);
+    CHECK((kSvmDefaultInterceptMisc2 & (1u << 7)) == 0u); // Bit 7 is RDTSCP, must stay 0 for L0 X64RdtscExit
+    CHECK(offsetof(SvmVmcb, NRip) == 0x0C8u);
+    CHECK(offsetof(SvmVmcb, Cs) == 0x410u);
+    CHECK(offsetof(SvmVmcb, Efer) == 0x4D0u);
+    CHECK(offsetof(SvmVmcb, Cr3) == 0x550u);
+    CHECK(offsetof(SvmVmcb, Rip) == 0x578u);
+    CHECK(offsetof(SvmVmcb, Rsp) == 0x5D8u);
+    CHECK(offsetof(SvmVmcb, Rax) == 0x5F8u);
+    CHECK(offsetof(SvmVmcb, Cr2) == 0x640u);
+    CHECK(offsetof(SvmVmcb, GPat) == 0x668u);
+
+    // 2. WHP <-> SVM 12-bit segment attribute conversion round-trip.
+    CHECK(WhpSegAttrToSvm(0x209Bu) == 0x029Bu && SvmSegAttrToWhp(0x029Bu) == 0x209Bu);
+    CHECK(WhpSegAttrToSvm(0xA09Bu) == 0x0A9Bu && SvmSegAttrToWhp(0x0A9Bu) == 0xA09Bu);
+    CHECK(WhpSegAttrToSvm(0xC093u) == 0x0C93u && SvmSegAttrToWhp(0x0C93u) == 0xC093u);
+    CHECK(WhpSegAttrToSvm(0x0093u) == 0x0093u && SvmSegAttrToWhp(0x0093u) == 0x0093u);
+    CHECK(WhpSegAttrToSvm(0x008Bu) == 0x008Bu && SvmSegAttrToWhp(0x008Bu) == 0x008Bu);
+
+    // 3. AMD DecodeAssists / ModRM GPR index ordering (differs from WhpBackend::GprRegName!).
+    CHECK(SvmGprIndexToWhpReg(0) == WHvX64RegisterRax);
+    CHECK(SvmGprIndexToWhpReg(1) == WHvX64RegisterRcx);
+    CHECK(SvmGprIndexToWhpReg(2) == WHvX64RegisterRdx);
+    CHECK(SvmGprIndexToWhpReg(3) == WHvX64RegisterRbx);
+    CHECK(SvmGprIndexToWhpReg(4) == WHvX64RegisterRsp);
+    CHECK(SvmGprIndexToWhpReg(5) == WHvX64RegisterRbp);
+    CHECK(SvmGprIndexToWhpReg(6) == WHvX64RegisterRsi);
+    CHECK(SvmGprIndexToWhpReg(7) == WHvX64RegisterRdi);
+    CHECK(SvmGprIndexToWhpReg(9) == WHvX64RegisterR9);
+    CHECK(SvmGprIndexToWhpReg(15) == WHvX64RegisterR15);
+    CHECK(SvmGprIndexToUcReg(1) == 39 /*UC_X86_REG_RCX*/ || SvmGprIndexToUcReg(1) != SvmGprIndexToUcReg(3));
+    CHECK(IsVmcbOwnedWhpReg(WHvX64RegisterRip) && IsVmcbOwnedWhpReg(WHvX64RegisterRax));
+    CHECK(IsVmcbOwnedWhpReg(WHvX64RegisterRsp) && IsVmcbOwnedWhpReg(WHvX64RegisterCr3));
+    CHECK(!IsVmcbOwnedWhpReg(WHvX64RegisterRcx) && !IsVmcbOwnedWhpReg(WHvX64RegisterCr8));
+
+    // 4. Fallback MOV CRx decoder (when DecodeAssists bit 63 is clear).
+    {
+        const uint8_t MovR9Cr3[] = { 0x41, 0x0F, 0x20, 0xD9 }; // mov r9, cr3
+        uint8_t Idx = 0; uint64_t Len = 0;
+        CHECK(DecodeSvmMovCrGpr(MovR9Cr3, sizeof(MovR9Cr3), false, Idx, Len));
+        CHECK(Idx == 9 && Len == 4);
+        const uint8_t MovCr3R9[] = { 0x41, 0x0F, 0x22, 0xD9 }; // mov cr3, r9
+        CHECK(DecodeSvmMovCrGpr(MovCr3R9, sizeof(MovCr3R9), true, Idx, Len));
+        CHECK(Idx == 9 && Len == 4);
+    }
+
+    // 5. NestedVirtPolicy parser & backend policy fail-fast check.
+    NestedVirtPolicy Pol = NestedVirtPolicy::Auto;
+    CHECK(ParseNestedVirtPolicy("auto", Pol) && Pol == NestedVirtPolicy::Auto);
+    CHECK(ParseNestedVirtPolicy("on", Pol) && Pol == NestedVirtPolicy::On);
+    CHECK(ParseNestedVirtPolicy("off", Pol) && Pol == NestedVirtPolicy::Off);
+    CHECK(!ParseNestedVirtPolicy("bogus", Pol));
+
+    WhpProbeResult FakeProbe{};
+    FakeProbe.Available = true;
+    FakeProbe.Reason = "ok";
+    FakeProbe.SupportsNestedSvm = false;
+    BackendFlagRequirements Flags{};
+    Flags.RequestedNested = NestedVirtPolicy::On;
+    const BackendSelection SelFail = ResolveBackendSelection(BackendMode::Whp, Flags, FakeProbe, true);
+    CHECK(!SelFail.Ok);
+    FakeProbe.SupportsNestedSvm = true;
+    const BackendSelection SelOk = ResolveBackendSelection(BackendMode::Whp, Flags, FakeProbe, true);
+    CHECK(SelOk.Ok && SelOk.Active == BackendMode::Whp);
+}
+
 } // namespace
 
 int main() {
@@ -775,8 +853,9 @@ int main() {
     TestWhpNodeCoverage();
     TestWhpInsnTraps();
     TestWhpTrapPolicyAndIntegrityGuard();
+    TestWhpNestedSvmHelpers();
     if (gFailures == 0) {
-        std::printf("kevlar_cpp_unit_tests: ALL 14 SUITES PASSED\n");
+        std::printf("kevlar_cpp_unit_tests: ALL 15 SUITES PASSED\n");
         return 0;
     }
     std::fprintf(stderr, "kevlar_cpp_unit_tests: %d FAILURE(S)\n", gFailures);

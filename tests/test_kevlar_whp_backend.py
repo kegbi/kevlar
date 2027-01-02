@@ -31,7 +31,7 @@ from _synth_pe64 import (
 )
 
 
-def _whp_available(exe: Path) -> bool:
+def _whp_probe(exe: Path) -> dict[str, object]:
     cp = subprocess.run(
         [str(exe), "--whp-check"],
         capture_output=True,
@@ -40,7 +40,21 @@ def _whp_available(exe: Path) -> bool:
         errors="replace",
         timeout=15,
     )
-    return cp.returncode == 0
+    if cp.returncode != 0:
+        return {}
+    try:
+        return json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        return {}
+
+
+def _whp_available(exe: Path) -> bool:
+    return bool(_whp_probe(exe).get("available"))
+
+
+def _nested_svm_available(exe: Path) -> bool:
+    p = _whp_probe(exe)
+    return bool(p.get("supports_nested_svm")) and bool(p.get("nested_svm_smoke_ok"))
 
 
 def _build_whp_kernel_parity_sys() -> bytes:
@@ -414,7 +428,8 @@ class TestKevlarWhpBackend(KevlarTestBase):
 
             a_dir = root / "auto"
             a_dir.mkdir()
-            cp_a, sum_a = self.run_kevlar(a_dir, drv, ["--backend", "auto"])
+            # Keep flat-WHP -> Unicorn APC/CR8 handoff regression-tested explicitly.
+            cp_a, sum_a = self.run_kevlar(a_dir, drv, ["--backend", "auto", "--whp-nested", "off"])
             self.assertEqual(cp_a.returncode, 0, cp_a.stdout + cp_a.stderr)
             self.assertEqual(int(sum_a["driver_entry_status"], 16), 0, json.dumps(sum_a, indent=2))
             ba = sum_a["backend"]
@@ -1082,6 +1097,328 @@ class TestKevlarWhpBackend(KevlarTestBase):
                 )
                 self.assertEqual(summary["backend"]["active"], backend)
                 self.assertEqual(summary["backend"]["switches"], 0)
+
+    def test_whp_nested_svm_full_msr_and_zero_patching_integrity(self) -> None:
+        """Verify Nested SVM catches 0x1D9/0xE7/0xE8/LSTAR/EFER/KVM-probe/dynamic MSRs with zero 0xCC patches."""
+        assert self.kevlar_exe is not None
+        if not _nested_svm_available(self.kevlar_exe):
+            self.skipTest("AMD Nested SVM unavailable on this host")
+
+        imports = ["ExAllocatePoolWithTag", "__C_specific_handler"]
+        # High-entropy padding in .data isn't needed; verify zero 0xCC byte in .text directly via runtime scan!
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            a.label("fn_begin")
+            a.push_reg(RBX)
+            a.push_reg(R12)
+            a.sub_rsp(0x28)
+            a.label("prolog_end")
+
+            # 1) Runtime self-integrity scan over [fn_begin..fn_end): MUST contain zero 0xCC bytes!
+            # Load 0xCC via al = 0xCB + 1 so this scanner itself contains no literal 0xCC byte.
+            a.emit(b"\xB0\xCB")      # mov al, 0xCB
+            a.emit(b"\xFE\xC0")      # inc al (al = 0xCC)
+            a.lea_reg_label(RCX, "fn_begin")
+            a.lea_reg_label(RDX, "fn_end")
+            a.label("scan_loop")
+            a.emit(b"\x48\x39\xD1")  # cmp rcx, rdx
+            a.emit(b"\x73\x10")      # jae +16 (scan_ok)
+            a.emit(b"\x38\x01")      # cmp byte ptr [rcx], al
+            a.jz("fail_patched")
+            a.emit(b"\x48\xFF\xC1")  # inc rcx
+            a.jmp_label("scan_loop")
+            a.label("scan_ok")
+
+            # 2) IA32_DEBUGCTL (0x1D9): write 3, readback must equal 3, then restore.
+            a.mov_reg_imm64(RCX, 0x1D9)
+            a.emit(b"\x0F\x32")              # rdmsr
+            a.emit(b"\x48\xC1\xE2\x20")
+            a.emit(b"\x48\x09\xD0")
+            a.mov_reg_reg(RBX, RAX)          # save orig
+            a.mov_reg_imm64(RAX, 3)
+            a.xor_reg_reg(RDX)
+            a.emit(b"\x0F\x30")              # wrmsr
+            a.emit(b"\x0F\x32")              # rdmsr
+            a.emit(b"\x48\xC1\xE2\x20")
+            a.emit(b"\x48\x09\xD0")
+            a.emit(b"\x48\x83\xF8\x03")      # cmp rax, 3
+            a.jnz("fail_debugctl")
+            a.mov_reg_reg(RAX, RBX)
+            a.mov_reg_reg(RDX, RBX)
+            a.emit(b"\x48\xC1\xEA\x20")
+            a.emit(b"\x0F\x30")              # restore
+
+            # 3) IA32_MPERF (0xE7) & IA32_APERF (0xE8)
+            a.mov_reg_imm64(RCX, 0xE7)
+            a.emit(b"\x0F\x32")
+            a.mov_reg_imm64(RCX, 0xE8)
+            a.emit(b"\x0F\x32")
+
+            # 4) IA32_LSTAR (0xC0000082) non-zero synthetic value
+            a.mov_reg_imm64(RCX, 0xC0000082)
+            a.emit(b"\x0F\x32")
+            a.emit(b"\x48\xC1\xE2\x20")
+            a.emit(b"\x48\x09\xD0")
+            a.test_rax_rax()
+            a.jz("fail_lstar")
+
+            # 5) IA32_EFER (0xC0000080): SVME (bit 12 = 0x1000) MUST be hidden (0)!
+            a.mov_reg_imm64(RCX, 0xC0000080)
+            a.emit(b"\x0F\x32")
+            a.emit(b"\x25\x00\x10\x00\x00")  # and eax, 0x1000
+            a.jnz("fail_svme_leak")
+
+            # 6) Out-of-range KVM probe MSR 0x4B564D00 -> #GP caught by SEH!
+            a.label("try_kvm_begin")
+            a.mov_reg_imm64(RCX, 0x4B564D00)
+            a.emit(b"\x0F\x32")
+            a.mov_reg_imm64(RAX, 0xC0002006)
+            a.jmp_label("epilog")
+            a.label("try_kvm_end")
+            a.label("except_kvm")
+            a.cmp_eax_imm32(0xC0000096)      # STATUS_PRIVILEGED_INSTRUCTION
+            a.jnz("fail_kvm_code")
+
+            # 7) Dynamically allocated code in NonPagedPool: RDMSR 0x1D9 + MOV RAX, CR3; RET
+            a.xor_reg_reg(RCX)
+            a.mov_reg_imm64(RDX, 0x100)
+            a.mov_reg_imm64(R8, 0x4D56534E)  # 'NSVM'
+            a.call_iat(iat["ExAllocatePoolWithTag"])
+            a.test_rax_rax()
+            a.jz("fail_pool")
+            a.mov_reg_reg(R12, RAX)
+            # Emit: B9 D9 01 00 00 (mov ecx, 0x1D9); 0F 32 (rdmsr); 0F 20 D8 (mov rax, cr3); C3 (ret)
+            dyn = bytes([0xB9, 0xD9, 0x01, 0x00, 0x00, 0x0F, 0x32, 0x0F, 0x20, 0xD8, 0xC3])
+            for off in range(0, len(dyn), 4):
+                chunk = dyn[off : off + 4].ljust(4, b"\x90")
+                val = struct.unpack("<I", chunk)[0]
+                a.emit(b"\x41\xC7\x44\x24" + bytes([off]) + struct.pack("<I", val))
+            a.emit(b"\x41\xFF\xD4")          # call r12
+            a.mov_reg_imm64(RCX, 0x1AD002)
+            a.cmp_rax_reg(RCX)
+            a.jnz("fail_dyn_cr3")
+
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+
+            for name, code_val in (
+                ("fail_patched",  0xC0002001),
+                ("fail_debugctl", 0xC0002002),
+                ("fail_lstar",    0xC0002003),
+                ("fail_svme_leak",0xC0002004),
+                ("fail_kvm_code", 0xC0002005),
+                ("fail_pool",     0xC0002007),
+                ("fail_dyn_cr3",  0xC0002008),
+            ):
+                a.label(name)
+                a.mov_reg_imm64(RAX, code_val)
+                a.jmp_label("epilog")
+
+            a.label("epilog")
+            a.add_rsp(0x28)
+            a.pop_reg(R12)
+            a.pop_reg(RBX)
+            a.ret()
+            a.label("fn_end")
+            a.label("csh_thunk")
+            a.emit(b"\xFF\x25" + struct.pack("<i", iat["__C_specific_handler"] - (a.rva + 6)))
+            return 0x1000
+
+        def unwind(a: Asm64, _iat: dict[str, int], unw_rva: int):
+            ps = a.labels["prolog_end"] - a.labels["fn_begin"]
+            unw = struct.pack("<BBBB", 0x09, ps, 3, 0) + struct.pack("<BBBBBBH", ps, 0x62, 3, 0xC0, 1, 0x30, 0)
+            unw += struct.pack("<IIIIII", a.labels["csh_thunk"], 1, a.labels["try_kvm_begin"], a.labels["try_kvm_end"], 1, a.labels["except_kvm"])
+            return unw, [(a.labels["fn_begin"], a.labels["fn_end"], unw_rva)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys(imports, code, unwind_builder=unwind), ["--backend", "auto"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            b = summary["backend"]
+            self.assertEqual(b["active"], "whp")
+            self.assertTrue(b["whp_nested_svm"], json.dumps(b, indent=2))
+            self.assertEqual(b["switches"], 0)
+            self.assertGreaterEqual(b["whp_exits"]["msr"], 6)
+            self.assertGreaterEqual(b["whp_exits"]["nested_cr3"], 1)
+            self.assertEqual(summary["seh_count"], 1)
+            msrs = {int(m["msr"], 16) for m in summary["rdmsr_probes"]}
+            self.assertTrue(
+                {0x1D9, 0xE7, 0xE8, 0xC0000080, 0xC0000082, 0x4B564D00}.issubset(msrs),
+                f"missing MSR probes: {sorted(hex(x) for x in msrs)}",
+            )
+
+    def test_whp_nested_svm_cr3_invlpg_and_hide_svm_ud(self) -> None:
+        """Verify MOV r9, CR3 (non-RAX ModRM index), MOV CR3, r9, INVLPG, and VMMCALL -> #UD."""
+        assert self.kevlar_exe is not None
+        if not _nested_svm_available(self.kevlar_exe):
+            self.skipTest("AMD Nested SVM unavailable on this host")
+
+        imports = ["__C_specific_handler"]
+
+        def code(a: Asm64, iat: dict[str, int]) -> int:
+            a.label("fn_begin")
+            a.sub_rsp(0x28)
+            a.label("prolog_end")
+            a.emit(b"\x41\x0F\x20\xD9")      # mov r9, cr3
+            a.mov_reg_imm64(R10, 0x1AD002)
+            a.emit(b"\x4D\x39\xD1")          # cmp r9, r10
+            a.jnz("fail_cr3")
+            a.emit(b"\x41\x0F\x22\xD9")      # mov cr3, r9
+            a.lea_reg_rva(RCX, 0x1000)
+            a.emit(b"\x0F\x01\x39")          # invlpg [rcx]
+            a.label("try_vmm_begin")
+            a.emit(b"\x0F\x01\xD9")          # vmmcall -> must raise #UD!
+            a.mov_reg_imm64(RAX, 0xC0002102)
+            a.jmp_label("epilog")
+            a.label("try_vmm_end")
+            a.label("except_vmm")
+            a.cmp_eax_imm32(0xC000001D)      # STATUS_ILLEGAL_INSTRUCTION
+            a.jnz("fail_ud_code")
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+            a.label("fail_cr3")
+            a.mov_reg_imm64(RAX, 0xC0002101)
+            a.jmp_label("epilog")
+            a.label("fail_ud_code")
+            a.mov_reg_imm64(RAX, 0xC0002103)
+            a.label("epilog")
+            a.add_rsp(0x28)
+            a.ret()
+            a.label("fn_end")
+            a.label("csh_thunk")
+            a.emit(b"\xFF\x25" + struct.pack("<i", iat["__C_specific_handler"] - (a.rva + 6)))
+            return 0x1000
+
+        def unwind(a: Asm64, _iat: dict[str, int], unw_rva: int):
+            ps = a.labels["prolog_end"] - a.labels["fn_begin"]
+            unw = struct.pack("<BBBBBBBB", 0x09, ps, 1, 0, ps, 0x42, 0, 0)
+            unw += struct.pack("<IIIIII", a.labels["csh_thunk"], 1, a.labels["try_vmm_begin"], a.labels["try_vmm_end"], 1, a.labels["except_vmm"])
+            return unw, [(a.labels["fn_begin"], a.labels["fn_end"], unw_rva)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cp, summary = self.run_kevlar(Path(tmp), build_synthetic_sys(imports, code, unwind_builder=unwind), ["--backend", "whp", "--whp-nested", "on"])
+            self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+            b = summary["backend"]
+            self.assertEqual(b["active"], "whp")
+            self.assertTrue(b["whp_nested_svm"])
+            self.assertEqual(b["switches"], 0)
+            self.assertEqual(summary["seh_count"], 1)
+            self.assertGreaterEqual(b["whp_exits"]["nested_cr3"], 2)
+            self.assertGreaterEqual(b["whp_exits"]["nested_invlpg"], 1)
+            self.assertGreaterEqual(b["whp_exits"]["nested_vmexit_other"], 1)
+
+    def test_whp_nested_svm_apc_cr8_stays_on_whp(self) -> None:
+        """Verify pending APC at CR8=1 arms CR8-write intercept and delivers entirely on WHP (switches == 0)."""
+        assert self.kevlar_exe is not None
+        if not _nested_svm_available(self.kevlar_exe):
+            self.skipTest("AMD Nested SVM unavailable on this host")
+
+        drv = _build_whp_hybrid_handoff_sys()
+        with tempfile.TemporaryDirectory() as tmp:
+            for extra in (["--backend", "whp", "--whp-nested", "on"], ["--backend", "auto"]):
+                d = Path(tmp) / ("on" if "on" in extra else "auto")
+                d.mkdir()
+                cp, summary = self.run_kevlar(d, drv, extra)
+                self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                self.assertEqual(int(summary["driver_entry_status"], 16), 0, json.dumps(summary, indent=2))
+                b = summary["backend"]
+                self.assertEqual(b["active"], "whp")
+                self.assertTrue(b["whp_nested_svm"])
+                self.assertEqual(b["switches"], 0)
+                self.assertGreaterEqual(b["whp_exits"]["nested_cr8"], 1)
+
+    def test_whp_nested_svm_off_flag_and_tf_single_step(self) -> None:
+        """Verify --whp-nested off forces flat WHP and TF=1 single-step fires after SVM MSR/CR3 exits."""
+        assert self.kevlar_exe is not None
+        if not _nested_svm_available(self.kevlar_exe):
+            self.skipTest("AMD Nested SVM unavailable on this host")
+
+        imports = ["__C_specific_handler"]
+
+        def ret0_code(a: Asm64, _iat: dict[str, int]) -> int:
+            ep = a.rva
+            a.xor_reg_reg(RAX)
+            a.ret()
+            return ep
+
+        def tf_code(a: Asm64, iat: dict[str, int]) -> int:
+            a.label("fn_begin")
+            a.push_reg(R12)
+            a.sub_rsp(0x20)
+            a.label("prolog_end")
+            a.xor_reg_reg(R12)
+
+            # Scope 1: TF=1 across RDMSR 0x1D9
+            a.label("try1_begin")
+            a.emit(b"\x9C")                          # pushfq
+            a.emit(b"\x48\x81\x0C\x24\x00\x01\x00\x00") # or qword ptr [rsp], 0x100
+            a.mov_reg_imm64(RCX, 0x1D9)
+            a.emit(b"\x9D")                          # popfq (TF=1 takes effect after next insn)
+            a.emit(b"\x0F\x32")                      # rdmsr
+            a.emit(b"\x90")                          # nop (inside half-open [try1_begin, try1_end))
+            a.label("try1_end")
+            a.jmp_label("fail")
+            a.label("except1")
+            a.cmp_eax_imm32(0x80000004)              # STATUS_SINGLE_STEP
+            a.jnz("fail")
+            a.emit(b"\x49\xFF\xC4")                  # inc r12
+
+            # Scope 2: TF=1 across MOV RAX, CR3
+            a.label("try2_begin")
+            a.emit(b"\x9C")
+            a.emit(b"\x48\x81\x0C\x24\x00\x01\x00\x00")
+            a.emit(b"\x9D")
+            a.emit(b"\x0F\x20\xD8")                  # mov rax, cr3
+            a.emit(b"\x90")                          # nop (inside half-open [try2_begin, try2_end))
+            a.label("try2_end")
+            a.jmp_label("fail")
+            a.label("except2")
+            a.cmp_eax_imm32(0x80000004)
+            a.jnz("fail")
+            a.emit(b"\x49\xFF\xC4")
+            a.emit(b"\x49\x83\xFC\x02")
+            a.jnz("fail")
+            a.xor_reg_reg(RAX)
+            a.jmp_label("epilog")
+
+            a.label("fail")
+            a.mov_reg_imm64(RAX, 0xC0002201)
+            a.label("epilog")
+            a.add_rsp(0x20)
+            a.pop_reg(R12)
+            a.ret()
+            a.label("fn_end")
+            a.label("csh_thunk")
+            a.emit(b"\xFF\x25" + struct.pack("<i", iat["__C_specific_handler"] - (a.rva + 6)))
+            return 0x1000
+
+        def tf_unwind(a: Asm64, _iat: dict[str, int], unw_rva: int):
+            ps = a.labels["prolog_end"] - a.labels["fn_begin"]
+            unw = struct.pack("<BBBBBBBB", 0x09, ps, 2, 0, ps, 0x32, 1, 0xC0)
+            unw += struct.pack(
+                "<IIIIIIIIII",
+                a.labels["csh_thunk"], 2,
+                a.labels["try1_begin"], a.labels["try1_end"], 1, a.labels["except1"],
+                a.labels["try2_begin"], a.labels["try2_end"], 1, a.labels["except2"],
+            )
+            return unw, [(a.labels["fn_begin"], a.labels["fn_end"], unw_rva)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d_off = root / "off"
+            d_off.mkdir()
+            cp_off, sum_off = self.run_kevlar(d_off, build_synthetic_sys([], ret0_code), ["--backend", "whp", "--whp-nested", "off"])
+            self.assertEqual(cp_off.returncode, 0, cp_off.stdout + cp_off.stderr)
+            self.assertEqual(sum_off["backend"]["active"], "whp")
+            self.assertFalse(sum_off["backend"]["whp_nested_svm"])
+
+            d_tf = root / "tf"
+            d_tf.mkdir()
+            cp_tf, sum_tf = self.run_kevlar(d_tf, build_synthetic_sys(imports, tf_code, unwind_builder=tf_unwind), ["--backend", "whp", "--whp-nested", "on"])
+            self.assertEqual(cp_tf.returncode, 0, cp_tf.stdout + cp_tf.stderr)
+            self.assertEqual(int(sum_tf["driver_entry_status"], 16), 0, json.dumps(sum_tf, indent=2))
+            self.assertEqual(sum_tf["seh_count"], 2)
+            self.assertEqual(sum_tf["backend"]["switches"], 0)
 
 
 if __name__ == "__main__":

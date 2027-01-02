@@ -4,6 +4,7 @@
 #include "core/exec/whp_coverage.h"
 #include "core/exec/whp_exit_fastpath.h"
 #include "core/exec/whp_insn_traps.h"
+#include "core/exec/whp_nested_svm.h"
 #include "core/exec/unicorn_engine.h"
 #include "core/exec/unicorn_engine_internal.h"
 #include "core/exec/instruction_emulator.h"
@@ -120,7 +121,7 @@ bool TryDispatchSoftwareIntFromIdt(WhpBackend& B, uint64_t EffGva, bool& OutHand
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
         B.SyncFullStateFromShadow(false);
-        B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+        B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
         OutHandled = true;
         return false;
     }
@@ -187,7 +188,7 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
             uint64_t ResumeRip = 0;
             if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
                 B.SyncFullStateFromShadow(false);
-                B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+                B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
                 return false;
             }
             B.SyncFullStateFromShadow(true);
@@ -225,7 +226,7 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
         SyncOut(false);
-        B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+        B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
         return false;
     }
 
@@ -267,7 +268,18 @@ bool HandleSentinelCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSlic
         uint64_t ShadowCr8 = 0;
         uc_reg_read(Uc, UC_X86_REG_CR8, &ShadowCr8);
         if (ShadowCr8 > 0) {
-            // APC is deferred by IRQL/CR8; guest may lower CR8 inline (MOV CR8, 0 does not VM-exit on WHP).
+            // Under Nested SVM, arm CR8-write interception on the VMCB and stay on WHP (switches == 0).
+            if (B.IsNestedSvmActive()) {
+                SyncOut(true);
+                if (B.BounceL2ToL1ForVmcbReload(ShadowRip)) {
+                    if (SvmVmcb* Vmcb = B.GetVmcb()) {
+                        Vmcb->InterceptCr |= kSvmInterceptCr8Write;
+                        Vmcb->VmcbClean = 0u;
+                    }
+                    return false;
+                }
+            }
+            // APC is deferred by IRQL/CR8; guest may lower CR8 inline (MOV CR8, 0 does not VM-exit on flat WHP).
             SyncOut(true);
             OutStop = SwitchOrError(B, ShadowRip, RunExitReason::Error, 0, "pending_apc_cr8_masked");
             return true;
@@ -328,7 +340,7 @@ bool HandleSysModCall(WhpBackend& B, uint64_t EffGva, uint8_t ExitCr8, RunSliceR
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
         SyncOut(false);
-        B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+        B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
         return false;
     }
 
@@ -412,17 +424,22 @@ bool MaybeDeliverSingleStepTrap(WhpBackend& B, uint64_t NextRip, uint64_t ExitRf
     uc_reg_read(Uc, UC_X86_REG_DR6, &Dr6);
     Dr6 = (Dr6 & ~0xFULL) | 0x4000ULL;
     uc_reg_write(Uc, UC_X86_REG_DR6, &Dr6);
-    WHV_REGISTER_NAME Regs[2] = { WHvX64RegisterRflags, WHvX64RegisterDr6 };
-    WHV_REGISTER_VALUE Vals[2]{};
-    Vals[0].Reg64 = ClearedRflags;
-    Vals[1].Reg64 = Dr6;
-    B.SetVpRegs(Regs, 2, Vals);
+    if (B.IsGuestStateInVmcb()) {
+        B.SetGuestU64(WHvX64RegisterRflags, ClearedRflags);
+        B.SetGuestU64(WHvX64RegisterDr6, Dr6);
+    } else {
+        WHV_REGISTER_NAME Regs[2] = { WHvX64RegisterRflags, WHvX64RegisterDr6 };
+        WHV_REGISTER_VALUE Vals[2]{};
+        Vals[0].Reg64 = ClearedRflags;
+        Vals[1].Reg64 = Dr6;
+        B.SetVpRegs(Regs, 2, Vals);
+    }
 
     if (SehDispatch::DispatchException(Uc, STATUS_SINGLE_STEP_EX, NextRip, 0ULL)) {
         uint64_t ResumeRip = 0;
         if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
             B.SyncFullStateFromShadow(false);
-            B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+            B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
             return false;
         }
         B.SyncFullStateFromShadow(true);
@@ -451,7 +468,11 @@ bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen,
     uint64_t ResumeRip = 0;
     if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
         B.SyncCoreRegsFromShadow(false);
-        B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+        B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
+        return false;
+    }
+    if (SehDispatch::IsPendingFilterDispatch()) {
+        B.SyncCoreRegsFromShadow(true);
         return false;
     }
     if (KevlarGlobal::StopRequested || B.IsStopRequested()) {
@@ -463,12 +484,18 @@ bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen,
         uint64_t Rax = 0, Rdx = 0;
         uc_reg_read(Uc, UC_X86_REG_RAX, &Rax);
         uc_reg_read(Uc, UC_X86_REG_RDX, &Rdx);
-        WHV_REGISTER_NAME Names[3] = { WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip };
-        WHV_REGISTER_VALUE Vals[3]{};
-        Vals[0].Reg64 = Rax;
-        Vals[1].Reg64 = Rdx;
-        Vals[2].Reg64 = Rip + InsLen;
-        B.SetVpRegs(Names, 3, Vals);
+        if (B.IsGuestStateInVmcb()) {
+            B.SetGuestU64(WHvX64RegisterRax, Rax);
+            B.SetVpU64(WHvX64RegisterRdx, Rdx);
+            B.SetGuestU64(WHvX64RegisterRip, Rip + InsLen);
+        } else {
+            WHV_REGISTER_NAME Names[3] = { WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip };
+            WHV_REGISTER_VALUE Vals[3]{};
+            Vals[0].Reg64 = Rax;
+            Vals[1].Reg64 = Rdx;
+            Vals[2].Reg64 = Rip + InsLen;
+            B.SetVpRegs(Names, 3, Vals);
+        }
     } else {
         uint64_t Rcx = 0, Rax = 0, Rdx = 0;
         uc_reg_read(Uc, UC_X86_REG_RCX, &Rcx);
@@ -477,16 +504,40 @@ bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen,
         const uint32_t MsrId = static_cast<uint32_t>(Rcx);
         const uint64_t MsrVal = (Rax & 0xFFFFFFFFULL) | (Rdx << 32);
         switch (MsrId) {
+        case 0xC0000080u: B.SetGuestU64(WHvX64RegisterEfer, MsrVal); break;
         case 0xC0000081u: B.SetVpU64(WHvX64RegisterStar, MsrVal); break;
         case 0xC0000082u: B.SetVpU64(WHvX64RegisterLstar, MsrVal); break;
         case 0xC0000083u: B.SetVpU64(WHvX64RegisterCstar, MsrVal); break;
         case 0xC0000084u: B.SetVpU64(WHvX64RegisterSfmask, MsrVal); break;
+        case 0xC0000100u: {
+            WHV_REGISTER_NAME FsN = WHvX64RegisterFs;
+            WHV_REGISTER_VALUE FsV{};
+            if (B.GetVpRegs(&FsN, 1, &FsV)) {
+                FsV.Segment.Base = MsrVal;
+                B.SetVpRegs(&FsN, 1, &FsV);
+            }
+            break;
+        }
+        case 0xC0000101u: {
+            WHV_REGISTER_NAME GsN = WHvX64RegisterGs;
+            WHV_REGISTER_VALUE GsV{};
+            if (B.GetVpRegs(&GsN, 1, &GsV)) {
+                GsV.Segment.Base = MsrVal;
+                B.SetVpRegs(&GsN, 1, &GsV);
+            }
+            break;
+        }
         case 0xC0000102u: B.SetVpU64(WHvX64RegisterKernelGsBase, MsrVal); break;
         case 0xC0000103u: B.SetVpU64(WHvX64RegisterTscAux, MsrVal); break;
-        case 0x277u:      B.SetVpU64(WHvX64RegisterPat, MsrVal); break;
+        case 0x277u:
+            B.SetVpU64(WHvX64RegisterPat, MsrVal);
+            if (B.IsNestedSvmActive() && B.GetVmcb()) {
+                B.GetVmcb()->GPat = MsrVal;
+            }
+            break;
         default: break;
         }
-        B.SetVpU64(WHvX64RegisterRip, Rip + InsLen);
+        B.SetGuestU64(WHvX64RegisterRip, Rip + InsLen);
     }
     return MaybeDeliverSingleStepTrap(B, Rip + InsLen, ExitRflags, OutStop);
 }
@@ -699,7 +750,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
                 uint64_t ResumeRip = 0;
                 if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
                     B.SyncFullStateFromShadow(false);
-                    B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+                    B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
                     return false;
                 }
                 if (SehDispatch::IsPendingFilterDispatch()) {
@@ -772,7 +823,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
             B.SyncFullStateFromShadow(true);
             uint64_t NewCr0 = 0;
             if (uc_reg_read(Uc, UC_X86_REG_CR0, &NewCr0) == UC_ERR_OK) {
-                B.SetVpU64(WHvX64RegisterCr0, NewCr0);
+                B.SetGuestU64(WHvX64RegisterCr0, NewCr0);
             }
             if (IsXsetbv) {
                 B.SetVpU64(WHvX64RegisterXCr0, InsnEmulator::GetEngineXcr0(Uc));
@@ -789,7 +840,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
                 uint64_t ResumeRip = 0;
                 if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
                     B.SyncFullStateFromShadow(false);
-                    B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+                    B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
                     return false;
                 }
                 B.SyncFullStateFromShadow(true);
@@ -814,7 +865,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
         uint64_t ResumeRip = 0;
         if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
             B.SyncFullStateFromShadow(false);
-            B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+            B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
             return false;
         }
         B.SyncFullStateFromShadow(true);
@@ -828,12 +879,190 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
     return true;
 }
 
+bool ResolveSvmMovCrGpr(WhpBackend& B, const SvmVmcb* Vmcb, bool IsWrite, uint8_t& OutSvmGpr, uint64_t& OutInsLen) {
+    if ((Vmcb->ExitInfo1 & (1ULL << 63)) != 0ULL) {
+        OutSvmGpr = static_cast<uint8_t>(Vmcb->ExitInfo1 & 0xFULL);
+        OutInsLen = (Vmcb->NRip > Vmcb->Rip) ? (Vmcb->NRip - Vmcb->Rip) : (IsWrite ? 4ULL : 3ULL);
+        return true;
+    }
+    uint8_t Bytes[15] = {};
+    if (!B.ReadMem(Vmcb->Rip, Bytes, sizeof(Bytes))) return false;
+    uint64_t DecLen = 0;
+    if (!DecodeSvmMovCrGpr(Bytes, sizeof(Bytes), IsWrite, OutSvmGpr, DecLen)) return false;
+    OutInsLen = (Vmcb->NRip > Vmcb->Rip) ? (Vmcb->NRip - Vmcb->Rip) : DecLen;
+    return true;
+}
+
+bool HandleNestedSvmExit(WhpBackend& B, RunSliceResult& OutStop) {
+    SvmVmcb* Vmcb = B.GetVmcb();
+    if (!Vmcb) {
+        OutStop = SwitchOrError(B, 0, RunExitReason::Error, 0, "missing_svm_vmcb");
+        return true;
+    }
+    struct ScopedL1Trap {
+        WhpBackend& Ref;
+        explicit ScopedL1Trap(WhpBackend& R) noexcept : Ref(R) { Ref.SetInL1Trap(true); }
+        ~ScopedL1Trap() noexcept { Ref.SetInL1Trap(false); }
+    } TrapGuard(B);
+
+    const uint64_t ExitCode = Vmcb->ExitCode;
+    const uint64_t Rip = Vmcb->Rip;
+    const uint64_t Rflags = Vmcb->Rflags;
+    const uint64_t NRipLen = (Vmcb->NRip > Rip) ? (Vmcb->NRip - Rip) : 0ULL;
+
+    switch (ExitCode) {
+    case kSvmExitMsr: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::Msr);
+        const bool IsWrite = (Vmcb->ExitInfo1 & 1ULL) != 0ULL;
+        return HandleMsrCommon(B, IsWrite, Rip, NRipLen ? NRipLen : 2ULL, Rflags, OutStop);
+    }
+    case kSvmExitReadCr3: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr3);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, false, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr3_read_decode_failed");
+            return true;
+        }
+        B.SetGuestU64(SvmGprIndexToWhpReg(GprIdx), B.GetLogicalCr3());
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitWriteCr3: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr3);
+        uint8_t GprIdx = 0; uint64_t InsLen = 3ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, true, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr3_write_decode_failed");
+            return true;
+        }
+        uint64_t NewCr3 = 0;
+        if (B.GetGuestU64(SvmGprIndexToWhpReg(GprIdx), NewCr3)) {
+            B.SetLogicalCr3(NewCr3);
+            if (uc_engine* Uc = B.GetShadowUc()) {
+                GuestPageTables::InvalidateEngineSelfRefMappings(Uc, true);
+                uc_reg_write(Uc, UC_X86_REG_CR3, &NewCr3);
+                uint64_t CurProcUc = ProcessVmManager::GetCurrentProcessSpaceUc();
+                if (!CurProcUc) CurProcUc = EPROCESS_BASE_UC;
+                static_assert(offsetof(_KPROCESS, DirectoryTableBase) == 0x28, "_KPROCESS.DirectoryTableBase must be at +0x28");
+                UnicornMem::WriteGuestBytes(Uc, CurProcUc + offsetof(_KPROCESS, DirectoryTableBase), &NewCr3, sizeof(NewCr3));
+                GuestPageTables::EnsureHierarchyForProcess(NewCr3, CurProcUc);
+                GuestPageTables::ApplyCr3OverridesToEngine(Uc);
+            }
+            Vmcb->TlbControl = 1u;
+        }
+        Vmcb->Rip = Rip + InsLen;
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitInvlpg: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedInvlpg);
+        if (uc_engine* Uc = B.GetShadowUc()) {
+            GuestPageTables::SyncEnginePageFromGuestPte(Uc, Vmcb->ExitInfo1);
+        }
+        B.SyncTlbEpochIfNeeded();
+        Vmcb->TlbControl = 1u;
+        Vmcb->Rip = Rip + (NRipLen ? NRipLen : 3ULL);
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Rflags, OutStop);
+    }
+    case kSvmExitWriteCr8: {
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedCr8);
+        uint8_t GprIdx = 0; uint64_t InsLen = 4ULL;
+        if (!ResolveSvmMovCrGpr(B, Vmcb, true, GprIdx, InsLen)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_cr8_write_decode_failed");
+            return true;
+        }
+        uint64_t NewCr8 = 0;
+        (void)B.GetGuestU64(SvmGprIndexToWhpReg(GprIdx), NewCr8);
+        NewCr8 &= 0xFULL;
+        B.SetGuestU64(WHvX64RegisterCr8, NewCr8);
+        uc_engine* Uc = B.GetShadowUc();
+        if (Uc) {
+            UnicornEmu::SetEngineIrql(Uc, static_cast<uint8_t>(NewCr8));
+        }
+        Vmcb->Rip = Rip + InsLen;
+        const bool PendingApc = KeHasPendingKernelApcsFast();
+        if (NewCr8 == 0 && PendingApc && Uc) {
+            Vmcb->InterceptCr &= ~kSvmInterceptCr8Write;
+            Vmcb->VmcbClean = 0u;
+            if (B.SyncFullStateToShadow(Vmcb->Rip)) {
+                KeDeliverPendingApcsForCurrentThread();
+                B.SyncRegions();
+                RefreshProtectionsAndFlushIfNeeded(B);
+                if (KevlarGlobal::StopRequested || B.IsStopRequested()) {
+                    B.SyncFullStateFromShadow(true);
+                    OutStop = MakeResult(RunExitReason::Stopped, Vmcb->Rip, 0, "stop_requested");
+                    return true;
+                }
+                uint64_t ResumeRip = 0;
+                if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
+                    B.SyncFullStateFromShadow(false);
+                    B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
+                    return false;
+                }
+                B.SyncFullStateFromShadow(true);
+            }
+        } else if (!PendingApc) {
+            Vmcb->InterceptCr &= ~kSvmInterceptCr8Write;
+            Vmcb->VmcbClean = 0u;
+        }
+        return MaybeDeliverSingleStepTrap(B, Vmcb->Rip, Vmcb->Rflags, OutStop);
+    }
+    case kSvmExitHlt:
+        OutStop = MakeResult(RunExitReason::Completed, Rip, 0, "hlt");
+        return true;
+    case kSvmExitVmrun:
+    case kSvmExitVmmcall:
+    case kSvmExitVmload:
+    case kSvmExitVmsave:
+    case kSvmExitStgi:
+    case kSvmExitClgi:
+    case kSvmExitSkinit:
+    case kSvmExitInvlpga: {
+        // Hide SVM from guest drivers by injecting #UD (STATUS_ILLEGAL_INSTRUCTION).
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedVmexitOther);
+        uc_engine* Uc = B.GetShadowUc();
+        if (!Uc || !B.SyncFullStateToShadow(Rip)) {
+            OutStop = SwitchOrError(B, Rip, RunExitReason::Exception, 6, "svm_ud_no_shadow");
+            return true;
+        }
+        if (SehDispatch::DispatchException(Uc, STATUS_ILLEGAL_INSTRUCTION_EX, Rip, 0ULL)) {
+            uint64_t ResumeRip = 0;
+            if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
+                B.SyncFullStateFromShadow(false);
+                B.SetGuestU64(WHvX64RegisterRip, ResumeRip);
+                return false;
+            }
+            B.SyncFullStateFromShadow(true);
+            return false;
+        }
+        if (B.AllowUnicornFallback()) {
+            KevlarTelemetry::UndoLastSeh();
+        }
+        OutStop = SwitchOrError(B, Rip, RunExitReason::Exception, 6, "unhandled_svm_ud");
+        return true;
+    }
+    default:
+        KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::NestedVmexitOther);
+        Logger::Log("{RED}[WHP-SVM] Unhandled VMEXIT code=0x%llx info1=0x%llx info2=0x%llx rip=0x%llx cr0=0x%llx cr3=0x%llx cr4=0x%llx efer=0x%llx{RESET}\n",
+            (unsigned long long)ExitCode, (unsigned long long)Vmcb->ExitInfo1, (unsigned long long)Vmcb->ExitInfo2,
+            (unsigned long long)Rip, (unsigned long long)Vmcb->Cr0, (unsigned long long)Vmcb->Cr3,
+            (unsigned long long)Vmcb->Cr4, (unsigned long long)Vmcb->Efer);
+        OutStop = SwitchOrError(B, Rip, RunExitReason::Error, static_cast<uint32_t>(ExitCode), "svm_vmexit_unhandled");
+        return true;
+    }
+}
+
 } // namespace
 
 RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip) {
     ScopedWhpExecThread WhpExecScope;
     Backend.SyncTlbEpochIfNeeded();
-    if (!Backend.SetVpU64(WHvX64RegisterRip, StartRip)) {
+    if (Backend.IsNestedSvmActive() && !Backend.QueryVpInNestedL2()) {
+        if (SvmVmcb* Vmcb = Backend.GetVmcb()) {
+            Vmcb->Rip = StartRip;
+        }
+        if (!Backend.SetVpU64(WHvX64RegisterRip, Backend.GetL1LoopRip())) {
+            return MakeResult(RunExitReason::Error, StartRip, 0, "set_l1_loop_rip_failed");
+        }
+    } else if (!Backend.SetVpU64(WHvX64RegisterRip, StartRip)) {
         return MakeResult(RunExitReason::Error, StartRip, 0, "set_start_rip_failed");
     }
 
@@ -844,7 +1073,7 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
     for (;;) {
         if (KevlarGlobal::StopRequested || Backend.IsStopRequested()) {
             uint64_t CurRip = StartRip;
-            Backend.GetVpU64(WHvX64RegisterRip, CurRip);
+            Backend.GetGuestU64(WHvX64RegisterRip, CurRip);
             return MakeResult(RunExitReason::Stopped, CurRip, 0, "stop_requested");
         }
 
@@ -880,6 +1109,13 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
                 StopRes);
             break;
         case WHvRunVpExitReasonX64IoPortAccess:
+            if (Backend.IsNestedSvmActive() &&
+                Ex.IoPortAccess.PortNumber == kWhpNestedTrapPort &&
+                Ex.VpContext.Rip == Backend.GetL1VmexitTrapRip()) {
+                Backend.SetVpU64(WHvX64RegisterRip, Backend.GetL1LoopRip());
+                ShouldStop = HandleNestedSvmExit(Backend, StopRes);
+                break;
+            }
             KevlarTelemetry::RecordWhpExit(KevlarTelemetry::WhpExitCounter::IoPort);
             ShouldStop = HandleIoPortExit(Backend, Ex, StopRes);
             break;
@@ -897,6 +1133,29 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
             break;
         case WHvRunVpExitReasonX64Halt:
             return MakeResult(RunExitReason::Completed, Ex.VpContext.Rip, 0, "hlt");
+        case WHvRunVpExitReasonInvalidVpRegisterValue: {
+            uint64_t Ng = 0, Cr0 = 0, Cr3 = 0, Cr4 = 0, Cr8 = 0, Efer = 0, Rfl = 0, Rsp = 0, Dr6 = 0, Dr7 = 0;
+            Backend.GetVpU64(WHvX64RegisterNestedGuestState, Ng);
+            Backend.GetVpU64(WHvX64RegisterCr0, Cr0);
+            Backend.GetVpU64(WHvX64RegisterCr3, Cr3);
+            Backend.GetVpU64(WHvX64RegisterCr4, Cr4);
+            Backend.GetVpU64(WHvX64RegisterCr8, Cr8);
+            Backend.GetVpU64(WHvX64RegisterEfer, Efer);
+            Backend.GetVpU64(WHvX64RegisterRflags, Rfl);
+            Backend.GetVpU64(WHvX64RegisterRsp, Rsp);
+            Backend.GetVpU64(WHvX64RegisterDr6, Dr6);
+            Backend.GetVpU64(WHvX64RegisterDr7, Dr7);
+            Logger::Log("{RED}[WHP-INVREG] rip=0x%llx ng=0x%llx cr0=0x%llx cr3=0x%llx cr4=0x%llx cr8=0x%llx efer=0x%llx rfl=0x%llx rsp=0x%llx dr6=0x%llx dr7=0x%llx{RESET}\n",
+                (unsigned long long)Ex.VpContext.Rip, (unsigned long long)Ng,
+                (unsigned long long)Cr0, (unsigned long long)Cr3, (unsigned long long)Cr4,
+                (unsigned long long)Cr8, (unsigned long long)Efer, (unsigned long long)Rfl,
+                (unsigned long long)Rsp, (unsigned long long)Dr6, (unsigned long long)Dr7);
+            StopRes = SwitchOrError(
+                Backend, Ex.VpContext.Rip, RunExitReason::Error,
+                static_cast<uint32_t>(Ex.ExitReason), "unsupported_whp_exit");
+            ShouldStop = true;
+            break;
+        }
         default:
             StopRes = SwitchOrError(
                 Backend, Ex.VpContext.Rip, RunExitReason::Error,

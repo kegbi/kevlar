@@ -126,6 +126,39 @@ void CopySegToWhp(const SegmentReg& Src, WHV_X64_SEGMENT_REGISTER& Dst,
     Dst.Base = Src.Base ? Src.Base : DefaultBase;
 }
 
+void CopySegToVmcb(const SegmentReg& Src, SvmVmcbSegment& Dst,
+                   uint16_t DefaultSel, uint16_t DefaultWhpAttr, uint32_t DefaultLimit, uint64_t DefaultBase) noexcept {
+    Dst.Selector = Src.Selector ? Src.Selector : DefaultSel;
+    Dst.Attrib = WhpSegAttrToSvm(DefaultWhpAttr);
+    Dst.Limit = DefaultLimit;
+    Dst.Base = Src.Base ? Src.Base : DefaultBase;
+}
+
+void CopySegFromVmcb(const SvmVmcbSegment& Src, SegmentReg& Dst) noexcept {
+    Dst.Selector = Src.Selector;
+    Dst.Attributes = SvmSegAttrToWhp(Src.Attrib);
+    Dst.Limit = Src.Limit;
+    Dst.Base = Src.Base;
+}
+
+uint64_t* VmcbU64Ptr(SvmVmcb* Vmcb, WHV_REGISTER_NAME Name) noexcept {
+    if (!Vmcb) return nullptr;
+    switch (Name) {
+    case WHvX64RegisterRax:    return &Vmcb->Rax;
+    case WHvX64RegisterRsp:    return &Vmcb->Rsp;
+    case WHvX64RegisterRip:    return &Vmcb->Rip;
+    case WHvX64RegisterRflags: return &Vmcb->Rflags;
+    case WHvX64RegisterCr0:    return &Vmcb->Cr0;
+    case WHvX64RegisterCr2:    return &Vmcb->Cr2;
+    case WHvX64RegisterCr3:    return &Vmcb->Cr3;
+    case WHvX64RegisterCr4:    return &Vmcb->Cr4;
+    case WHvX64RegisterEfer:   return &Vmcb->Efer;
+    case WHvX64RegisterDr6:    return &Vmcb->Dr6;
+    case WHvX64RegisterDr7:    return &Vmcb->Dr7;
+    default: return nullptr;
+    }
+}
+
 } // namespace
 
 void CancelAllActiveWhpBackends() {
@@ -219,11 +252,34 @@ bool WhpBackend::Initialize() {
     SupportsVpStateXsave_ = Shared.SupportsVpStateXsave();
     SupportsLegacyXsave_ = Shared.SupportsLegacyXsave();
     SupportsRdtscExit_ = Shared.SupportsRdtscExit();
+    NestedSvmActive_ = Shared.IsNestedSvmActive();
+    InL1Trap_ = false;
+    LastSyncedCr8_ = 0;
+    Vmcb_ = nullptr;
+    L1LoopRip_ = 0;
+    L1VmexitTrapRip_ = 0;
+
+    if (NestedSvmActive_) {
+        if (!Shared.EnsureVpColdInitialized(VpIndex_)) {
+            Shared.ReleaseVp(VpIndex_);
+            VpIndex_ = 0xFFFFFFFFu;
+            Part_ = nullptr;
+            NestedSvmActive_ = false;
+            LastInitError_ = "nested_svm_vp_cold_init_failed";
+            return false;
+        }
+        const NestedVpLayout L = Shared.GetNestedSvm().GetVpLayout(VpIndex_);
+        Vmcb_ = L.Vmcb;
+        L1LoopRip_ = L.L1LoopRip;
+        L1VmexitTrapRip_ = L.L1VmexitTrapRip;
+    }
 
     if (!Shared.SyncRegions()) {
         Shared.ReleaseVp(VpIndex_);
         VpIndex_ = 0xFFFFFFFFu;
         Part_ = nullptr;
+        NestedSvmActive_ = false;
+        Vmcb_ = nullptr;
         LastInitError_ = "sync_regions_failed";
         return false;
     }
@@ -244,6 +300,12 @@ void WhpBackend::Shutdown() {
         VpIndex_ = 0xFFFFFFFFu;
     }
     Part_ = nullptr;
+    NestedSvmActive_ = false;
+    InL1Trap_ = false;
+    LastSyncedCr8_ = 0;
+    Vmcb_ = nullptr;
+    L1LoopRip_ = 0;
+    L1VmexitTrapRip_ = 0;
     Initialized_ = false;
 }
 
@@ -296,6 +358,90 @@ bool WhpBackend::SetVpU64(WHV_REGISTER_NAME Name, uint64_t Val) {
     return SetVpRegs(&Name, 1, &RegVal);
 }
 
+bool WhpBackend::QueryVpInNestedL2() const noexcept {
+    if (!NestedSvmActive_ || !Initialized_) return false;
+    uint64_t Ng = 0;
+    if (!GetVpU64(WHvX64RegisterNestedGuestState, Ng)) return false;
+    return (Ng & 2ULL) != 0ULL;
+}
+
+bool WhpBackend::IsGuestStateInVmcb() const noexcept {
+    if (!NestedSvmActive_ || !Vmcb_) return false;
+    return InL1Trap_ || !QueryVpInNestedL2();
+}
+
+bool WhpBackend::GetGuestU64(WHV_REGISTER_NAME Name, uint64_t& Out) const {
+    if (IsGuestStateInVmcb()) {
+        if (Name == WHvX64RegisterCr8 && Vmcb_) {
+            Out = Vmcb_->VTpr & 0x0Fu;
+            return true;
+        }
+        if (const uint64_t* Field = VmcbU64Ptr(Vmcb_, Name)) {
+            Out = (Name == WHvX64RegisterEfer) ? (*Field & ~kSvmEferSvmeBit) : *Field;
+            return true;
+        }
+    }
+    if (!GetVpU64(Name, Out)) return false;
+    if (NestedSvmActive_ && Name == WHvX64RegisterEfer) {
+        Out &= ~kSvmEferSvmeBit;
+    }
+    return true;
+}
+
+bool WhpBackend::SetGuestU64(WHV_REGISTER_NAME Name, uint64_t Val) {
+    if (NestedSvmActive_ && Name == WHvX64RegisterCr8 && Vmcb_) {
+        const uint8_t Tpr = static_cast<uint8_t>(Val & 0x0Fu);
+        Vmcb_->VTpr = Tpr;
+        LastSyncedCr8_ = Tpr;
+        return true;
+    }
+    if (NestedSvmActive_ && Name == WHvX64RegisterEfer) {
+        Val |= kSvmBaseEferMask;
+    }
+    if (Name == WHvX64RegisterRflags) {
+        Val |= 0x2ULL;
+    }
+    if (IsGuestStateInVmcb()) {
+        if (uint64_t* Field = VmcbU64Ptr(Vmcb_, Name)) {
+            *Field = Val;
+            return true;
+        }
+    }
+    return SetVpU64(Name, Val);
+}
+
+bool WhpBackend::BounceL2ToL1ForVmcbReload(uint64_t ResumeRip) {
+    if (!NestedSvmActive_ || !Vmcb_ || !Initialized_) return false;
+    if (!QueryVpInNestedL2()) {
+        Vmcb_->Rip = ResumeRip;
+        return SetVpU64(WHvX64RegisterRip, L1LoopRip_);
+    }
+    if (!SetVpU64(WHvX64RegisterRip, WHP_NESTED_VMMCALL_STUB_UC)) {
+        return false;
+    }
+    WHV_RUN_VP_EXIT_CONTEXT Ex{};
+    for (int Attempt = 0; Attempt < 4; ++Attempt) {
+        std::memset(&Ex, 0, sizeof(Ex));
+        const HRESULT Hr = Api_.RunVirtualProcessor(Part_, VpIndex_, &Ex, sizeof(Ex));
+        if (FAILED(Hr)) return false;
+        if (Ex.ExitReason == WHvRunVpExitReasonX64IoPortAccess &&
+            Ex.IoPortAccess.PortNumber == kWhpNestedTrapPort &&
+            Ex.VpContext.Rip == L1VmexitTrapRip_ &&
+            Vmcb_->ExitCode == kSvmExitVmmcall) {
+            Vmcb_->Rip = ResumeRip;
+            return SetVpU64(WHvX64RegisterRip, L1LoopRip_);
+        }
+        if (Ex.ExitReason == WHvRunVpExitReasonCanceled) {
+            continue;
+        }
+        Logger::Log("{RED}[WHP-SVM] BounceL2ToL1 unexpected exit reason=0x%x rip=0x%llx ec=0x%llx{RESET}\n",
+            (unsigned)Ex.ExitReason, (unsigned long long)Ex.VpContext.Rip,
+            (unsigned long long)Vmcb_->ExitCode);
+        return false;
+    }
+    return false;
+}
+
 bool WhpBackend::ReadReg(CpuReg Reg, uint64_t& OutVal) const {
     if (Reg == CpuReg::Cr3) {
         OutVal = LogicalCr3_;
@@ -303,13 +449,27 @@ bool WhpBackend::ReadReg(CpuReg Reg, uint64_t& OutVal) const {
     }
     WHV_REGISTER_NAME Name{};
     if (IsSegmentCpuReg(Reg, Name)) {
+        if (IsGuestStateInVmcb()) {
+            const SvmVmcbSegment* Seg = nullptr;
+            switch (Name) {
+            case WHvX64RegisterCs: Seg = &Vmcb_->Cs; break;
+            case WHvX64RegisterDs: Seg = &Vmcb_->Ds; break;
+            case WHvX64RegisterEs: Seg = &Vmcb_->Es; break;
+            case WHvX64RegisterSs: Seg = &Vmcb_->Ss; break;
+            default: break;
+            }
+            if (Seg) {
+                OutVal = Seg->Selector;
+                return true;
+            }
+        }
         WHV_REGISTER_VALUE Val{};
         if (!GetVpRegs(&Name, 1, &Val)) return false;
         OutVal = (Reg == CpuReg::FsBase || Reg == CpuReg::GsBase) ? Val.Segment.Base : Val.Segment.Selector;
         return true;
     }
     if (!MapCpuRegToWhp(Reg, Name)) return false;
-    return GetVpU64(Name, OutVal);
+    return GetGuestU64(Name, OutVal);
 }
 
 bool WhpBackend::WriteReg(CpuReg Reg, uint64_t Val) {
@@ -318,10 +478,24 @@ bool WhpBackend::WriteReg(CpuReg Reg, uint64_t Val) {
         return true;
     }
     if (Reg == CpuReg::Cr4) {
-        return SetVpU64(WHvX64RegisterCr4, SanitizeCr4(Val));
+        return SetGuestU64(WHvX64RegisterCr4, SanitizeCr4(Val));
     }
     WHV_REGISTER_NAME Name{};
     if (IsSegmentCpuReg(Reg, Name)) {
+        if (IsGuestStateInVmcb()) {
+            SvmVmcbSegment* Seg = nullptr;
+            switch (Name) {
+            case WHvX64RegisterCs: Seg = &Vmcb_->Cs; break;
+            case WHvX64RegisterDs: Seg = &Vmcb_->Ds; break;
+            case WHvX64RegisterEs: Seg = &Vmcb_->Es; break;
+            case WHvX64RegisterSs: Seg = &Vmcb_->Ss; break;
+            default: break;
+            }
+            if (Seg) {
+                Seg->Selector = static_cast<uint16_t>(Val);
+                return true;
+            }
+        }
         WHV_REGISTER_VALUE Cur{};
         if (!GetVpRegs(&Name, 1, &Cur)) return false;
         if (Reg == CpuReg::FsBase || Reg == CpuReg::GsBase) Cur.Segment.Base = Val;
@@ -329,7 +503,7 @@ bool WhpBackend::WriteReg(CpuReg Reg, uint64_t Val) {
         return SetVpRegs(&Name, 1, &Cur);
     }
     if (!MapCpuRegToWhp(Reg, Name)) return false;
-    return SetVpU64(Name, Val);
+    return SetGuestU64(Name, Val);
 }
 
 bool WhpBackend::ReadGprs(std::array<uint64_t, 16>& Out) const {
@@ -338,17 +512,29 @@ bool WhpBackend::ReadGprs(std::array<uint64_t, 16>& Out) const {
     for (size_t I = 0; I < 16; ++I) Names[I] = MapGprToWhp(I);
     if (!GetVpRegs(Names, 16, Vals)) return false;
     for (size_t I = 0; I < 16; ++I) Out[I] = Vals[I].Reg64;
+    if (IsGuestStateInVmcb()) {
+        Out[0] = Vmcb_->Rax;
+        Out[7] = Vmcb_->Rsp;
+    }
     return true;
 }
 
 bool WhpBackend::WriteGprs(const std::array<uint64_t, 16>& In) {
+    const bool UseVmcb = IsGuestStateInVmcb();
     WHV_REGISTER_NAME Names[16];
     WHV_REGISTER_VALUE Vals[16]{};
+    uint32_t N = 0;
     for (size_t I = 0; I < 16; ++I) {
-        Names[I] = MapGprToWhp(I);
-        Vals[I].Reg64 = In[I];
+        if (UseVmcb && (I == 0 || I == 7)) continue;
+        Names[N] = MapGprToWhp(I);
+        Vals[N].Reg64 = In[I];
+        ++N;
     }
-    return SetVpRegs(Names, 16, Vals);
+    if (UseVmcb) {
+        Vmcb_->Rax = In[0];
+        Vmcb_->Rsp = In[7];
+    }
+    return (N == 0) || SetVpRegs(Names, N, Vals);
 }
 
 bool WhpBackend::ReadMem(uint64_t GuestVa, void* OutBuf, size_t Size) const {
@@ -426,11 +612,19 @@ void WhpBackend::Stop() {
 
 void WhpBackend::FlushTlb() {
     if (!Initialized_) return;
+    if (IsGuestStateInVmcb()) {
+        // NEVER overwrite L1's identity CR3 while parked in L1; trigger VMCB TLB flush instead.
+        Vmcb_->TlbControl = 1u;
+        return;
+    }
     SetVpU64(WHvX64RegisterCr3, GetPtMgr().GetCr3Gpa());
 }
 
 uint64_t WhpBackend::SanitizeCr4(uint64_t RequestedCr4) {
     uint64_t Cr4 = (RequestedCr4 | 0x20ULL) & ~RejectedCr4Mask_; // Always keep PAE=1 in long mode
+    if (IsGuestStateInVmcb()) {
+        return Cr4;
+    }
     WHV_REGISTER_NAME Rn = WHvX64RegisterCr4;
     WHV_REGISTER_VALUE Rv{};
     Rv.Reg64 = Cr4;
@@ -583,6 +777,32 @@ bool WhpBackend::ExportState(GuestCpuState& Out) const {
     Out.SysenterEip = Vals[I++].Reg64;
     Out.Xcr0 = Vals[I++].Reg64;
 
+    if (IsGuestStateInVmcb()) {
+        Out.Gpr[0] = Vmcb_->Rax;
+        Out.Gpr[7] = Vmcb_->Rsp;
+        Out.Rip = Vmcb_->Rip;
+        Out.Rflags = Vmcb_->Rflags;
+        Out.Cr0 = Vmcb_->Cr0;
+        Out.Cr2 = Vmcb_->Cr2;
+        Out.Cr4 = Vmcb_->Cr4;
+        Out.Cr8 = Vmcb_->VTpr & 0x0Fu;
+        Out.Irql = static_cast<uint8_t>(Out.Cr8);
+        Out.Dr[6] = Vmcb_->Dr6;
+        Out.Dr[7] = Vmcb_->Dr7;
+        CopySegFromVmcb(Vmcb_->Cs, Out.Cs);
+        CopySegFromVmcb(Vmcb_->Ds, Out.Ds);
+        CopySegFromVmcb(Vmcb_->Es, Out.Es);
+        CopySegFromVmcb(Vmcb_->Ss, Out.Ss);
+        Out.Gdtr.Base = Vmcb_->Gdtr.Base;
+        Out.Gdtr.Limit = static_cast<uint16_t>(Vmcb_->Gdtr.Limit);
+        Out.Idtr.Base = Vmcb_->Idtr.Base;
+        Out.Idtr.Limit = static_cast<uint16_t>(Vmcb_->Idtr.Limit);
+        Out.Efer = Vmcb_->Efer;
+    }
+    if (NestedSvmActive_) {
+        Out.Efer &= ~kSvmEferSvmeBit;
+    }
+
     ReadXsaveToState(Out);
     ReadXmmRegsToState(Out);
     return true;
@@ -592,6 +812,50 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
     if (!Initialized_) return false;
     LogicalCr3_ = State.Cr3 ? State.Cr3 : 0x1AD002ULL;
     const uint64_t SafeCr4 = SanitizeCr4(State.Cr4);
+    const bool LoadViaVmcb = NestedSvmActive_ && !QueryVpInNestedL2();
+    const uint64_t EffEfer = NestedSvmActive_
+        ? ((State.Efer ? State.Efer : 0xD01ULL) | kSvmBaseEferMask)
+        : ((State.Efer ? State.Efer : 0xD01ULL) | 0xD01ULL);
+
+    if (LoadViaVmcb && Vmcb_) {
+        Vmcb_->InterceptCr = kSvmDefaultInterceptCr;
+        Vmcb_->InterceptDr = 0u;
+        Vmcb_->InterceptExceptions = 0u;
+        Vmcb_->InterceptMisc1 = kSvmDefaultInterceptMisc1;
+        Vmcb_->InterceptMisc2 = kSvmDefaultInterceptMisc2;
+        Vmcb_->MsrpmBasePa = kWhpNestedSvmBaseGpa + kWhpNestedMsrpmOffset;
+        Vmcb_->GuestAsid = 1u;
+        Vmcb_->TlbControl = 1u;
+        Vmcb_->NpEnable = 0ULL;
+        Vmcb_->VmcbClean = 0u;
+        Vmcb_->Rax = State.Gpr[0];
+        Vmcb_->Rsp = State.Gpr[7];
+        Vmcb_->Rip = State.Rip;
+        Vmcb_->Rflags = State.Rflags | 0x2ULL;
+        Vmcb_->Cr0 = State.Cr0 ? (State.Cr0 | 0x80010001ULL) : 0x80050033ULL;
+        Vmcb_->Cr2 = State.Cr2;
+        Vmcb_->Cr3 = GetPtMgr().GetCr3Gpa();
+        Vmcb_->Cr4 = SafeCr4;
+        Vmcb_->VTpr = static_cast<uint8_t>(State.Cr8 & 0x0Fu);
+        LastSyncedCr8_ = Vmcb_->VTpr;
+        Vmcb_->Dr6 = State.Dr[6] ? State.Dr[6] : 0xFFFF0FF0ULL;
+        Vmcb_->Dr7 = State.Dr[7] ? State.Dr[7] : 0x400ULL;
+        CopySegToVmcb(State.Cs, Vmcb_->Cs, 0x10, 0x209B, 0xFFFFF, 0);
+        CopySegToVmcb(State.Ss, Vmcb_->Ss, 0x18, 0x0093, 0xFFFFF, 0);
+        CopySegToVmcb(State.Ds, Vmcb_->Ds, 0x2B, 0xC093, 0xFFFFFFFF, 0);
+        CopySegToVmcb(State.Es, Vmcb_->Es, 0x2B, 0xC093, 0xFFFFFFFF, 0);
+        Vmcb_->Gdtr.Selector = 0;
+        Vmcb_->Gdtr.Attrib = 0;
+        Vmcb_->Gdtr.Base = State.Gdtr.Base ? State.Gdtr.Base : GDT_BASE_UC;
+        Vmcb_->Gdtr.Limit = State.Gdtr.Limit ? State.Gdtr.Limit : 0x3FFu;
+        Vmcb_->Idtr.Selector = 0;
+        Vmcb_->Idtr.Attrib = 0;
+        Vmcb_->Idtr.Base = State.Idtr.Base ? State.Idtr.Base : IDT_BASE_UC;
+        Vmcb_->Idtr.Limit = State.Idtr.Limit ? State.Idtr.Limit : 0xFFFu;
+        Vmcb_->Cpl = 0u;
+        Vmcb_->Efer = EffEfer;
+        Vmcb_->GPat = State.Pat ? State.Pat : 0x0007040600070406ULL;
+    }
 
     std::vector<WHV_REGISTER_NAME> Names;
     std::vector<WHV_REGISTER_VALUE> Vals;
@@ -608,24 +872,46 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
         Vals.push_back(Rv);
     };
 
-    for (size_t G = 0; G < 16; ++G) PushU64(MapGprToWhp(G), State.Gpr[G]);
-    PushU64(WHvX64RegisterRip, State.Rip);
-    PushU64(WHvX64RegisterRflags, State.Rflags | 0x2ULL);
-    PushU64(WHvX64RegisterCr0, State.Cr0 ? (State.Cr0 | 0x80010001ULL) : 0x80050033ULL);
-    PushU64(WHvX64RegisterCr2, State.Cr2);
-    PushU64(WHvX64RegisterCr3, GetPtMgr().GetCr3Gpa());
-    PushU64(WHvX64RegisterCr4, SafeCr4);
-    PushU64(WHvX64RegisterCr8, State.Cr8);
+    for (size_t G = 0; G < 16; ++G) {
+        if (LoadViaVmcb && (G == 0 || G == 7)) continue;
+        PushU64(MapGprToWhp(G), State.Gpr[G]);
+    }
+    if (!LoadViaVmcb) {
+        PushU64(WHvX64RegisterRip, State.Rip);
+        PushU64(WHvX64RegisterRflags, State.Rflags | 0x2ULL);
+        PushU64(WHvX64RegisterCr0, State.Cr0 ? (State.Cr0 | 0x80010001ULL) : 0x80050033ULL);
+        PushU64(WHvX64RegisterCr2, State.Cr2);
+        PushU64(WHvX64RegisterCr3, GetPtMgr().GetCr3Gpa());
+        PushU64(WHvX64RegisterCr4, SafeCr4);
+        PushU64(WHvX64RegisterDr6, State.Dr[6] ? State.Dr[6] : 0xFFFF0FF0ULL);
+        PushU64(WHvX64RegisterDr7, State.Dr[7] ? State.Dr[7] : 0x400ULL);
+        PushSeg(WHvX64RegisterCs, State.Cs, 0x10, 0x209B, 0xFFFFF, 0);
+        PushSeg(WHvX64RegisterSs, State.Ss, 0x18, 0x0093, 0xFFFFF, 0);
+        PushSeg(WHvX64RegisterDs, State.Ds, 0x2B, 0xC093, 0xFFFFFFFF, 0);
+        PushSeg(WHvX64RegisterEs, State.Es, 0x2B, 0xC093, 0xFFFFFFFF, 0);
+        {
+            WHV_REGISTER_VALUE Gdtr{};
+            Gdtr.Table.Base = State.Gdtr.Base ? State.Gdtr.Base : GDT_BASE_UC;
+            Gdtr.Table.Limit = State.Gdtr.Limit ? State.Gdtr.Limit : 0x3FF;
+            Names.push_back(WHvX64RegisterGdtr);
+            Vals.push_back(Gdtr);
+            WHV_REGISTER_VALUE Idtr{};
+            Idtr.Table.Base = State.Idtr.Base ? State.Idtr.Base : IDT_BASE_UC;
+            Idtr.Table.Limit = State.Idtr.Limit ? State.Idtr.Limit : 0xFFF;
+            Names.push_back(WHvX64RegisterIdtr);
+            Vals.push_back(Idtr);
+        }
+        PushU64(WHvX64RegisterEfer, EffEfer);
+    } else {
+        PushU64(WHvX64RegisterRip, L1LoopRip_);
+    }
+    if (!NestedSvmActive_) {
+        PushU64(WHvX64RegisterCr8, State.Cr8);
+    }
     PushU64(WHvX64RegisterDr0, State.Dr[0]);
     PushU64(WHvX64RegisterDr1, State.Dr[1]);
     PushU64(WHvX64RegisterDr2, State.Dr[2]);
     PushU64(WHvX64RegisterDr3, State.Dr[3]);
-    PushU64(WHvX64RegisterDr6, State.Dr[6] ? State.Dr[6] : 0xFFFF0FF0ULL);
-    PushU64(WHvX64RegisterDr7, State.Dr[7] ? State.Dr[7] : 0x400ULL);
-    PushSeg(WHvX64RegisterCs, State.Cs, 0x10, 0x209B, 0xFFFFF, 0);
-    PushSeg(WHvX64RegisterSs, State.Ss, 0x18, 0x0093, 0xFFFFF, 0);
-    PushSeg(WHvX64RegisterDs, State.Ds, 0x2B, 0xC093, 0xFFFFFFFF, 0);
-    PushSeg(WHvX64RegisterEs, State.Es, 0x2B, 0xC093, 0xFFFFFFFF, 0);
     {
         SegmentReg Fs = State.Fs; Fs.Base = State.FsBase ? State.FsBase : State.Fs.Base;
         SegmentReg Gs = State.Gs; Gs.Base = State.GsBase ? State.GsBase : (State.Gs.Base ? State.Gs.Base : KPCR_BASE_UC);
@@ -642,19 +928,6 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
         Names.push_back(WHvX64RegisterLdtr);
         Vals.push_back(Ldtr);
     }
-    {
-        WHV_REGISTER_VALUE Gdtr{};
-        Gdtr.Table.Base = State.Gdtr.Base ? State.Gdtr.Base : GDT_BASE_UC;
-        Gdtr.Table.Limit = State.Gdtr.Limit ? State.Gdtr.Limit : 0x3FF;
-        Names.push_back(WHvX64RegisterGdtr);
-        Vals.push_back(Gdtr);
-        WHV_REGISTER_VALUE Idtr{};
-        Idtr.Table.Base = State.Idtr.Base ? State.Idtr.Base : IDT_BASE_UC;
-        Idtr.Table.Limit = State.Idtr.Limit ? State.Idtr.Limit : 0xFFF;
-        Names.push_back(WHvX64RegisterIdtr);
-        Vals.push_back(Idtr);
-    }
-    PushU64(WHvX64RegisterEfer, (State.Efer ? State.Efer : 0xD01ULL) | 0xD01ULL);
     PushU64(WHvX64RegisterStar, State.Star);
     PushU64(WHvX64RegisterLstar, State.Lstar);
     PushU64(WHvX64RegisterCstar, State.Cstar);
@@ -698,6 +971,19 @@ bool WhpBackend::ImportState(const GuestCpuState& State) {
         }
     }
     WriteXmmRegsFromState(State);
+    if (NestedSvmActive_ && !LoadViaVmcb && Vmcb_) {
+        uint64_t CurCr8 = 0;
+        GetVpU64(WHvX64RegisterCr8, CurCr8);
+        const uint8_t WantCr8 = static_cast<uint8_t>(State.Cr8 & 0x0Fu);
+        if (WantCr8 != (CurCr8 & 0x0Fu)) {
+            if (!BounceL2ToL1ForVmcbReload(State.Rip)) {
+                Logger::Log("{RED}[WHP-SVM] ImportState BounceL2ToL1 for CR8 failed{RESET}\n");
+                return false;
+            }
+            Vmcb_->VTpr = WantCr8;
+        }
+        LastSyncedCr8_ = WantCr8;
+    }
     return true;
 }
 
@@ -719,12 +1005,20 @@ bool WhpBackend::SyncCoreRegsToShadow(uint64_t OverrideRip) const {
         uint64_t V = Vals[I].Reg64;
         uc_reg_write(ShadowUc_, MapGprToUc(I), &V);
     }
-    uint64_t Rip = OverrideRip ? OverrideRip : Vals[16].Reg64;
-    uint64_t Rflags = Vals[17].Reg64;
-    uint64_t Cr8 = Vals[18].Reg64;
+    const bool UseVmcb = IsGuestStateInVmcb();
+    uint64_t Rip = OverrideRip ? OverrideRip : (UseVmcb ? Vmcb_->Rip : Vals[16].Reg64);
+    uint64_t Rflags = UseVmcb ? Vmcb_->Rflags : Vals[17].Reg64;
+    uint64_t Cr8 = UseVmcb ? (Vmcb_->VTpr & 0x0Fu) : Vals[18].Reg64;
+    LastSyncedCr8_ = static_cast<uint8_t>(Cr8 & 0x0Fu);
     uint64_t GsBase = Vals[19].Segment.Base;
     uint64_t FsBase = Vals[20].Segment.Base;
-    uint16_t CsSel = Vals[21].Segment.Selector;
+    uint16_t CsSel = UseVmcb ? Vmcb_->Cs.Selector : Vals[21].Segment.Selector;
+    if (UseVmcb) {
+        uint64_t Rax = Vmcb_->Rax;
+        uint64_t Rsp = Vmcb_->Rsp;
+        uc_reg_write(ShadowUc_, UC_X86_REG_RAX, &Rax);
+        uc_reg_write(ShadowUc_, UC_X86_REG_RSP, &Rsp);
+    }
     uc_reg_write(ShadowUc_, UC_X86_REG_RIP, &Rip);
     uc_reg_write(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
     uc_reg_write(ShadowUc_, UC_X86_REG_CR8, &Cr8);
@@ -737,12 +1031,15 @@ bool WhpBackend::SyncCoreRegsToShadow(uint64_t OverrideRip) const {
 
 bool WhpBackend::SyncCoreRegsFromShadow(bool SyncRip) {
     if (!ShadowUc_) return false;
+    const bool UseVmcb = IsGuestStateInVmcb();
     WHV_REGISTER_NAME Names[20];
     WHV_REGISTER_VALUE Vals[20]{};
     uint32_t N = 0;
     for (size_t I = 0; I < 16; ++I) {
         uint64_t V = 0;
         uc_reg_read(ShadowUc_, MapGprToUc(I), &V);
+        if (UseVmcb && I == 0) { Vmcb_->Rax = V; continue; }
+        if (UseVmcb && I == 7) { Vmcb_->Rsp = V; continue; }
         Names[N] = MapGprToWhp(I);
         Vals[N].Reg64 = V;
         ++N;
@@ -750,16 +1047,46 @@ bool WhpBackend::SyncCoreRegsFromShadow(bool SyncRip) {
     if (SyncRip) {
         uint64_t Rip = 0;
         uc_reg_read(ShadowUc_, UC_X86_REG_RIP, &Rip);
-        Names[N] = WHvX64RegisterRip;
-        Vals[N].Reg64 = Rip;
-        ++N;
+        if (UseVmcb) {
+            Vmcb_->Rip = Rip;
+        } else {
+            Names[N] = WHvX64RegisterRip;
+            Vals[N].Reg64 = Rip;
+            ++N;
+        }
     }
     uint64_t Rflags = 0, Cr8 = 0;
     uc_reg_read(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
     uc_reg_read(ShadowUc_, UC_X86_REG_CR8, &Cr8);
-    Names[N] = WHvX64RegisterRflags; Vals[N].Reg64 = Rflags | 0x2ULL; ++N;
-    Names[N] = WHvX64RegisterCr8;    Vals[N].Reg64 = Cr8; ++N;
-    return SetVpRegs(Names, N, Vals);
+    const uint8_t NewCr8 = static_cast<uint8_t>(Cr8 & 0x0Fu);
+    uint64_t BounceRip = 0;
+    bool NeedCr8Bounce = false;
+    if (UseVmcb) {
+        Vmcb_->Rflags = Rflags | 0x2ULL;
+        Vmcb_->VTpr = NewCr8;
+        LastSyncedCr8_ = NewCr8;
+    } else {
+        Names[N] = WHvX64RegisterRflags; Vals[N].Reg64 = Rflags | 0x2ULL; ++N;
+        if (NestedSvmActive_) {
+            if (Vmcb_ && NewCr8 != LastSyncedCr8_) {
+                if (SyncRip) {
+                    uc_reg_read(ShadowUc_, UC_X86_REG_RIP, &BounceRip);
+                } else {
+                    GetVpU64(WHvX64RegisterRip, BounceRip);
+                }
+                NeedCr8Bounce = true;
+            }
+        } else {
+            Names[N] = WHvX64RegisterCr8; Vals[N].Reg64 = Cr8; ++N;
+        }
+    }
+    if (N > 0 && !SetVpRegs(Names, N, Vals)) return false;
+    if (NeedCr8Bounce) {
+        if (!BounceL2ToL1ForVmcbReload(BounceRip)) return false;
+        Vmcb_->VTpr = NewCr8;
+        LastSyncedCr8_ = NewCr8;
+    }
+    return true;
 }
 
 bool WhpBackend::SyncFullStateToShadow(uint64_t OverrideRip) const {
@@ -789,12 +1116,20 @@ bool WhpBackend::SyncFullStateToShadow(uint64_t OverrideRip) const {
         uint64_t V = Vals[I].Reg64;
         uc_reg_write(ShadowUc_, MapGprToUc(I), &V);
     }
-    uint64_t Rip = OverrideRip ? OverrideRip : Vals[16].Reg64;
-    uint64_t Rflags = Vals[17].Reg64;
-    uint64_t Cr8 = Vals[18].Reg64;
+    const bool UseVmcb = IsGuestStateInVmcb();
+    uint64_t Rip = OverrideRip ? OverrideRip : (UseVmcb ? Vmcb_->Rip : Vals[16].Reg64);
+    uint64_t Rflags = UseVmcb ? Vmcb_->Rflags : Vals[17].Reg64;
+    uint64_t Cr8 = UseVmcb ? (Vmcb_->VTpr & 0x0Fu) : Vals[18].Reg64;
+    LastSyncedCr8_ = static_cast<uint8_t>(Cr8 & 0x0Fu);
     uint64_t GsBase = Vals[19].Segment.Base;
     uint64_t FsBase = Vals[20].Segment.Base;
-    uint16_t CsSel = Vals[21].Segment.Selector;
+    uint16_t CsSel = UseVmcb ? Vmcb_->Cs.Selector : Vals[21].Segment.Selector;
+    if (UseVmcb) {
+        uint64_t Rax = Vmcb_->Rax;
+        uint64_t Rsp = Vmcb_->Rsp;
+        uc_reg_write(ShadowUc_, UC_X86_REG_RAX, &Rax);
+        uc_reg_write(ShadowUc_, UC_X86_REG_RSP, &Rsp);
+    }
     uc_reg_write(ShadowUc_, UC_X86_REG_RIP, &Rip);
     uc_reg_write(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
     uc_reg_write(ShadowUc_, UC_X86_REG_CR8, &Cr8);
@@ -805,6 +1140,8 @@ bool WhpBackend::SyncFullStateToShadow(uint64_t OverrideRip) const {
 
     for (size_t I = 0; I < 6; ++I) {
         uint64_t V = Vals[22 + I].Reg64;
+        if (UseVmcb && I == 4) V = Vmcb_->Dr6;
+        if (UseVmcb && I == 5) V = Vmcb_->Dr7;
         uc_reg_write(ShadowUc_, kDrUcIds[I], &V);
     }
     uint32_t MxCsr = Vals[28].XmmControlStatus.XmmStatusControl;
@@ -817,6 +1154,7 @@ bool WhpBackend::SyncFullStateToShadow(uint64_t OverrideRip) const {
 
 bool WhpBackend::SyncFullStateFromShadow(bool SyncRip) {
     if (!ShadowUc_) return false;
+    const bool UseVmcb = IsGuestStateInVmcb();
     static constexpr WHV_REGISTER_NAME kDrNames[6] = {
         WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3,
         WHvX64RegisterDr6, WHvX64RegisterDr7,
@@ -831,6 +1169,8 @@ bool WhpBackend::SyncFullStateFromShadow(bool SyncRip) {
     for (size_t I = 0; I < 16; ++I) {
         uint64_t V = 0;
         uc_reg_read(ShadowUc_, MapGprToUc(I), &V);
+        if (UseVmcb && I == 0) { Vmcb_->Rax = V; continue; }
+        if (UseVmcb && I == 7) { Vmcb_->Rsp = V; continue; }
         Names[N] = MapGprToWhp(I);
         Vals[N].Reg64 = V;
         ++N;
@@ -838,18 +1178,44 @@ bool WhpBackend::SyncFullStateFromShadow(bool SyncRip) {
     if (SyncRip) {
         uint64_t Rip = 0;
         uc_reg_read(ShadowUc_, UC_X86_REG_RIP, &Rip);
-        Names[N] = WHvX64RegisterRip;
-        Vals[N].Reg64 = Rip;
-        ++N;
+        if (UseVmcb) {
+            Vmcb_->Rip = Rip;
+        } else {
+            Names[N] = WHvX64RegisterRip;
+            Vals[N].Reg64 = Rip;
+            ++N;
+        }
     }
     uint64_t Rflags = 0, Cr8 = 0;
     uc_reg_read(ShadowUc_, UC_X86_REG_RFLAGS, &Rflags);
     uc_reg_read(ShadowUc_, UC_X86_REG_CR8, &Cr8);
-    Names[N] = WHvX64RegisterRflags; Vals[N].Reg64 = Rflags | 0x2ULL; ++N;
-    Names[N] = WHvX64RegisterCr8;    Vals[N].Reg64 = Cr8; ++N;
+    const uint8_t NewCr8 = static_cast<uint8_t>(Cr8 & 0x0Fu);
+    uint64_t BounceRip = 0;
+    bool NeedCr8Bounce = false;
+    if (UseVmcb) {
+        Vmcb_->Rflags = Rflags | 0x2ULL;
+        Vmcb_->VTpr = NewCr8;
+        LastSyncedCr8_ = NewCr8;
+    } else {
+        Names[N] = WHvX64RegisterRflags; Vals[N].Reg64 = Rflags | 0x2ULL; ++N;
+        if (NestedSvmActive_) {
+            if (Vmcb_ && NewCr8 != LastSyncedCr8_) {
+                if (SyncRip) {
+                    uc_reg_read(ShadowUc_, UC_X86_REG_RIP, &BounceRip);
+                } else {
+                    GetVpU64(WHvX64RegisterRip, BounceRip);
+                }
+                NeedCr8Bounce = true;
+            }
+        } else {
+            Names[N] = WHvX64RegisterCr8; Vals[N].Reg64 = Cr8; ++N;
+        }
+    }
     for (size_t I = 0; I < 6; ++I) {
         uint64_t V = 0;
         uc_reg_read(ShadowUc_, kDrUcIds[I], &V);
+        if (UseVmcb && I == 4) { Vmcb_->Dr6 = V; continue; }
+        if (UseVmcb && I == 5) { Vmcb_->Dr7 = V; continue; }
         Names[N] = kDrNames[I];
         Vals[N].Reg64 = V;
         ++N;
@@ -865,7 +1231,13 @@ bool WhpBackend::SyncFullStateFromShadow(bool SyncRip) {
         uc_reg_read(ShadowUc_, UC_X86_REG_XMM0 + static_cast<int>(I), &Vals[N].Reg128);
         ++N;
     }
-    return SetVpRegs(Names, N, Vals);
+    if (N > 0 && !SetVpRegs(Names, N, Vals)) return false;
+    if (NeedCr8Bounce) {
+        if (!BounceL2ToL1ForVmcbReload(BounceRip)) return false;
+        Vmcb_->VTpr = NewCr8;
+        LastSyncedCr8_ = NewCr8;
+    }
+    return true;
 }
 
 } // namespace KevlarBackend

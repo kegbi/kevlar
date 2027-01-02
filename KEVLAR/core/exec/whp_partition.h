@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/exec/whp_dynload.h"
+#include "core/exec/whp_nested_svm.h"
 #include "core/exec/whp_page_tables.h"
 #include "core/memory/dirty_page_tracker.h"
 
@@ -45,6 +46,10 @@ public:
     WHV_PARTITION_HANDLE GetPartition() const noexcept { return Part_; }
     WhpGpaPageTableManager& GetPtMgr() noexcept { return PtMgr_; }
     const WhpGpaPageTableManager& GetPtMgr() const noexcept { return PtMgr_; }
+    WhpNestedSvmManager& GetNestedSvm() noexcept { return NestedSvm_; }
+    const WhpNestedSvmManager& GetNestedSvm() const noexcept { return NestedSvm_; }
+    bool IsNestedSvmActive() const noexcept { return NestedSvmActive_; }
+    bool EnsureVpColdInitialized(uint32_t VpIndex);
     uint32_t GetVpCount() const noexcept { return VpCount_; }
     bool UseHwDirtyTracking() const noexcept { return UseHwDirtyTracking_; }
     bool EnableRxDirtyFallback() const noexcept { return EnableRxDirtyFallback_; }
@@ -62,7 +67,9 @@ private:
         uint32_t RequestedVps,
         std::string& OutErr,
         bool EnableMsrActionList = true,
-        bool EnablePerfmonLbr = true);
+        bool EnablePerfmonLbr = true,
+        bool EnableNestedSvm = false,
+        bool AllowNestedFallback = false);
 
     mutable std::shared_mutex PartLock_;
     std::mutex VpLock_;
@@ -78,8 +85,10 @@ private:
     bool SupportsLegacyXsave_ = false;
     bool SupportsRdtscExit_ = false;
     bool SupportsLbr_ = false;
+    bool NestedSvmActive_ = false;
     std::atomic<uint64_t> TlbEpoch_{ 0 };
     WhpGpaPageTableManager PtMgr_;
+    WhpNestedSvmManager NestedSvm_;
 };
 
 } // namespace KevlarBackend
