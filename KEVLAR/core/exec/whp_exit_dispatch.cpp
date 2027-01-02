@@ -393,7 +393,49 @@ bool HandleMemoryAccessExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, ui
     return true;
 }
 
-bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen, RunSliceResult& OutStop) {
+bool MaybeDeliverSingleStepTrap(WhpBackend& B, uint64_t NextRip, uint64_t ExitRflags, RunSliceResult& OutStop) {
+    if ((ExitRflags & 0x100ULL) == 0ULL) {
+        return false;
+    }
+    uc_engine* Uc = B.GetShadowUc();
+    if (!Uc) {
+        OutStop = SwitchOrError(B, NextRip, RunExitReason::Exception, 1, "no_shadow_uc_tf");
+        return true;
+    }
+    if (!B.SyncFullStateToShadow(NextRip)) {
+        OutStop = SwitchOrError(B, NextRip, RunExitReason::Exception, 1, "shadow_sync_failed_tf");
+        return true;
+    }
+    uint64_t ClearedRflags = (ExitRflags & ~0x100ULL) | 0x2ULL;
+    uc_reg_write(Uc, UC_X86_REG_RFLAGS, &ClearedRflags);
+    uint64_t Dr6 = 0xFFFF0FF0ULL;
+    uc_reg_read(Uc, UC_X86_REG_DR6, &Dr6);
+    Dr6 = (Dr6 & ~0xFULL) | 0x4000ULL;
+    uc_reg_write(Uc, UC_X86_REG_DR6, &Dr6);
+    WHV_REGISTER_NAME Regs[2] = { WHvX64RegisterRflags, WHvX64RegisterDr6 };
+    WHV_REGISTER_VALUE Vals[2]{};
+    Vals[0].Reg64 = ClearedRflags;
+    Vals[1].Reg64 = Dr6;
+    B.SetVpRegs(Regs, 2, Vals);
+
+    if (SehDispatch::DispatchException(Uc, STATUS_SINGLE_STEP_EX, NextRip, 0ULL)) {
+        uint64_t ResumeRip = 0;
+        if (UnicornEmu::ConsumePendingSehResume(Uc, ResumeRip)) {
+            B.SyncFullStateFromShadow(false);
+            B.SetVpU64(WHvX64RegisterRip, ResumeRip);
+            return false;
+        }
+        B.SyncFullStateFromShadow(true);
+        return false;
+    }
+    if (B.AllowUnicornFallback()) {
+        KevlarTelemetry::UndoLastSeh();
+    }
+    OutStop = SwitchOrError(B, NextRip, RunExitReason::Exception, 1, "unhandled_single_step");
+    return true;
+}
+
+bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen, uint64_t ExitRflags, RunSliceResult& OutStop) {
     uc_engine* Uc = B.GetShadowUc();
     if (!Uc) {
         OutStop = SwitchOrError(B, Rip, RunExitReason::MsrAccess, 0, "no_shadow_uc");
@@ -411,6 +453,10 @@ bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen,
         B.SyncCoreRegsFromShadow(false);
         B.SetVpU64(WHvX64RegisterRip, ResumeRip);
         return false;
+    }
+    if (KevlarGlobal::StopRequested || B.IsStopRequested()) {
+        OutStop = MakeResult(RunExitReason::Stopped, Rip, 13, "unhandled_msr_gp");
+        return true;
     }
 
     if (!IsWrite) {
@@ -442,7 +488,7 @@ bool HandleMsrCommon(WhpBackend& B, bool IsWrite, uint64_t Rip, uint64_t InsLen,
         }
         B.SetVpU64(WHvX64RegisterRip, Rip + InsLen);
     }
-    return false;
+    return MaybeDeliverSingleStepTrap(B, Rip + InsLen, ExitRflags, OutStop);
 }
 
 bool HandleCpuidExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceResult& OutStop) {
@@ -481,7 +527,7 @@ bool HandleCpuidExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceR
     Vals[0].Reg64 = Rax; Vals[1].Reg64 = Rbx; Vals[2].Reg64 = Rcx; Vals[3].Reg64 = Rdx;
     Vals[4].Reg64 = Rip + InsLen;
     B.SetVpRegs(Names, 5, Vals);
-    return false;
+    return MaybeDeliverSingleStepTrap(B, Rip + InsLen, Ex.VpContext.Rflags, OutStop);
 }
 
 bool HandleRdtscExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceResult& OutStop) {
@@ -512,7 +558,7 @@ bool HandleRdtscExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceR
         Vals[0].Reg64 = Rax; Vals[1].Reg64 = Rdx; Vals[2].Reg64 = Rip + InsLen;
         B.SetVpRegs(Names, 3, Vals);
     }
-    return false;
+    return MaybeDeliverSingleStepTrap(B, Rip + InsLen, Ex.VpContext.Rflags, OutStop);
 }
 
 bool HandleIoPortExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceResult& OutStop) {
@@ -553,7 +599,7 @@ bool HandleIoPortExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSlice
         Vals[1].Reg64 = Rip + InsLen;
         B.SetVpRegs(Names, 2, Vals);
     }
-    return false;
+    return MaybeDeliverSingleStepTrap(B, Rip + InsLen, Ex.VpContext.Rflags, OutStop);
 }
 
 bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSliceResult& OutStop) {
@@ -576,14 +622,14 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
                 WhpNodeCoverage::Instance().RecordExternalHit(TrapRip);
             }
             if (Site.Kind == InsnTrapKind::Rdmsr) {
-                return HandleMsrCommon(B, false, TrapRip, Site.InsLen, OutStop);
+                return HandleMsrCommon(B, false, TrapRip, Site.InsLen, Ex.VpContext.Rflags, OutStop);
             }
             if (Site.Kind == InsnTrapKind::Wrmsr) {
-                return HandleMsrCommon(B, true, TrapRip, Site.InsLen, OutStop);
+                return HandleMsrCommon(B, true, TrapRip, Site.InsLen, Ex.VpContext.Rflags, OutStop);
             }
             if (Site.Kind == InsnTrapKind::Invlpg) {
                 if (WhpExitFastpath::TryHandleInvlpgTrap(B, TrapRip, Site)) {
-                    return false;
+                    return MaybeDeliverSingleStepTrap(B, TrapRip + Site.InsLen, Ex.VpContext.Rflags, OutStop);
                 }
             }
             if (Site.Kind == InsnTrapKind::MovFromCr3) {
@@ -592,7 +638,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
                 Vals[0].Reg64 = B.GetLogicalCr3();
                 Vals[1].Reg64 = TrapRip + Site.InsLen;
                 B.SetVpRegs(Names, 2, Vals);
-                return false;
+                return MaybeDeliverSingleStepTrap(B, TrapRip + Site.InsLen, Ex.VpContext.Rflags, OutStop);
             }
             if (Site.Kind == InsnTrapKind::MovToCr3) {
                 uint64_t NewCr3 = 0;
@@ -610,7 +656,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
                     }
                 }
                 B.SetVpU64(WHvX64RegisterRip, TrapRip + Site.InsLen);
-                return false;
+                return MaybeDeliverSingleStepTrap(B, TrapRip + Site.InsLen, Ex.VpContext.Rflags, OutStop);
             }
         }
     }
@@ -634,7 +680,7 @@ bool HandleExceptionExit(WhpBackend& B, const WHV_RUN_VP_EXIT_CONTEXT& Ex, RunSl
     // Pre-D probe verified AMD #GPs architectural MSRs (e.g., 0x3A, 0x1A0); decode 0F 32 / 0F 30 directly.
     if (Vec == 13 && HasBytes) {
         if (Bytes[0] == 0x0F && (Bytes[1] == 0x32 || Bytes[1] == 0x30)) {
-            return HandleMsrCommon(B, Bytes[1] == 0x30, Rip, 2, OutStop);
+            return HandleMsrCommon(B, Bytes[1] == 0x30, Rip, 2, Ex.VpContext.Rflags, OutStop);
         }
         if (Bytes[0] == 0xCD &&
             (Bytes[1] == 0x29 || Bytes[1] == 0x2C || Bytes[1] == 0x2D || Bytes[1] == 0x05)) {
@@ -830,6 +876,7 @@ RunSliceResult RunLoop(WhpBackend& Backend, uint64_t StartRip, uint64_t UntilRip
                 Ex.MsrAccess.AccessInfo.IsWrite != 0,
                 Ex.VpContext.Rip,
                 GetEffectiveInsLen(Ex, 2),
+                Ex.VpContext.Rflags,
                 StopRes);
             break;
         case WHvRunVpExitReasonX64IoPortAccess:

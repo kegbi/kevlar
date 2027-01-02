@@ -742,6 +742,23 @@ void UnicornEmu::Hooks::OnMsrFallback(uc_engine* Uc, uint64_t Addr, uint32_t Siz
 
     uint64_t NextRip = Addr + InstructionLen;
     uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
+    uint64_t Rflags = 0;
+    if (uc_reg_read(Uc, UC_X86_REG_RFLAGS, &Rflags) == UC_ERR_OK && (Rflags & 0x100ULL) != 0ULL) {
+        Rflags &= ~0x100ULL;
+        uc_reg_write(Uc, UC_X86_REG_RFLAGS, &Rflags);
+        uint64_t Dr6 = 0xFFFF0FF0ULL;
+        uc_reg_read(Uc, UC_X86_REG_DR6, &Dr6);
+        Dr6 = (Dr6 & ~0xFULL) | 0x4000ULL;
+        uc_reg_write(Uc, UC_X86_REG_DR6, &Dr6);
+        if (SehDispatch::DispatchException(Uc, 0x80000004u /*STATUS_SINGLE_STEP*/, NextRip, 0ULL)) {
+            uint64_t TargetRip = 0;
+            uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+            UnicornEmu::GetPendingSehResume().Active = true;
+            UnicornEmu::GetPendingSehResume().TargetRip = TargetRip;
+            uc_emu_stop(Uc);
+            return;
+        }
+    }
 
     static std::atomic<uint64_t> FallbackHitCount{0};
     uint64_t CurFallback = FallbackHitCount.fetch_add(1, std::memory_order_relaxed) + 1;

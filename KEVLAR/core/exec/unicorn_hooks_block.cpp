@@ -159,6 +159,22 @@ static void OnPrivilegedSiteHook(uc_engine* Uc, uint64_t Addr, uint32_t Size, vo
             return;
         uint64_t NextRip = Addr + Instr.length;
         uc_reg_write(Uc, UC_X86_REG_RIP, &NextRip);
+        uint64_t Rflags = 0;
+        if (uc_reg_read(Uc, UC_X86_REG_RFLAGS, &Rflags) == UC_ERR_OK && (Rflags & 0x100ULL) != 0ULL) {
+            Rflags &= ~0x100ULL;
+            uc_reg_write(Uc, UC_X86_REG_RFLAGS, &Rflags);
+            uint64_t Dr6 = 0xFFFF0FF0ULL;
+            uc_reg_read(Uc, UC_X86_REG_DR6, &Dr6);
+            Dr6 = (Dr6 & ~0xFULL) | 0x4000ULL;
+            uc_reg_write(Uc, UC_X86_REG_DR6, &Dr6);
+            if (SehDispatch::DispatchException(Uc, 0x80000004u /*STATUS_SINGLE_STEP*/, NextRip, 0ULL)) {
+                uint64_t TargetRip = 0;
+                uc_reg_read(Uc, UC_X86_REG_RIP, &TargetRip);
+                UnicornEmu::GetPendingSehResume() = { true, TargetRip, false };
+                uc_emu_stop(Uc);
+                return;
+            }
+        }
         UnicornEmu::GetPendingSehResume() = { true, NextRip, false };
         uc_emu_stop(Uc);
         return;
